@@ -502,6 +502,24 @@ impl Drop for BatchProgress {
         self.cache.batches.lock().unwrap().remove(&self.id);
     }
 }
+
+fn root_summary(method: &Value, index: usize, status: &str, item: &Value) -> Value {
+    let data = &item["data"];
+    json!({
+        "method_index":index, "method_id":method, "status":status,
+        "matching_total":data["matching_total"], "returned_count":data["returned_count"],
+        "exact_matching_total":data["exact_matching_total"],
+        "possible_dispatch_total":data["possible_dispatch_total"],
+        "semantic_edge_total":data["semantic_edge_total"],
+        "root_resolution":data["root_resolution"],
+        "resolved_root_method_id":data["resolved_root_method_id"],
+        "root_resolution_complete":data["root_resolution_complete"],
+        "scan_complete":data["scan_complete"], "depth_boundary_reached":data["depth_boundary_reached"],
+        "semantic_edges_complete":data["semantic_edges"]["complete"],
+        "next_offset":data["next_offset"], "error":item["error"]
+    })
+}
+
 pub(super) fn batch(
     engine: &mut NativeEngine,
     project: &Project,
@@ -521,14 +539,56 @@ pub(super) fn batch(
         id: super::random_id()?,
         cache: engine.invoke_index.clone(),
     };
-    let mut results = vec![];
     let mut bytes = 4096;
     let output_budget = super::budget::requested(args)?;
     ensure!(
         output_budget >= 32768,
         "Batch max_output_bytes must be at least 32768"
     );
+    let compact = args["projection"] == "compact";
+    let mut result = json!({
+        "batch_id":progress.id, "results":[], "failed_queries":0,
+        "method_offset":offset, "next_method_offset":(offset<methods.len()).then_some(offset),
+        "complete":offset==methods.len(), "response_byte_budget":output_budget,
+        "pagination_note":"complete means all input methods were processed, including explicit per-query errors. Each result retains its own next_offset for call-site paging; next_method_offset pages the input methods"
+    });
+    if compact {
+        result["edge_semantics"] = json!(crate::call_graph::COMPACT_EDGE_SEMANTICS);
+        result["source_hash_semantics"] = json!(crate::call_graph::COMPACT_HASH_SEMANTICS);
+        result["pagination_note"] = json!(
+            "next_method_offset pages the input methods; each processed root's next_offset pages that root's edges through get_call_graph. Pending and earlier roots have unknown counts on this page."
+        );
+        result["root_summaries"] = json!(
+            methods
+                .iter()
+                .enumerate()
+                .map(|(i, method)| root_summary(
+                    method,
+                    i,
+                    if i < offset {
+                        "before_method_offset"
+                    } else {
+                        "pending"
+                    },
+                    &Value::Null
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
     let mut next = offset;
+    let mut failed = 0;
+    let mut index_status = engine.invoke_index.status();
+    if compact {
+        index_status
+            .as_object_mut()
+            .unwrap()
+            .remove("active_batches");
+        result["invoke_index"] = index_status.clone();
+        ensure!(
+            serde_json::to_vec(&result)?.len() <= output_budget,
+            "Batch summaries and metadata exceed max_output_bytes; increase the budget or split method_ids"
+        );
+    }
     for (i, method) in methods.iter().enumerate().skip(offset) {
         check(cancel)?;
         progress.cache.batches.lock().unwrap().insert(progress.id.clone(),json!({"completed_queries":i-offset,"total_queries":methods.len()-offset,"current_method_id":method}));
@@ -544,29 +604,72 @@ pub(super) fn batch(
         object.entry("projection").or_insert(json!("call_sites"));
         object.entry("direction").or_insert(json!("callers"));
         let item = match super::dispatch(engine, project, "get_call_graph", &query, cancel) {
-            Ok(data) => json!({"method_id":method,"data":data}),
+            Ok(mut data) => {
+                if compact {
+                    let metadata = data.as_object_mut().unwrap();
+                    metadata.remove("edge_semantics");
+                    metadata.remove("source_hash_semantics");
+                }
+                json!({"method_id":method,"data":data})
+            }
             Err(e) => {
                 check(cancel)?;
                 json!({"method_id":method,"error":format!("{e:#}")})
             }
         };
-        let size = serde_json::to_vec(&item)?.len();
-        // MCP carries both structured JSON and its escaped text representation.
-        if bytes + size > output_budget {
-            break;
+        let is_error = item.get("error").is_some();
+        if compact {
+            let current_summary = root_summary(
+                method,
+                i,
+                if is_error { "error" } else { "processed" },
+                &item,
+            );
+            let pending = std::mem::replace(&mut result["root_summaries"][i], current_summary);
+            result["results"].as_array_mut().unwrap().push(item);
+            let mut current_index_status = engine.invoke_index.status();
+            current_index_status
+                .as_object_mut()
+                .unwrap()
+                .remove("active_batches");
+            result["invoke_index"] = current_index_status.clone();
+            result["failed_queries"] = json!(failed + usize::from(is_error));
+            result["next_method_offset"] = json!((i + 1 < methods.len()).then_some(i + 1));
+            result["complete"] = json!(i + 1 == methods.len());
+            if serde_json::to_vec(&result)?.len() > output_budget {
+                result["results"].as_array_mut().unwrap().pop();
+                result["root_summaries"][i] = pending;
+                break;
+            }
+            index_status = current_index_status;
+        } else {
+            let size = serde_json::to_vec(&item)?.len();
+            if bytes + size > output_budget {
+                break;
+            }
+            bytes += size;
+            result["results"].as_array_mut().unwrap().push(item);
         }
-        bytes += size;
-        results.push(item);
+        failed += usize::from(is_error);
         next = i + 1;
     }
     ensure!(
         next > offset || next == methods.len(),
-        "Batch item exceeds response budget; reduce limit or optional enrichment"
+        if compact {
+            "Batch item exceeds response budget; reduce limit, increase max_output_bytes, or split method_ids"
+        } else {
+            "Batch item exceeds response budget; reduce limit or optional enrichment"
+        }
     );
-    let batch_id = progress.id.clone();
     drop(progress);
-    let failed = results.iter().filter(|r| r.get("error").is_some()).count();
-    let result = json!({"batch_id":batch_id,"results":results,"failed_queries":failed,"method_offset":offset,"next_method_offset":(next<methods.len()).then_some(next),"complete":next==methods.len(),"response_byte_budget":output_budget,"pagination_note":"complete means all input methods were processed, including explicit per-query errors. Each result retains its own next_offset for call-site paging; next_method_offset pages the input methods","invoke_index":engine.invoke_index.status()});
+    result["failed_queries"] = json!(failed);
+    result["next_method_offset"] = json!((next < methods.len()).then_some(next));
+    result["complete"] = json!(next == methods.len());
+    result["invoke_index"] = if compact {
+        index_status
+    } else {
+        engine.invoke_index.status()
+    };
     ensure!(
         serde_json::to_vec(&result)?.len() <= output_budget,
         "Batch metadata exceeds max_output_bytes; increase the explicit budget"

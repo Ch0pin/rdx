@@ -1090,7 +1090,11 @@ fn discover_snapshot(
         scan.record(entry, remote(entry, "get_instance_info", &json!({})), false);
     }
     let complete = registry_complete && end == entries.len();
-    let selection = feedback::selection(&scan.items, args, start == 0 && complete);
+    let mut selection = feedback::selection(&scan.items, args, start == 0 && complete);
+    selection["recommendation_scope"] = json!({
+        "kind":"registration_batch", "registration_offset":start,
+        "checked_registrations":end-start, "before_result_pagination":true
+    });
     let mut result = page(std::mem::take(&mut scan.items), args)?;
     scan.attach_diagnostics(&mut result);
     result["discovery_complete"] = json!(complete);
@@ -1285,7 +1289,9 @@ fn dispatch(
         normalized["class_id"] = json!(resolved);
     }
     let mut result = dispatch_resolved(engine, project, name, &normalized, cancel)?;
+    let compact_graph = name == "get_call_graph" && normalized["projection"] == "compact";
     if name == "get_call_graph"
+        && !compact_graph
         && let Some(rows) = result["call_sites"].as_array_mut()
     {
         let offset = args["offset"].as_u64().unwrap_or(0);
@@ -1302,7 +1308,9 @@ fn dispatch(
     }
     if name == "get_call_graph" {
         navigation::enrich(engine, &mut result, &normalized, cancel)?;
-        feedback::caller_status(&mut result);
+        if !compact_graph {
+            feedback::caller_status(&mut result);
+        }
     }
     if class_scoped(name) {
         result["class_id"] = normalized["class_id"].clone();
@@ -1320,8 +1328,10 @@ fn dispatch(
             }
         }
         result["method_selection"] = json!({"parameter":key,"requested_method_id":requested,"method_id":chosen.method_id,
-            "status":if chosen.exact {"exact"} else {"unique_candidate"},"owner_qualified":chosen.owner_qualified,
-            "scope":crate::method_lookup::SELECTION_SCOPE});
+            "status":if chosen.exact {"exact"} else {"unique_candidate"},"owner_qualified":chosen.owner_qualified});
+        if !compact_graph {
+            result["method_selection"]["scope"] = json!(crate::method_lookup::SELECTION_SCOPE);
+        }
         if method_text {
             let selector = json!({"method_id":requested});
             let requested_id = crate::method_lookup::normalize(&requested)?;
@@ -1913,7 +1923,7 @@ fn tools_list() -> Value {
         ),
         (
             "list_instances",
-            "Discover GUI instances. Bare APK names use filename substring; full paths use canonical identity. Legacy basename registrations require apk_sha256 with a full-path query. Includes connection diagnostics. Discovery scans fixed batches of 16 registrations. First exhaust next_offset within a batch, then use next_registration_offset with offset=0. Diagnostics distinguish unreachable registrations; total counts matches in the current batch.",
+            "Discover GUI instances. Bare APK names use filename substring; full paths use canonical identity. Legacy basename registrations require apk_sha256 with a full-path query. Includes connection diagnostics. Discovery scans fixed batches of 16 registrations. First exhaust next_offset within a batch, then use next_registration_offset with offset=0. Diagnostics distinguish unreachable registrations; total counts matches in the current batch. selection.reachable_exact_match_count counts ready exact-filter matches in the inspected batch. selection.recommended_pin identifies a sole such match and is provisional when discovery is incomplete; selected and exact_match_unique retain their strict coverage requirements.",
             vec![],
             false,
         ),
@@ -1943,7 +1953,7 @@ fn tools_list() -> Value {
         ),
         (
             "get_call_graph_batch",
-            "Query 1..16 methods against a shared project-owned invoke index. Defaults to callers/call_sites/depth 1. Options apply to each method; per-method next_offset pages call sites and next_method_offset pages input methods if the response budget is reached. Per-method lookup errors are explicit and counted in failed_queries. Batch complete means inputs were processed; inspect per-query errors and root_resolution_complete before interpreting zero matches. Cancellation stops the batch; get_instance_info.invoke_index reports build and active-batch progress.",
+            "Query 1..16 methods against a shared project-owned invoke index. Defaults to callers/call_sites/depth 1. projection=compact returns one short edge per relationship and root_summaries for processed, pending, earlier and errored inputs. Use each result's next_offset with get_call_graph to page one root, or next_method_offset to page the original method_ids batch. Per-method lookup errors are counted in failed_queries. Batch complete means inputs were processed; check root_resolution_complete and scan_complete before interpreting zero matches. Cancellation stops the batch; get_instance_info.invoke_index reports build and active-batch progress.",
             vec!["method_ids"],
             true,
         ),
@@ -1955,7 +1965,7 @@ fn tools_list() -> Value {
         ),
         (
             "get_call_graph",
-            "Query static DEX calls. Select the root by method_id (dotted or smali signature), or by class_name plus method_name and optional descriptor from the loaded class hierarchy. Name selectors return bounded candidates on ambiguity. Use neighbor_class_name to filter neighbors of a named root; with method_id, class_name also retains its neighbor-filter meaning. Missing loaded-root signatures return SYMBOL_NOT_FOUND with bounded candidates. Check root_resolution_complete for external/inherited reference resolution; scan_complete describes DEX traversal separately. Direction: callers, callees (default), or both. direct_only selects depth 1. projection=call_sites defaults to depth 1 (explicit depth includes transitive sites) and returns paginated exact caller IDs/signatures and DEX code-unit offsets, raw invoke words/target, DEX entry and traversal depth without graph payload or graph-size caps (limit <=500). Optional package_prefix, class/method annotation and component_type filters select neighboring declarations after traversal. Caller queries reuse a project-owned disk invoke index; get_instance_info reports build progress. Optional include_source_locations adds method-local locations with explicit precision and reconstruction status; include_forwarders adds verified static delegates and separately labelled exact cross-namespace helper calls. Default graph has component-path highlights and a 5000-node/20000-edge cap.",
+            "Query static DEX calls. Select the root by method_id (dotted or smali signature), or by class_name plus method_name and optional descriptor from the loaded class hierarchy. Name selectors return bounded candidates on ambiguity. Use neighbor_class_name to filter neighbors of a named root; with method_id, class_name also retains its neighbor-filter meaning. Missing loaded-root signatures return SYMBOL_NOT_FOUND with bounded candidates. Check root_resolution_complete for external/inherited reference resolution; scan_complete describes DEX traversal separately. Direction: callers, callees (default), or both. direct_only selects depth 1. Paged projections default to depth 1. projection=compact returns caller/callee IDs, depth and relationship per edge, preserving multiplicity. projection=call_sites adds raw DEX evidence and supports optional source locations, constant arguments and forwarders. Both use next_offset and support explicit transitive depth. Optional package_prefix, class/method annotation and component_type filters select neighboring declarations after traversal. Caller queries reuse a project-owned disk invoke index; get_instance_info reports build progress. Default graph has component-path highlights and a 5000-node/20000-edge cap.",
             vec!["method_id"],
             true,
         ),
@@ -2312,8 +2322,8 @@ fn tools_list() -> Value {
             properties.insert("source_hash".into(),json!({"type":"string","minLength":1,"description":"Optional source_hash from an earlier page of the same document; the request fails with SOURCE_CHANGED when the current text hashes differently"}));
         }
         if ["get_call_graph","get_call_graph_batch"].contains(&name) {
-            properties.insert("dispatch_through_superclasses".into(),json!({"type":"boolean","default":false,"description":"Direct callers with call_sites only: include virtual invokes to overridden superclass declarations as possible dispatch; preserve raw target and separate counts"}));
-            properties.insert("dispatch_through_interfaces".into(),json!({"type":"boolean","default":false,"description":"Direct callers with call_sites only: include interface-typed invokes as possible dispatch, preserving raw target and separate counts"}));
+            properties.insert("dispatch_through_superclasses".into(),json!({"type":"boolean","default":false,"description":"Direct callers with call_sites or compact: include virtual invokes to overridden superclass declarations as possible dispatch with separate counts; call_sites shows the raw target"}));
+            properties.insert("dispatch_through_interfaces".into(),json!({"type":"boolean","default":false,"description":"Direct callers with call_sites or compact: include interface-typed invokes as possible dispatch with separate counts; call_sites shows the raw target"}));
             properties.insert("semantic_edges".into(),json!({"type":"boolean","default":false,"description":"Caller queries only, any depth or projection: add labelled inferred edges for every traversed method (lambda_creation from new-instance of callback classes; possible_interface_dispatch and possible_virtual_dispatch from supertype-typed invokes) with separate counts, a 2048-method budget and a completeness report; subsumes and conflicts with dispatch_through_* options"}));
             for key in ["include_source_locations","include_forwarders"] {properties.insert(key.into(),json!({"type":"boolean","default":false,"description":"call_sites only: optional bounded source mapping or verified static-forwarder metadata"}));}
             properties.insert("include_const_args".into(),json!({"type":"boolean","default":false,"description":"call_sites only: conservative CFG constant argument analysis for the returned page; unresolved values are explicit"}));
@@ -2322,7 +2332,7 @@ fn tools_list() -> Value {
                 properties.insert("argument_literal".into(),json!({"type":["string","integer"],"description":"call_sites only, with argument_index: exact string literal or signed 32-bit integer the argument must be proven to carry; call_sites keeps proven matches, excluded_call_sites and unresolved_call_sites bound the negative coverage per page"}));
             }
             properties.insert("direct_only".into(),json!({"type":"boolean","default":false}));
-            properties.insert("projection".into(),json!({"type":"string","enum":["graph","call_sites"],"default":"graph"}));
+            properties.insert("projection".into(),json!({"type":"string","enum":["graph","call_sites","compact"],"default":"graph","description":"graph returns grouped nodes and edges; call_sites returns paged DEX evidence; compact returns one short edge per selected relationship"}));
             for key in ["package_prefix", "class_name", "annotation"] { properties.insert(key.into(),json!({"type":"string","minLength":1})); }
             if name=="get_call_graph" {
                 properties["class_name"]["description"]=json!("Root owner when method_name is present; exact neighbor class filter when method_id is present");
@@ -2330,11 +2340,11 @@ fn tools_list() -> Value {
                 properties.insert("neighbor_class_name".into(),json!({"type":"string","minLength":1,"description":"Exact neighboring class filter after traversal. With method_id, class_name is a legacy alias for this filter."}));
             }
             properties.insert("component_type".into(),json!({"type":"string","enum":["activity","service","receiver","provider"]}));
-            properties.insert("depth".into(),json!({"type":"integer","minimum":1,"maximum":100,"description":"Defaults to 1 for call_sites and 20 for graph; explicit values include transitive sites"}));
+            properties.insert("depth".into(),json!({"type":"integer","minimum":1,"maximum":100,"description":"Defaults to 1 for call_sites and compact, and to 20 for graph; explicit values include transitive sites"}));
             properties.insert("direction".into(),json!({"type":"string","enum":["callers","callees","both"],"default":"callees"}));
         }
         if matches!(name,"get_call_graph"|"get_call_graph_batch") {
-            properties.insert("max_output_bytes".into(),json!({"type":"integer","minimum":if name=="get_call_graph_batch" {32768} else {16384},"maximum":1048576,"default":65536,"description":"Serialized result-data budget. Call-site pages continue with next_offset; clipped graphs return a continuation query for complete paged call sites."}));
+            properties.insert("max_output_bytes".into(),json!({"type":"integer","minimum":if name=="get_call_graph_batch" {32768} else {16384},"maximum":1048576,"default":65536,"description":"Serialized result-data budget. call_sites and compact pages continue with next_offset; clipped graphs include a continuation query for paged call sites."}));
         }
         if name=="get_call_graph_batch" {
             properties.insert("method_ids".into(),json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","minLength":1}}));
@@ -2772,9 +2782,9 @@ fn validate_arguments(name: &str, args: &Value) -> Result<()> {
             );
         }
         ensure!(
-            args["projection"] == "call_sites"
+            matches!(args["projection"].as_str(), Some("call_sites" | "compact"))
                 || (args.get("offset").is_none() && args.get("limit").is_none()),
-            "offset and limit require projection=call_sites"
+            "offset and limit require projection=call_sites or projection=compact"
         );
     }
     Ok(())
@@ -3584,7 +3594,7 @@ mod tests {
         ];
         for method in invalid {
             args["method_id"] = json!(method);
-            for projection in ["graph", "call_sites"] {
+            for projection in ["graph", "call_sites", "compact"] {
                 args["projection"] = json!(projection);
                 let error = remote(&record, "get_call_graph", &args)
                     .unwrap_err()
@@ -3618,6 +3628,157 @@ mod tests {
     }
 
     #[test]
+    fn compact_batch_paginates_roots_and_preserves_errors_and_coverage() {
+        let dir = TestDir::new();
+        let (_server, record, mut args) = start(&dir, "navigation.apk");
+        let valid = "sample.Caller.compute()I";
+        let wrong = "sample.Caller.compute()V";
+        let mut methods = vec![valid.to_owned(), wrong.to_owned()];
+        methods.extend((2..16).map(|i| format!("external.Class{i}.m{}()V", "Long".repeat(90))));
+        args["method_ids"] = json!(methods);
+        args["projection"] = json!("compact");
+        args["direction"] = json!("callees");
+        args["limit"] = json!(1);
+        args["max_output_bytes"] = json!(32768);
+        validate("get_call_graph_batch", &args).unwrap();
+        let mut offset = 0;
+        let mut first_root = None;
+        loop {
+            args["method_offset"] = json!(offset);
+            let response = remote(&record, "get_call_graph_batch", &args).unwrap();
+            let data = &response["data"];
+            assert!(serde_json::to_vec(data).unwrap().len() <= 32768);
+            assert!(data["invoke_index"].get("active_batches").is_none());
+            assert!(data["edge_semantics"].is_string());
+            assert!(data["source_hash_semantics"].is_string());
+            let next = data["next_method_offset"].as_u64().map(|n| n as usize);
+            let end = next.unwrap_or(methods.len());
+            assert!(end > offset);
+            assert_eq!(data["results"].as_array().unwrap().len(), end - offset);
+            if offset == 0 {
+                assert!(next.is_some());
+                assert_eq!(data["failed_queries"], 1);
+                first_root = Some(data["results"][0]["data"].clone());
+            }
+            assert_eq!(data["complete"], end == methods.len());
+            let summaries = data["root_summaries"].as_array().unwrap();
+            assert_eq!(summaries.len(), methods.len());
+            for (i, summary) in summaries.iter().enumerate() {
+                assert_eq!(summary["method_index"], i);
+                assert_eq!(summary["method_id"], methods[i]);
+                let status = if i < offset {
+                    "before_method_offset"
+                } else if i >= end {
+                    "pending"
+                } else if i == 1 {
+                    "error"
+                } else {
+                    "processed"
+                };
+                assert_eq!(summary["status"], status);
+                if status == "processed" {
+                    let result = &data["results"][i - offset]["data"];
+                    for key in ["call_sites", "edge_semantics", "source_hash_semantics"] {
+                        assert!(result.get(key).is_none());
+                    }
+                    assert_eq!(result["analysis"], "Static DEX declared calls");
+                    assert_eq!(result["undecodable_methods"]["count"], 0);
+                    assert!(result["undecodable_methods"]["samples"].is_array());
+                    assert!(result["undecodable_methods"].get("semantics").is_none());
+                    assert!(result["method_selection"]["status"].is_string());
+                    assert!(result["method_selection"].get("scope").is_none());
+                    for key in [
+                        "matching_total",
+                        "returned_count",
+                        "root_resolution",
+                        "root_resolution_complete",
+                        "scan_complete",
+                        "next_offset",
+                    ] {
+                        assert_eq!(summary[key], result[key]);
+                    }
+                    assert_eq!(summary["root_resolution_complete"], i == 0);
+                    assert_eq!(summary["scan_complete"], true);
+                } else {
+                    assert!(summary["matching_total"].is_null());
+                    assert!(summary["returned_count"].is_null());
+                    assert!(summary["root_resolution_complete"].is_null());
+                    assert!(summary["scan_complete"].is_null());
+                    assert!(summary["next_offset"].is_null());
+                }
+                if status == "error" {
+                    assert_eq!(summary["error"], data["results"][i - offset]["error"]);
+                    let message = summary["error"].as_str().unwrap();
+                    assert!(message.contains("SYMBOL_NOT_FOUND"));
+                    assert!(message.contains(valid));
+                }
+            }
+            if let Some(next) = next {
+                offset = next;
+            } else {
+                break;
+            }
+        }
+
+        let root = first_root.unwrap();
+        let next = root["next_offset"].as_u64().unwrap();
+        let query = json!({
+            "instance_id":args["instance_id"], "project_id":args["project_id"],
+            "method_id":valid, "direction":"callees", "projection":"compact",
+            "offset":next
+        });
+        let continued = remote(&record, "get_call_graph", &query).unwrap();
+        assert!(continued["data"].get("call_sites").is_none());
+        assert!(continued["data"]["edge_semantics"].is_string());
+        assert!(continued["data"]["source_hash_semantics"].is_string());
+        assert_eq!(continued["data"]["source_hash"], root["source_hash"]);
+        assert_eq!(continued["data"]["offset"], next);
+        assert_eq!(continued["data"]["returned_count"], 1);
+        assert!(continued["data"]["next_offset"].is_null());
+        assert_eq!(continued["data"]["matching_total"], root["matching_total"]);
+    }
+
+    #[test]
+    fn compact_call_graph_rejects_enrichments_with_call_site_guidance() {
+        for (tool, mut args) in [
+            (
+                "get_call_graph",
+                json!({"method_id":"sample.Caller.compute()I","projection":"compact"}),
+            ),
+            (
+                "get_call_graph_batch",
+                json!({"method_ids":["sample.Caller.compute()I"],"projection":"compact"}),
+            ),
+        ] {
+            args["instance_id"] = json!("fixture-instance");
+            args["project_id"] = json!("fixture-project");
+            for key in [
+                "include_source_locations",
+                "include_forwarders",
+                "include_const_args",
+            ] {
+                args[key] = json!(false);
+                validate(tool, &args).unwrap();
+                args[key] = json!(true);
+                let error = validate(tool, &args).unwrap_err().to_string();
+                assert!(
+                    error.contains("require") && error.contains("projection=call_sites"),
+                    "{error}"
+                );
+                args[key] = json!(false);
+            }
+        }
+        let args = json!({"instance_id":"fixture-instance","project_id":"fixture-project",
+            "method_id":"sample.Target.doubleValue(I)I","projection":"compact","argument_index":0,"argument_literal":21});
+        assert!(
+            validate("get_call_graph", &args)
+                .unwrap_err()
+                .to_string()
+                .contains("projection=call_sites")
+        );
+    }
+
+    #[test]
     fn shared_large_snapshot_reports_effective_load_profile() {
         let dir = TestDir::new();
         let path = fixture("navigation.apk");
@@ -3643,11 +3804,14 @@ mod tests {
         validate("get_call_graph_batch", &batch).unwrap();
         let result = remote(&record, "get_call_graph_batch", &batch).unwrap();
         assert_eq!(result["data"]["complete"], true);
+        assert!(result["data"].get("root_summaries").is_none());
         assert_eq!(result["data"]["results"].as_array().unwrap().len(), 2);
         assert!(result["data"]["results"][1]["error"].is_string());
         let first = &result["data"]["results"][0]["data"];
         assert!(first["matching_total"].as_u64().unwrap() > 0);
         assert!(first["call_sites"][0]["source_mapping"]["status"].is_string());
+        assert!(first["undecodable_methods"]["semantics"].is_string());
+        assert!(first["method_selection"]["scope"].is_string());
         let info = remote(&record, "get_instance_info", &json!({})).unwrap();
         assert_eq!(info["invoke_index"]["state"], "ready");
         assert!(

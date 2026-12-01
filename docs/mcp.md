@@ -228,25 +228,56 @@ and [tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tool
 options as `get_call_graph`. Its defaults are `direction: "callers"` and
 `projection: "call_sites"`, hence depth 1. One shared index serves the batch.
 Each result contains `method_id` and either `data` or an explicit `error`;
-`failed_queries` counts errors. `complete` means every input method was processed,
-not that all queries succeeded or every call-site page was consumed.
+`failed_queries` counts errors on that input page. The default array is
+`.data.results[].data.call_sites[]`. `complete` indicates the end of the input
+list, including roots reported with errors. Each root's edge pages have their
+own cursor.
 
 ```json
 {
   "instance_id": "<instance>", "project_id": "<project>",
-  "method_ids": ["sample.Target.doubleValue(I)I", "sample.Caller.run()V"],
-  "limit": 100,
-  "include_source_locations": true,
-  "include_forwarders": true
+  "method_ids": ["sample.Target.doubleValue(I)I", "sample.Caller.compute()I"],
+  "projection": "compact",
+  "direction": "callees",
+  "limit": 1
 }
 ```
 
-The aggregate data budget is 2 MiB, leaving room for MCP text/JSON framing. Resume input-method paging with
-`method_offset: next_method_offset`; each result also retains its own
-`data.next_offset` for call-site paging through `get_call_graph`. Keep the same
-method list and options. Batch progress appears in
-`get_instance_info.invoke_index.active_batches` and is removed after completion
-or cancellation.
+With `projection: "compact"`, short edge rows are in
+`.data.results[].data.edges[]`. The edge and source hash descriptions appear
+once per batch in `.data.edge_semantics` and `.data.source_hash_semantics`.
+The parallel `.data.root_summaries[]` array
+follows the original input order, including repeated method IDs. Each
+`method_index` identifies its input entry. A `processed` summary reports
+`matching_total`, `returned_count`, exact and inferred counts, root resolution
+and scan coverage, and the root's `next_offset`. An `error` summary has the
+query error. `pending` marks a result withheld from this page.
+`before_method_offset` marks an entry earlier than this page. Counts and
+coverage are `null` for those three states.
+
+`max_output_bytes` bounds the serialized `.data` object, including summaries
+and metadata. The batch default is 65,536 bytes, with a range of 32,768 to
+1,048,576 bytes. The single-query minimum is 16,384 bytes. MCP framing and
+client presentation are additional. Batch progress appears in
+`get_instance_info.invoke_index.active_batches` until completion or
+cancellation.
+
+1. To page the inputs, call `get_call_graph_batch` again with the same
+   `method_ids`, project identity and options. For example, when
+   `.data.next_method_offset` is `1`, add `"method_offset": 1`.
+2. To page one root, use `get_call_graph` with that result's `method_id` and
+   `.data.results[].data.next_offset` as `offset`. Carry over the project
+   identity, direction, projection, depth and filters. For example, to fetch
+   the next compact edge of `sample.Caller.compute()I` when its cursor is `1`:
+
+   ```json
+   {
+     "instance_id": "<instance>", "project_id": "<project>",
+     "method_id": "sample.Caller.compute()I",
+     "projection": "compact", "direction": "callees",
+     "offset": 1, "limit": 1
+   }
+   ```
 
 For `projection: "call_sites"`, `include_source_locations: true` optionally
 renders up to 20 distinct caller methods per page. Every site keeps its DEX
@@ -377,13 +408,13 @@ IDs and offsets without the node/edge payload, use:
 }
 ```
 
-Compact `projection: "call_sites"` defaults to depth 1, so omitted depth returns
-only direct neighbors. Graph projection defaults to depth 20. Set an explicit
+The `call_sites` and `compact` projections default to depth 1, so omitted depth
+returns only direct neighbors. Graph projection defaults to depth 20. Set an explicit
 depth to request transitive sites: each record includes its traversal `depth`,
 and `direct_matching_total` counts only depth-1 matches. Method selectors accept
 `pkg.Class.method(desc)ret` and `Lpkg/Class;->method(desc)ret`.
 
-The compact projection returns one record per DEX call site, including
+`projection: "call_sites"` returns one record per DEX call site, including
 `caller_method_id`, `caller_signature`, `callee_method_id`, and
 `call_site_offset` in DEX code units. Multiple calls in the same caller remain
 separate. Evidence fields include `raw_callee_method_id` (the operand exactly as
@@ -396,8 +427,21 @@ bytes after that header, so the invoke lives at
 `caller_code_offset_bytes + 16 + 2 * call_site_offset` within the DEX file. The raw operand is
 resolved using the caller's own DEX table. `matching_total` counts all matching records; follow `next_offset`
 until null. `source_hash` identifies the complete ordered matching record set
-and stays stable across pages. Compact enumeration is independent of the graph node/edge caps.
-`offset` and `limit` apply only to `projection: "call_sites"` (maximum 500).
+and stays stable across pages. Both paged projections are independent of the
+graph node/edge caps and accept `offset` and `limit` (maximum 500).
+
+`projection: "compact"` returns `.data.edges[]` with `caller_method_id`,
+`callee_method_id`, `depth` and `relationship`. Exact rows use the raw invoke
+target. Inferred rows use the possible implementation or semantic target and
+label the relationship. Rows with `relationship: "semantic_edge"` also
+identify the producer in `kind`. Each selected site or inferred relationship
+produces a row in the same order as `call_sites`. Repeated rows preserve
+multiple DEX sites between the same methods. The compact `source_hash`
+identifies that ordered compact edge list and stays stable across pages.
+Use `call_sites` for raw evidence, source locations, constant arguments,
+argument filtering or forwarder metadata. A zero exact count describes static
+DEX evidence within the reported resolution and scan scope. Runtime
+reachability remains a separate question.
 
 Optional filters combine with AND: `package_prefix` matches package boundaries
 (`app`, `app.` and `app/` are equivalent; a bare `.` is rejected rather than
@@ -678,6 +722,21 @@ registry entries. `discovery_complete` describes registration scanning;
 and unknown identities have compact instance IDs and statuses. Counts include
 both. Set `diagnostics="all"` for details and recovery guidance. Unfiltered
 legacy discovery retains the detailed connection diagnostics.
+
+`selection.recommended_pin` supplies the sole ready instance/project pair matching
+the supplied exact package, hash or absolute-path filters in the inspected scope.
+`selection.reachable_exact_match_count` counts those ready matches **before result
+pagination**. Both are null when no exact identity filter was supplied (for example,
+an unfiltered or bare-filename-only lookup). A package-only recommendation is an
+observed candidate: compare its APK hash before correlating it with an installed app.
+
+`recommendation_basis`, `recommendation_status`, `recommendation_scope` and
+`recommendation_provisional` explain the recommendation. A registration-batch scope
+contains its starting offset and number checked; continue discovery to check other
+registrations. Multiple ready matches produce no recommendation even when `limit=1`.
+Existing `selection.selected`, `exact_match_unique` and discovery warnings retain
+their stricter meanings. A registry change during `resolve_instance` clears both
+its selected and recommended pins.
 
 Call `resolve_instance(package_name, apk_sha256)` to evaluate exact running
 project matches across a registry snapshot, independently of 16-item pages.
@@ -1575,7 +1634,7 @@ A credential can be reported absent only after every proved header slot was
 read successfully. Unresolved capture roles are omitted. Generating the template
 leaves the target untouched.
 
-Use `get_call_graph(method_id, direction="callers", projection="call_sites", depth=1, dispatch_through_interfaces=true)` to include `invoke-interface` and `invoke-virtual` sites whose raw target names the root member on any interface the root class implements, directly or through superinterfaces and superclasses, whether or not that interface redeclares the member and whether or not it is loaded. The original `callee_method_id`, `raw_callee_method_id`, opcode and offset remain unchanged. Rows have `relationship="exact_declared_call"` or `"possible_interface_dispatch"`; inferred rows add `possible_implementation_method_id`. `exact_matching_total` and `possible_dispatch_total` keep the counts separate. A runtime receiver may select another implementation. The opt-in is limited to direct caller call-site queries; batch queries can pass the same option. Transitive expansion of the same inference, for every traversed method, is the `semantic_edges` option below.
+Use `get_call_graph(method_id, direction="callers", projection="call_sites", depth=1, dispatch_through_interfaces=true)` to include `invoke-interface` and `invoke-virtual` sites whose raw target names the root member on any interface the root class implements, directly or through superinterfaces and superclasses, whether or not that interface redeclares the member and whether or not it is loaded. The original `callee_method_id`, `raw_callee_method_id`, opcode and offset remain unchanged. Rows have `relationship="exact_declared_call"` or `"possible_interface_dispatch"`; inferred rows add `possible_implementation_method_id`. `exact_matching_total` and `possible_dispatch_total` keep the counts separate. A runtime receiver may select another implementation. Direct caller queries support this option in `call_sites` and `compact`, including batch queries. Transitive expansion of the same inference, for every traversed method, is the `semantic_edges` option below.
 
 Superclass dispatch uses `dispatch_through_superclasses=true` with the same
 direct caller projection. It includes `invoke-virtual` sites whose raw target
@@ -1607,14 +1666,14 @@ Caller graphs stop where the application hands control to a framework: a
 listener is registered and later invoked through an interface, or a lambda
 object is created and later run. `get_call_graph(method_id, direction="callers",
 semantic_edges=true)`, and the same option on `get_call_graph_batch`, adds
-labelled inferred edges for every traversed method, in both projections and at
+labelled inferred edges for every traversed method, in all projections and at
 any depth, and traverses their sources too. Three producers exist.
 `lambda_creation` links a `new-instance` of a callback class to each concrete
 instance method of that class; a class qualifies when it is synthetic,
 anonymous (`Outer$1`), named with `Lambda`, or extends a Kotlin lambda or
 continuation base, and `callback_class_marker` names the rule that matched.
 `possible_interface_dispatch` and `possible_virtual_dispatch` are the dispatch
-expansion above applied to each traversed method. Declared calls keep
+expansion above applied to each traversed method. In `call_sites`, declared calls keep
 `relationship="exact_declared_call"`; inferred rows have
 `relationship="semantic_edge"`, a `kind`, `semantic_target_method_id` (the
 traversed method the edge leads to) and `confidence` (`exact_allocation` for an

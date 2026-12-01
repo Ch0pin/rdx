@@ -20,7 +20,59 @@ pub(super) fn requested(args: &Value) -> Result<usize> {
 pub(super) fn call_graph(result: &mut Value, args: &Value) -> Result<()> {
     bound(result, args, requested(args)?)
 }
+
+pub(super) fn compact_page(result: &mut Value, budget: usize) -> Result<()> {
+    result["response_byte_budget"] = json!(budget);
+    if result.get("response_budget_limited").is_none() {
+        result["response_budget_limited"] = json!(false);
+    }
+    if serde_json::to_vec(result)?.len() <= budget {
+        return Ok(());
+    }
+
+    let mut edges = std::mem::take(
+        result["edges"]
+            .as_array_mut()
+            .context("Missing compact edges")?,
+    );
+    let offset = result["offset"]
+        .as_u64()
+        .context("Missing compact offset")?;
+    result["has_more"] = json!(true);
+    result["response_budget_limited"] = json!(true);
+    let mut array_bytes = vec![0];
+    for (i, edge) in edges.iter().enumerate() {
+        array_bytes.push(array_bytes[i] + serde_json::to_vec(edge)?.len() + usize::from(i > 0));
+    }
+    let mut kept = 0;
+    let mut end = edges.len();
+    // The full page already exceeded the budget. The empty-array byte size plus
+    // the serialized prefix measures each smaller candidate, including its cursor.
+    while kept + 1 < end {
+        let count = kept + (end - kept) / 2;
+        result["next_offset"] = json!(offset + count as u64);
+        result["returned_count"] = json!(count);
+        if serde_json::to_vec(result)?.len() + array_bytes[count] <= budget {
+            kept = count;
+        } else {
+            end = count;
+        }
+    }
+    ensure!(
+        kept > 0,
+        "RESULT_TOO_LARGE: compact metadata or one edge exceeds max_output_bytes; increase the budget"
+    );
+    edges.truncate(kept);
+    result["edges"] = json!(edges);
+    result["next_offset"] = json!(offset + kept as u64);
+    result["returned_count"] = json!(kept);
+    Ok(())
+}
+
 fn bound(result: &mut Value, args: &Value, budget: usize) -> Result<()> {
+    if result["projection"] == "compact" {
+        return compact_page(result, budget);
+    }
     result["response_byte_budget"] = json!(budget);
     result["response_budget_limited"] = json!(false);
     if result["projection"] == "call_sites" {
@@ -171,6 +223,38 @@ fn bound(result: &mut Value, args: &Value, budget: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_byte_pages_charge_escaped_rows_and_resume_without_deduplication() {
+        let edge = |callee| {
+            json!({"caller_method_id":"a.C.run()V","callee_method_id":callee,
+            "depth":1,"relationship":"exact_declared_call"})
+        };
+        let repeated = edge(format!("b.{}.run()V", "🦀\"\\".repeat(16)));
+        let edges = vec![repeated.clone(); 50];
+        let mut seen = Vec::new();
+        let mut offset = 0;
+        const BUDGET: usize = 1800;
+        loop {
+            let mut page = json!({"projection":"compact","offset":offset,"edges":edges[offset..],
+                "returned_count":edges.len()-offset,"matching_total":edges.len(),
+                "next_offset":null,"has_more":false});
+            compact_page(&mut page, BUDGET).unwrap();
+            assert!(serde_json::to_vec(&page).unwrap().len() <= BUDGET);
+            let returned = page["edges"].as_array().unwrap();
+            assert!(!returned.is_empty());
+            seen.extend(returned.iter().cloned());
+            let Some(next) = page["next_offset"].as_u64() else {
+                assert_eq!(page["has_more"], false);
+                break;
+            };
+            assert_eq!(page["response_budget_limited"], true);
+            assert_eq!(next as usize, offset + returned.len());
+            assert_eq!(page["returned_count"], returned.len());
+            offset = next as usize;
+        }
+        assert_eq!(seen, edges);
+    }
+
     #[test]
     fn byte_pages_reassemble_without_losing_filtered_positions() {
         let row = |i| json!({"result_offset":i,"data":"x".repeat(400)});

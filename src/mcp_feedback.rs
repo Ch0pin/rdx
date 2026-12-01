@@ -144,11 +144,44 @@ pub(super) fn selection(items: &[Value], args: &Value, all_registrations: bool) 
         .map(|i| json!({"instance_id":i["instance_id"],"project_id":i["project_id"]}))
         .collect();
     let unique = pinned && all_registrations && candidates.len() == 1;
+    let mut basis = Vec::new();
+    for key in ["package_name", "apk_sha256"] {
+        if args[key].as_str().is_some_and(|s| !s.is_empty()) {
+            basis.push(key);
+        }
+    }
+    if args["apk_path"]
+        .as_str()
+        .is_some_and(|s| Path::new(s).is_absolute())
+    {
+        basis.push("absolute_apk_path");
+    }
+    // This is a ready candidate observed in the inspected scope, not a second
+    // global-uniqueness decision. In particular package-only filters still need
+    // APK identity verification before correlating with an installed build.
+    let exact: Vec<_> = items
+        .iter()
+        .filter(|item| {
+            item["state"] == "Running"
+                && ["instance_id", "project_id"]
+                    .iter()
+                    .all(|key| item[*key].as_str().is_some_and(|s| !s.is_empty()))
+                && super::instance_matches(item, args)
+        })
+        .collect();
+    let recommended = !basis.is_empty() && exact.len() == 1;
     json!({"status": if !pinned {"identity_filter_required"} else if candidates.len()>1 {"ambiguous"}
         else if unique {"unique_healthy_match"} else if !candidates.is_empty() {"matching_candidate_discovery_incomplete"}
         else if all_registrations {"no_healthy_match"} else {"discovery_incomplete"},
         "selected": if unique {candidates[0].clone()} else {Value::Null},
         "candidates":candidates,
+        "recommended_pin":if recommended {json!({"instance_id":exact[0]["instance_id"],"project_id":exact[0]["project_id"]})} else {Value::Null},
+        "reachable_exact_match_count":if basis.is_empty() {Value::Null} else {json!(exact.len())},
+        "recommendation_status":if basis.is_empty() {"exact_filter_required"} else if recommended {"single_observed_match"} else if exact.is_empty() {"no_observed_match"} else {"multiple_observed_matches"},
+        "recommendation_basis":basis,
+        "recommendation_provisional":if recommended {json!(!unique)} else {Value::Null},
+        "recommendation_scope":{"kind":"inspected_registrations","before_result_pagination":true},
+        "recommendation_note":"A sole ready match in the inspected scope; does not establish global uniqueness or identity of an installed app. Compare APK identity and preserve discovery warnings. Use resolve_instance(package_name, apk_sha256) for strict selection.",
         "exact_match_unique":if !pinned {Value::Null} else if all_registrations || candidates.len()>1 {json!(unique)} else {Value::Null},
         "uniqueness_scope":"All registrations, independently of result pagination; null means unknown",
         "hint":"Candidates are reachable matches in this registration batch. You may explicitly pin an instance_id/project_id pair; multiple instances can open the same APK. Continue registration discovery to establish global uniqueness."})
@@ -233,6 +266,66 @@ pub(super) fn route_hints(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recommended_pin_is_a_scoped_candidate_without_weakening_selection() {
+        let item = json!({"instance_id":"i","project_id":"p","state":"Running","package_name":"sample.app","apk_sha256":"a".repeat(64)});
+        let package = json!({"package_name":"sample.app"});
+        for complete in [false, true] {
+            let result = selection(std::slice::from_ref(&item), &package, complete);
+            assert_eq!(result["status"], "identity_filter_required");
+            assert!(result["selected"].is_null() && result["exact_match_unique"].is_null());
+            assert_eq!(
+                result["recommended_pin"],
+                json!({"instance_id":"i","project_id":"p"})
+            );
+            assert_eq!(result["reachable_exact_match_count"], 1);
+            assert_eq!(result["recommendation_provisional"], true);
+            assert_eq!(result["recommendation_basis"], json!(["package_name"]));
+        }
+        let pinned = json!({"package_name":"sample.app","apk_sha256":"a".repeat(64)});
+        let partial = selection(std::slice::from_ref(&item), &pinned, false);
+        assert!(partial["selected"].is_null());
+        assert_eq!(partial["recommended_pin"]["project_id"], "p");
+        assert_eq!(partial["recommendation_provisional"], true);
+        let all = selection(std::slice::from_ref(&item), &pinned, true);
+        assert_eq!(all["selected"], all["recommended_pin"]);
+        assert_eq!(all["exact_match_unique"], true);
+        assert_eq!(all["recommendation_provisional"], false);
+        let two = selection(&[item.clone(), item.clone()], &package, false);
+        assert_eq!(two["reachable_exact_match_count"], 2);
+        assert!(two["recommended_pin"].is_null());
+        for args in [json!({}), json!({"apk_path":"app.apk"})] {
+            let result = selection(std::slice::from_ref(&item), &args, true);
+            assert!(result["recommended_pin"].is_null());
+            assert!(result["reachable_exact_match_count"].is_null());
+        }
+        let mismatch = selection(
+            std::slice::from_ref(&item),
+            &json!({"apk_sha256":"b".repeat(64)}),
+            true,
+        );
+        assert_eq!(mismatch["reachable_exact_match_count"], 0);
+        assert!(mismatch["recommended_pin"].is_null());
+        for state in ["Loading", "Failed"] {
+            let mut item = item.clone();
+            item["state"] = json!(state);
+            assert_eq!(
+                selection(&[item], &package, true)["reachable_exact_match_count"],
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn recommended_path_pin_uses_native_absolute_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("app.apk");
+        let item = json!({"instance_id":"i","project_id":"p","state":"Running","apk_path":path});
+        let result = selection(&[item], &json!({"apk_path":path}), false);
+        assert_eq!(result["recommended_pin"]["project_id"], "p");
+        assert_eq!(result["recommendation_basis"], json!(["absolute_apk_path"]));
+        assert!(result["selected"].is_null());
+    }
     #[test]
     fn discovery_does_not_claim_global_uniqueness_from_one_batch() {
         let args = json!({"apk_path":"/tmp/app.apk","apk_sha256":"abc"});

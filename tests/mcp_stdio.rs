@@ -606,7 +606,7 @@ fn stdio_handshake_tools_and_errors_are_machine_readable() {
     assert_eq!(graph["properties"]["direct_only"]["type"], "boolean");
     assert_eq!(
         graph["properties"]["projection"]["enum"],
-        json!(["graph", "call_sites"])
+        json!(["graph", "call_sites", "compact"])
     );
     assert_eq!(graph["properties"]["limit"]["maximum"], 500);
     for key in [

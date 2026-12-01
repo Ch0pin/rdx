@@ -4,7 +4,9 @@ mod query;
 use crate::{native_engine::NativeDexEngine, native_xrefs};
 use anyhow::{Context, Result, ensure};
 pub use query::query;
-pub(crate) use query::{Cache as QueryCache, graph_cached, query_cached};
+pub(crate) use query::{
+    COMPACT_EDGE_SEMANTICS, COMPACT_HASH_SEMANTICS, Cache as QueryCache, graph_cached, query_cached,
+};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::atomic::{AtomicBool, Ordering},

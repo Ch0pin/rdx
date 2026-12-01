@@ -15,6 +15,8 @@ use std::{
 
 const NODE_LIMIT: usize = 5_000;
 const EDGE_LIMIT: usize = 20_000;
+pub(crate) const COMPACT_EDGE_SEMANTICS: &str = "One row per selected DEX invoke or inferred relationship; repeated rows preserve multiplicity. Exact rows name the raw invoke target; inferred rows name the possible implementation or semantic target. Depth is traversal distance; zero exact matches describe static DEX evidence only.";
+pub(crate) const COMPACT_HASH_SEMANTICS: &str = "SHA-256 of every matching compact edge in deterministic order, serialized as JSON followed by a newline; independent of offset and limit";
 
 struct Options<'a> {
     direction: &'a str,
@@ -92,11 +94,8 @@ impl<'a> Options<'a> {
             .transpose()?
             .unwrap_or(false);
         let projection = string_option(args, "projection")?.unwrap_or("graph");
-        let requested_depth = integer_option(
-            args,
-            "depth",
-            if projection == "call_sites" { 1 } else { 20 },
-        )?;
+        let paged = matches!(projection, "call_sites" | "compact");
+        let requested_depth = integer_option(args, "depth", if paged { 1 } else { 20 })?;
         ensure!(
             (1..=100).contains(&requested_depth),
             "Call graph depth must be 1–100"
@@ -105,14 +104,10 @@ impl<'a> Options<'a> {
             !direct_only || args.get("depth").is_none_or(|_| requested_depth <= 1),
             "direct_only conflicts with depth greater than 1"
         );
+        ensure!(paged || projection == "graph", "Invalid projection");
         ensure!(
-            ["graph", "call_sites"].contains(&projection),
-            "Invalid projection"
-        );
-        ensure!(
-            projection == "call_sites"
-                || (args.get("offset").is_none() && args.get("limit").is_none()),
-            "offset and limit require projection=call_sites"
+            paged || (args.get("offset").is_none() && args.get("limit").is_none()),
+            "offset and limit require projection=call_sites or projection=compact"
         );
         let offset = integer_option(args, "offset", 0)?;
         let limit = integer_option(args, "limit", 100)?;
@@ -134,10 +129,8 @@ impl<'a> Options<'a> {
             .unwrap_or(false);
         ensure!(
             !(interface_dispatch || superclass_dispatch)
-                || (direction == "callers"
-                    && projection == "call_sites"
-                    && (direct_only || requested_depth == 1)),
-            "Dispatch expansion requires direction=callers, projection=call_sites and depth=1"
+                || (direction == "callers" && paged && (direct_only || requested_depth == 1)),
+            "Dispatch expansion requires direction=callers, projection=call_sites or projection=compact, and depth=1"
         );
         let semantic_edges = args["semantic_edges"].as_bool().unwrap_or(false);
         ensure!(
@@ -540,6 +533,12 @@ fn query_cached_catalog(
     let mut result = query_catalog_with_sites(catalog, &normalized, args, cancel, Some(provided))?;
     result["invoke_index_cached"] = json!(cached);
     result["invoke_index"] = cache.status();
+    if options.projection == "compact" {
+        result["invoke_index"]
+            .as_object_mut()
+            .unwrap()
+            .remove("active_batches");
+    }
     Ok(result)
 }
 
@@ -1544,7 +1543,8 @@ fn query_catalog_with_sites(
             "method_id names an inherited member that its class does not declare. Traversal uses the declaring ancestor resolved_root_method_id, so callers include invokes naming any class that resolves to that declaration."
         );
     }
-    if options.projection == "call_sites" {
+    if matches!(options.projection, "call_sites" | "compact") {
+        let compact = options.projection == "compact";
         let total = t.selected_sites.len();
         result["direct_matching_total"] = json!(
             t.selected_sites
@@ -1552,27 +1552,67 @@ fn query_catalog_with_sites(
                 .filter(|&&depth| depth == 1)
                 .count()
         );
-        result["call_site_semantics"] = json!(if options.semantic_edges {
-            "Records mix two kinds of evidence, told apart by relationship. exact_declared_call and possible_*_dispatch records are one raw DEX invoke each to callee_method_id. semantic_edge records carry kind: possible_interface_dispatch and possible_virtual_dispatch are also one invoke each, while lambda_creation is one new-instance allocation (opcode new-instance, callee_method_id null, allocated_class_id set) that links the allocating method to semantic_target_method_id. depth is traversal distance from the query root; only depth=1 records are direct root neighbors. call_sites defaults to depth=1; explicit depth includes transitive sites."
+        if compact {
+            let metadata = result.as_object_mut().unwrap();
+            for key in [
+                "depth_boundary_semantics",
+                "filter_semantics",
+                "annotation_semantics",
+                "component_semantics",
+            ] {
+                metadata.remove(key);
+            }
+            result["undecodable_methods"]
+                .as_object_mut()
+                .unwrap()
+                .remove("semantics");
+            result["analysis"] = json!(if options.semantic_edges
+                || options.interface_dispatch
+                || options.superclass_dispatch
+            {
+                "Static DEX calls and labelled inferred relationships"
+            } else {
+                "Static DEX declared calls"
+            });
+            result["edge_semantics"] = json!(COMPACT_EDGE_SEMANTICS);
         } else {
-            "Each record is one raw DEX invoke to callee_method_id. depth is traversal distance from the query root; only depth=1 records are direct root neighbors. call_sites defaults to depth=1; explicit depth includes transitive sites."
-        });
+            result["call_site_semantics"] = json!(if options.semantic_edges {
+                "Records mix two kinds of evidence, told apart by relationship. exact_declared_call and possible_*_dispatch records are one raw DEX invoke each to callee_method_id. semantic_edge records carry kind: possible_interface_dispatch and possible_virtual_dispatch are also one invoke each, while lambda_creation is one new-instance allocation (opcode new-instance, callee_method_id null, allocated_class_id set) that links the allocating method to semantic_target_method_id. depth is traversal distance from the query root; only depth=1 records are direct root neighbors. call_sites defaults to depth=1; explicit depth includes transitive sites."
+            } else {
+                "Each record is one raw DEX invoke to callee_method_id. depth is traversal distance from the query root; only depth=1 records are direct root neighbors. call_sites defaults to depth=1; explicit depth includes transitive sites."
+            });
+        }
+        let is_possible_dispatch = |site: &native_xrefs::CallSite| {
+            aliases.contains(&site.callee) && matches!(site.opcode, 0x6e | 0x74 | 0x72 | 0x78)
+        };
         let record_for = |i: usize, depth: usize| {
             if i >= declared {
-                return semantic_record(&t.semantic[i - declared], depth, &catalog);
+                let edge = &t.semantic[i - declared];
+                return if compact {
+                    json!({"caller_method_id":edge.from, "callee_method_id":edge.to, "depth":depth,
+                        "relationship":"semantic_edge", "kind":edge.kind})
+                } else {
+                    semantic_record(edge, depth, &catalog)
+                };
             }
-            let mut row = record(&t.sites[i], depth, &t.canonical_cache[&t.sites[i].callee]);
-            let inferred = aliases.contains(&t.sites[i].callee)
-                && matches!(t.sites[i].opcode, 0x6e | 0x74 | 0x72 | 0x78);
-            row["relationship"] = json!(if inferred {
-                if matches!(t.sites[i].opcode, 0x72 | 0x78) {
+            let site = &t.sites[i];
+            let inferred = is_possible_dispatch(site);
+            let relationship = if inferred {
+                if matches!(site.opcode, 0x72 | 0x78) {
                     "possible_interface_dispatch"
                 } else {
                     "possible_virtual_dispatch"
                 }
             } else {
                 "exact_declared_call"
-            });
+            };
+            if compact {
+                return json!({"caller_method_id":site.caller,
+                    "callee_method_id":if inferred { root } else { &site.callee },
+                    "depth":depth, "relationship":relationship});
+            }
+            let mut row = record(site, depth, &t.canonical_cache[&site.callee]);
+            row["relationship"] = json!(relationship);
             if inferred {
                 row["possible_implementation_method_id"] = json!(root);
             }
@@ -1581,11 +1621,7 @@ fn query_catalog_with_sites(
         let inferred = t
             .selected_sites
             .keys()
-            .filter(|&&i| {
-                i < declared
-                    && aliases.contains(&t.sites[i].callee)
-                    && matches!(t.sites[i].opcode, 0x6e | 0x74 | 0x72 | 0x78)
-            })
+            .filter(|&&i| i < declared && is_possible_dispatch(&t.sites[i]))
             .count();
         let mut semantic_kinds: BTreeMap<&str, usize> = BTreeMap::new();
         for &i in t.selected_sites.keys().filter(|&&i| i >= declared) {
@@ -1602,9 +1638,11 @@ fn query_catalog_with_sites(
         result["dispatch_through_superclasses"] = json!(options.superclass_dispatch);
         result["dispatch_expansion"] = json!(t.dispatch.status);
         result["dispatch_superclass_stop"] = json!(t.dispatch.stopped_at);
-        result["dispatch_expansion_semantics"] = json!(
-            "applied: invoke-virtual/invoke-interface sites whose raw target names the root member on a supertype of the root class (declaring or not) are added as possible dispatch. Superclasses count only while the root overrides their declarations under runtime rules. The first loaded superclass declaration the root does not override is named in dispatch_superclass_stop: neither it nor the non-declaring superclasses below it are inferred, because an invoke on any of them resolves to that declaration. A final or foreign-package package-private declaration also excludes every superclass above it (it holds their vtable slot); a private or static declaration is a direct method, so superclasses above it stay possible. Unloaded superclasses and interfaces anywhere in the ancestry remain possible. invoke-super, direct and static calls and sibling or unrelated receiver types are never added. skipped_*: no inference because the root is not a concrete instance method declared by its own loaded class."
-        );
+        if !compact {
+            result["dispatch_expansion_semantics"] = json!(
+                "applied: invoke-virtual/invoke-interface sites whose raw target names the root member on a supertype of the root class (declaring or not) are added as possible dispatch. Superclasses count only while the root overrides their declarations under runtime rules. The first loaded superclass declaration the root does not override is named in dispatch_superclass_stop: neither it nor the non-declaring superclasses below it are inferred, because an invoke on any of them resolves to that declaration. A final or foreign-package package-private declaration also excludes every superclass above it (it holds their vtable slot); a private or static declaration is a direct method, so superclasses above it stay possible. Unloaded superclasses and interfaces anywhere in the ancestry remain possible. invoke-super, direct and static calls and sibling or unrelated receiver types are never added. skipped_*: no inference because the root is not a concrete instance method declared by its own loaded class."
+            );
+        }
         let mut hash = Sha256::new();
         for (&i, &depth) in &t.selected_sites {
             check_cancel(cancel)?;
@@ -1621,7 +1659,7 @@ fn query_catalog_with_sites(
         let returned = records.len();
         let next = options.offset.saturating_add(returned);
         let has_more = next < total;
-        result["call_sites"] = json!(records);
+        result[if compact { "edges" } else { "call_sites" }] = json!(records);
         result["matching_total"] = json!(total);
         result["offset"] = json!(options.offset);
         result["limit"] = json!(options.limit);
@@ -1630,11 +1668,15 @@ fn query_catalog_with_sites(
         result["next_offset"] = if has_more { json!(next) } else { Value::Null };
         result["truncated"] = json!(false);
         result["source_hash"] = json!(format!("{:x}", hash.finalize()));
-        result["source_hash_semantics"] = json!(
+        result["source_hash_semantics"] = json!(if compact {
+            COMPACT_HASH_SEMANTICS
+        } else {
             "SHA-256 of every matching compact record in deterministic order, serialized as JSON followed by a newline; independent of offset and limit"
-        );
-        result["call_site_offset_units"] =
-            json!("DEX code units (16-bit), relative to the caller method instruction array");
+        });
+        if !compact {
+            result["call_site_offset_units"] =
+                json!("DEX code units (16-bit), relative to the caller method instruction array");
+        }
         check_cancel(cancel)?;
         return Ok(result);
     }
@@ -2120,6 +2162,28 @@ mod tests {
             offset = result["next_offset"].as_u64().unwrap();
         }
         assert_eq!(all.len(), 86);
+        let expected = all.iter().map(|site| json!({
+            "caller_method_id":site["caller_method_id"], "callee_method_id":site["raw_callee_method_id"],
+            "depth":site["depth"], "relationship":"exact_declared_call"
+        })).collect::<Vec<_>>();
+        let mut compact = Vec::new();
+        let mut next = Some(0);
+        let mut compact_hash = None;
+        while let Some(offset) = next {
+            let page = run(
+                &classes,
+                "target.Root.run()V",
+                json!({"direction":"callers","projection":"compact","offset":offset,"limit":17}),
+            );
+            assert_eq!(page["matching_total"], 86);
+            assert!(page.get("call_sites").is_none());
+            assert_eq!(page["depth"], 1);
+            let hash = compact_hash.get_or_insert_with(|| page["source_hash"].clone());
+            assert_eq!(&page["source_hash"], hash);
+            compact.extend(page["edges"].as_array().unwrap().iter().cloned());
+            next = page["next_offset"].as_u64();
+        }
+        assert_eq!(compact, expected);
         assert_eq!(
             all.iter()
                 .filter(|r| r["caller_method_id"] == "app.Callers.overload(I)V")
@@ -2954,6 +3018,36 @@ mod tests {
                 assert_eq!(site["possible_implementation_method_id"], "p.Impl.run()V");
             }
         }
+        let compact = both(
+            "p.Impl.run()V",
+            json!({"projection":"compact","direction":"callers","dispatch_through_interfaces":true,"dispatch_through_superclasses":true}),
+        );
+        assert_eq!(compact["matching_total"], full["matching_total"]);
+        assert_eq!(
+            compact["exact_matching_total"],
+            full["exact_matching_total"]
+        );
+        assert_eq!(
+            compact["possible_dispatch_total"],
+            full["possible_dispatch_total"]
+        );
+        for (edge, site) in compact["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(full["call_sites"].as_array().unwrap())
+        {
+            let callee = site
+                .get("possible_implementation_method_id")
+                .unwrap_or(&site["raw_callee_method_id"]);
+            assert_eq!(
+                edge,
+                &json!({
+                    "caller_method_id":site["caller_method_id"], "callee_method_id":callee,
+                    "depth":site["depth"], "relationship":site["relationship"]
+                })
+            );
+        }
         let supers = both(
             "p.Impl.run()V",
             json!({"projection":"call_sites","direction":"callers","dispatch_through_superclasses":true}),
@@ -3283,6 +3377,35 @@ mod tests {
         );
         assert_eq!(dispatch["confidence"], "possible");
         assert_eq!(dispatch["depth"], 2);
+
+        let mut compact_args = deep.clone();
+        compact_args["projection"] = json!("compact");
+        compact_args["limit"] = json!(2);
+        let mut expected = Vec::new();
+        for row in rows {
+            let callee = row
+                .get("semantic_target_method_id")
+                .unwrap_or(&row["raw_callee_method_id"]);
+            let mut edge = json!({
+                "caller_method_id":row["caller_method_id"], "callee_method_id":callee,
+                "depth":row["depth"], "relationship":row["relationship"]
+            });
+            if let Some(kind) = row.get("kind") {
+                edge["kind"] = kind.clone();
+            }
+            expected.push(edge);
+        }
+        let mut actual = Vec::new();
+        for offset in [0, 2, 4] {
+            compact_args["offset"] = json!(offset);
+            let scan = run(&classes, root, compact_args.clone());
+            assert_eq!(scan, cached(root, &compact_args));
+            assert_eq!(scan["semantic_edges"], result["semantic_edges"]);
+            assert_eq!(scan["exact_matching_total"], result["exact_matching_total"]);
+            assert_eq!(scan["scan_complete"], result["scan_complete"]);
+            actual.extend(scan["edges"].as_array().unwrap().iter().cloned());
+        }
+        assert_eq!(actual, expected);
 
         let plain = run(
             &classes,

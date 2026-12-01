@@ -265,6 +265,9 @@ pub(super) fn resolve(args: &Value, control: &gateway::RequestControl) -> Result
     result["registry_changed"] = json!(changed);
     if changed {
         result["discovery_complete"] = json!(false);
+        result["selection"]["recommended_pin"] = Value::Null;
+        result["selection"]["recommendation_provisional"] = Value::Null;
+        result["selection"]["recommendation_status"] = json!("registry_changed");
         if result["selection"]["status"] != "ambiguous" {
             result["selection"]["status"] = if result["selection"]["candidates"]
                 .as_array()
@@ -334,6 +337,8 @@ fn resolve_snapshot(
         && scan.uncertain == 0
         && !duplicate_candidate;
     let mut selection = feedback::selection(&scan.items, &filters, complete);
+    selection["recommendation_scope"] = json!({"kind":"registry_snapshot",
+        "checked_registrations":scan.checked,"before_result_pagination":true});
     selection["hint"] = json!(
         "Selection requires exactly one healthy exact match across the inspected registry snapshot. Use the returned instance_id and project_id together."
     );
@@ -349,6 +354,58 @@ fn resolve_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recommendation_counts_all_checked_matches_before_result_pagination() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let entries: Vec<_> = (0..3).map(|i| entry(i, address)).collect();
+        let serving = thread::spawn(move || {
+            for _ in 0..7 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let request = read_frame(&mut BufReader::new(&mut stream))
+                    .unwrap()
+                    .unwrap();
+                let id = request["instance_id"].as_str().unwrap();
+                let info = if id == "instance-02" {
+                    json!({"instance_id":id,"state":"Loading"})
+                } else {
+                    json!({"instance_id":id,"state":"Running","project_id":format!("project-{id}"),"package_name":"sample.app","apk_sha256":"a".repeat(64)})
+                };
+                write_frame(&mut stream, &json!({"result":info})).unwrap();
+            }
+        });
+        let args = json!({"package_name":"sample.app","limit":1});
+        let first = discover_snapshot(&entries, &args, true).unwrap();
+        let second = discover_snapshot(
+            &entries,
+            &json!({"offset":1,"package_name":"sample.app","limit":1}),
+            true,
+        )
+        .unwrap();
+        let partial = discover_snapshot(&entries[..1], &args, false).unwrap();
+        serving.join().unwrap();
+        for result in [first, second] {
+            assert_eq!(result["items"].as_array().unwrap().len(), 1);
+            assert_eq!(result["selection"]["reachable_exact_match_count"], 2);
+            assert!(result["selection"]["recommended_pin"].is_null());
+            assert_eq!(
+                result["selection"]["recommendation_scope"]["checked_registrations"],
+                3
+            );
+        }
+        assert_eq!(partial["selection"]["reachable_exact_match_count"], 1);
+        assert_eq!(
+            partial["selection"]["recommended_pin"]["instance_id"],
+            "instance-00"
+        );
+        assert_eq!(partial["selection"]["recommendation_provisional"], true);
+        assert_eq!(partial["discovery_complete"], false);
+        assert!(partial["selection"]["exact_match_unique"].is_null());
+    }
 
     fn entry(index: usize, address: SocketAddr) -> Registration {
         Registration {

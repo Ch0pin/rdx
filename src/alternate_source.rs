@@ -1,5 +1,9 @@
 //! Optional isolated class decompilation. Bulk render paths never call this module.
-use crate::{engine::DecompiledCode, package_container::PackageContainer};
+mod navigation;
+use crate::{
+    engine::{CodeLink, DecompiledCode},
+    package_container::PackageContainer,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -973,6 +977,16 @@ pub fn original_dex_method_offset(payload: &str) -> Option<usize> {
 }
 
 fn substitute(code: &mut DecompiledCode, coverage: &mut Value, response: &Response) -> usize {
+    struct Replacement {
+        begin: usize,
+        end: usize,
+        text: String,
+        original_offset: usize,
+        java_offset: usize,
+        navigation: navigation::Navigation,
+        method_id: String,
+        dex_declaration: Option<CodeLink>,
+    }
     let mut replacements = Vec::new();
     let requested: BTreeSet<_> = coverage["methods"]
         .as_array()
@@ -1068,19 +1082,54 @@ fn substitute(code: &mut DecompiledCode, coverage: &mut Value, response: &Respon
                 )
             })
             .collect();
-        let payload = format!(
-            "// method_id={}; native_failure={}; original DEX: dex://{}\n{}{original}",
+        let details = format!(
+            "// method_id={}; native_failure={}; original DEX: dex://{}\n{}",
             serde_json::to_string(&alternate.id).unwrap(),
             method["reason"],
             response.class,
             diagnostic_lines,
         );
-        let text = format!(
-            "// {warning}\n{ORIGINAL_DEX_BEGIN}{}\n{payload}{ORIGINAL_DEX_END}\n{java}\n",
-            payload.len()
+        let prefix = format!(
+            "// {warning}\n{ORIGINAL_DEX_BEGIN}{}\n{details}",
+            details.len() + original.len()
         );
-        method["original_dex"] = json!({"method_id":alternate.id,"preserved":true,"inline_bytes":original.len(),"folded_by_default":true,"source_links":false});
-        replacements.push((begin, end, text));
+        let original_offset = prefix.chars().count();
+        let mut text = format!("{prefix}{original}{ORIGINAL_DEX_END}\n");
+        let java_offset = text.chars().count();
+        text.push_str(java);
+        text.push('\n');
+        let start = code.source[..begin].chars().count();
+        let finish = start + original.chars().count();
+        let original_links: Vec<_> = code
+            .links
+            .iter()
+            .filter(|link| link.start >= start && link.end <= finish)
+            .collect();
+        let navigation = navigation::project(java, &alternate.id, &original_links);
+        let dex_name = original
+            .find(".method ")
+            .map(|offset| offset + ".method ".len());
+        let dex_declaration = dex_name
+            .filter(|offset| original[*offset..].starts_with(&alternate.id))
+            .map(|offset| CodeLink {
+                start: original[..offset].chars().count(),
+                end: original[..offset].chars().count() + alternate.id.chars().count(),
+                label: alternate.id.clone(),
+            });
+        method["original_dex"] = json!({"method_id":alternate.id,"preserved":true,"inline_bytes":original.len(),"folded_by_default":true,"source_links":true});
+        method["navigation"] = json!({"declaration_linked":navigation.definition.is_some(),
+            "java_symbol_links":navigation.links.len(),"symbol_scan_complete":navigation.complete,
+            "basis":"Original DEX identities; unambiguous printed-symbol matches in unverified Java. No Java-to-instruction mapping is implied."});
+        replacements.push(Replacement {
+            begin,
+            end,
+            text,
+            original_offset,
+            java_offset,
+            navigation,
+            method_id: alternate.id.clone(),
+            dex_declaration,
+        });
         method["origin"] = json!(response.backend);
         method["representation"] = json!("alternate_java_unverified");
         method["native_status"] = json!("dex-fallback");
@@ -1088,29 +1137,69 @@ fn substitute(code: &mut DecompiledCode, coverage: &mut Value, response: &Respon
         method["status"] = json!("alternate-decompiled");
         method["declaration_offset"] = Value::Null;
     }
-    replacements.sort_by_key(|(start, _, _)| *start);
-    for (begin, end, text) in replacements.iter().rev() {
-        let start = code.source[..*begin].chars().count();
-        let finish = code.source[..*end].chars().count();
-        let delta = text.chars().count() as isize - (finish - start) as isize;
-        code.links
-            .retain(|link| link.end <= start || link.start >= finish);
-        code.definitions
-            .retain(|definition| definition.end <= start || definition.start >= finish);
+    replacements.sort_by_key(|edit| edit.begin);
+    for edit in replacements.iter().rev() {
+        let start = code.source[..edit.begin].chars().count();
+        let finish = code.source[..edit.end].chars().count();
+        let delta = edit.text.chars().count() as isize - (finish - start) as isize;
+        code.links.retain(|link| {
+            link.end <= start || link.start >= finish || (link.start >= start && link.end <= finish)
+        });
+        let mut dex_declarations = Vec::new();
+        code.definitions.retain_mut(|definition| {
+            if definition.start >= start && definition.end <= finish {
+                if definition.kind == "method" {
+                    dex_declarations.push(CodeLink {
+                        start: definition.start + edit.original_offset,
+                        end: definition.end + edit.original_offset,
+                        label: edit.method_id.clone(),
+                    });
+                    if edit.navigation.definition.is_some() {
+                        return false;
+                    }
+                }
+                definition.start += edit.original_offset;
+                definition.end += edit.original_offset;
+            } else if definition.start >= finish {
+                definition.start = definition.start.saturating_add_signed(delta);
+                definition.end = definition.end.saturating_add_signed(delta);
+            } else if definition.start < finish && definition.end > start {
+                return false;
+            }
+            true
+        });
         for link in &mut code.links {
-            if link.start >= finish {
+            if link.start >= start && link.end <= finish {
+                link.start += edit.original_offset;
+                link.end += edit.original_offset;
+            } else if link.start >= finish {
                 link.start = link.start.saturating_add_signed(delta);
                 link.end = link.end.saturating_add_signed(delta);
             }
         }
-        for definition in &mut code.definitions {
-            if definition.start >= finish {
-                definition.start = definition.start.saturating_add_signed(delta);
-                definition.end = definition.end.saturating_add_signed(delta);
-            }
+        code.links.extend(dex_declarations);
+        if let Some(mut link) = edit.dex_declaration.clone() {
+            link.start += start + edit.original_offset;
+            link.end += start + edit.original_offset;
+            code.links.push(link);
         }
-        code.source.replace_range(*begin..*end, text);
+        code.links
+            .extend(edit.navigation.links.iter().cloned().map(|mut link| {
+                link.start += start + edit.java_offset;
+                link.end += start + edit.java_offset;
+                link
+            }));
+        if let Some(mut definition) = edit.navigation.definition.clone() {
+            definition.start += start + edit.java_offset;
+            definition.end += start + edit.java_offset;
+            code.definitions.push(definition);
+        }
+        code.source.replace_range(edit.begin..edit.end, &edit.text);
     }
+    code.links.sort_by_key(|link| (link.start, link.end));
+    code.links
+        .dedup_by(|a, b| a.start == b.start && a.end == b.end && a.label == b.label);
+    code.definitions.sort_by_key(|definition| definition.start);
     // Native reconstruction quality and displayed representations are separate.
     coverage["native_counts"] = coverage["counts"].clone();
     let native_fallbacks = coverage["counts"]["dex-fallback"].as_u64().unwrap_or(0);
@@ -1133,8 +1222,144 @@ fn substitute(code: &mut DecompiledCode, coverage: &mut Value, response: &Respon
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{CodeDefinition, CodeLink};
+    use crate::engine::{CodeDefinition, CodeLink, DecompilerEngine};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn fallback_navigation_preserves_dex_links_and_prefers_java_declarations() {
+        let raws = [
+            ".method sample.C.run()V // access=0x9\n    invoke-static {}, java.lang.System.gc()V\n.end method\n",
+            ".method sample.C.work(I)I // access=0x9\n    invoke-static {}, java.lang.System.gc()V\n.end method\n",
+        ];
+        for backend in [BACKEND, RADGUARD_BACKEND] {
+            let source = format!("// café 🦀\n{}{}", raws[0], raws[1]);
+            let mut code = DecompiledCode {
+                source: source.clone(),
+                source_hash: String::new(),
+                links: vec![],
+                definitions: vec![],
+            };
+            let mut methods = Vec::new();
+            for (raw, id, name) in [
+                (raws[0], "sample.C.run()V", "run"),
+                (raws[1], "sample.C.work(I)I", "work"),
+            ] {
+                let byte = source.find(raw).unwrap();
+                let start = source[..byte].chars().count() + 8;
+                code.definitions.push(CodeDefinition {
+                    start,
+                    end: start + id.len(),
+                    kind: "method".into(),
+                    name: name.into(),
+                });
+                let call = byte + raw.find("java.lang.System.gc()V").unwrap();
+                let start = source[..call].chars().count();
+                code.links.push(CodeLink {
+                    start,
+                    end: start + "java.lang.System.gc()V".len(),
+                    label: "java.lang.System.gc()V".into(),
+                });
+                methods.push(json!({"method_id":id,"status":"dex-fallback","reason":"fixture","declaration_offset":{"start":code.definitions.last().unwrap().start}}));
+            }
+            let mut coverage =
+                json!({"methods":methods,"counts":{"dex-fallback":2},"java_complete":false});
+            let mut result = response(
+                "sample.C",
+                vec![
+                    candidate(
+                        "sample.C.run()V",
+                        "public void run() { java.lang.System.gc(); }",
+                    ),
+                    candidate(
+                        "sample.C.work(I)I",
+                        "public int work(int n) { java.lang.System.gc(); return n; }",
+                    ),
+                ],
+            );
+            result.backend = backend.into();
+            assert_eq!(substitute(&mut code, &mut coverage, &result), 2);
+            prepend(&mut code, "// 🔎\n");
+            crate::source_coverage::refresh_offsets(&mut coverage, &code);
+            assert_eq!(code.definitions.len(), 2);
+            for raw in raws {
+                let byte =
+                    code.source.find(raw).unwrap() + raw.find("java.lang.System.gc()V").unwrap();
+                let start = code.source[..byte].chars().count();
+                assert!(
+                    code.links
+                        .iter()
+                        .any(|link| link.start == start && link.label == "java.lang.System.gc()V")
+                );
+            }
+            let chars: Vec<_> = code.source.chars().collect();
+            assert_eq!(
+                code.links
+                    .iter()
+                    .filter(|link| link.label == "java.lang.System.gc()V"
+                        && chars[link.start..link.end].iter().collect::<String>() == "gc")
+                    .count(),
+                2
+            );
+            for method in coverage["methods"].as_array().unwrap() {
+                let start = method["declaration_offset"]["start"].as_u64().unwrap() as usize;
+                assert!(
+                    code.links
+                        .iter()
+                        .any(|link| link.start == start && method["method_id"] == link.label)
+                );
+                assert_eq!(method["original_dex"]["source_links"], true);
+            }
+            assert!(
+                code.links
+                    .windows(2)
+                    .all(|pair| pair[0].end <= pair[1].start)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the separately built Androguard and RadGuard helpers"]
+    fn fallback_navigation_real_backends_use_original_dex_identities() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/androguard_context.dex");
+        let mut engine = crate::engine::NativeEngine::default();
+        engine.open(&path).unwrap();
+        let class = engine.dex_class("sample.Collision").unwrap();
+        for backend in [FallbackEngine::Androguard, FallbackEngine::RadGuard] {
+            let output =
+                Command::new(helper_path_for(backend).expect("set the helper environment paths"))
+                    .arg(&path)
+                    .arg("sample.Collision")
+                    .output()
+                    .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let response: Response = serde_json::from_slice(&output.stdout).unwrap();
+            let mut code = crate::native_engine::disassembly::render("sample.Collision", class);
+            let methods:Vec<_>=class.methods.iter().map(|m| {
+                let id=crate::native_engine::disassembly::method_id(m);
+                let byte=code.source.find(&format!(".method {id} ")).unwrap();
+                json!({"method_id":id,"status":"dex-fallback","reason":"navigation fixture","declaration_offset":{"start":code.source[..byte].chars().count()+8}})
+            }).collect();
+            let mut coverage = json!({"counts":{"dex-fallback":methods.len()},"methods":methods,"java_complete":false});
+            assert!(substitute(&mut code, &mut coverage, &response) > 0);
+            let chars: Vec<_> = code.source.chars().collect();
+            assert!(
+                code.links
+                    .iter()
+                    .any(|link| link.label == "java.util.Date.getTime()J"
+                        && chars[link.start..link.end].iter().collect::<String>() == "getTime"),
+                "{}",
+                code.source
+            );
+            assert!(code.links.iter().any(|link| link.label
+                == "sample.Collision.external(Ljava/util/Date;)J"
+                && chars[link.start..link.end].iter().collect::<String>() == "external"));
+        }
+    }
 
     #[test]
     fn statm_reports_released_address_spaces_and_preserves_memory_limits() {
@@ -1336,13 +1561,19 @@ mod tests {
         assert!(code.source.contains("original reason"));
         assert_eq!(coverage["methods"][0]["reason"], "original reason");
         assert_eq!(coverage["methods"][0]["declaration_offset"], Value::Null);
-        assert!(code.definitions.is_empty());
-        assert_eq!(code.links.len(), 2);
+        assert_eq!(code.definitions.len(), 1);
+        assert_eq!(code.links.len(), 4);
+        assert_eq!(code.definitions[0].name, "same");
+        crate::source_coverage::refresh_offsets(&mut coverage, &code);
+        assert!(coverage["methods"][0]["declaration_offset"]["start"].is_number());
+        let later = code
+            .links
+            .iter()
+            .find(|link| link.label == "sample.Target.later()I")
+            .unwrap();
         let chars: Vec<_> = code.source.chars().collect();
         assert_eq!(
-            chars[code.links[1].start..code.links[1].end]
-                .iter()
-                .collect::<String>(),
+            chars[later.start..later.end].iter().collect::<String>(),
             "later"
         );
     }
@@ -1381,7 +1612,13 @@ mod tests {
             coverage["methods"][0]["original_dex"]["inline_bytes"],
             raw.len()
         );
-        assert!(code.links.is_empty() && code.definitions.is_empty());
+        assert_eq!(
+            code.links.len(),
+            1,
+            "exact DEX declaration stays actionable even for malformed Java"
+        );
+        assert_eq!(code.links[0].label, "sample.A.<clinit>()V");
+        assert!(code.definitions.is_empty());
     }
 
     #[test]

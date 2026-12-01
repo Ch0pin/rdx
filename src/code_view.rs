@@ -1149,7 +1149,7 @@ impl CodeDocument {
                             let go = ui.add_enabled(
                                 self.menu_link.is_some(),
                                 egui::Button::new("Go to declaration"),
-                            );
+                            ).on_disabled_hover_text("Select a linked symbol. For fallback methods, exact references are available under Original DEX.");
                             #[cfg(test)]
                             self.menu_items.push((
                                 "Go to declaration".into(),
@@ -2964,6 +2964,96 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn fallback_links_keep_context_actions_with_original_dex_collapsed_or_expanded() {
+        use rdx::alternate_source::{ORIGINAL_DEX_BEGIN, ORIGINAL_DEX_END, RADGUARD_WARNING};
+        let dex = ".method sample.C.run()V // access=0x1\n    invoke-static {}, sample.Target.go()V\n.end method\n";
+        let source = format!(
+            "// café 🦀\n// {RADGUARD_WARNING}\n{ORIGINAL_DEX_BEGIN}{}\n{dex}{ORIGINAL_DEX_END}\npublic void run() {{ sample.Target.go(); }}\n",
+            dex.len()
+        );
+        let scalar = |byte| source[..byte].chars().count();
+        let java_start = scalar(source.rfind("run()").unwrap());
+        let dex_start = scalar(source.find("sample.Target.go()V").unwrap());
+        for expanded in [false, true] {
+            let context = egui::Context::default();
+            let mut doc = CodeDocument::new(source.clone(), "java");
+            doc.set_links(vec![
+                CodeLink {
+                    start: dex_start,
+                    end: dex_start + "sample.Target.go()V".len(),
+                    label: "sample.Target.go()V".into(),
+                },
+                CodeLink {
+                    start: java_start,
+                    end: java_start + 3,
+                    label: "sample.C.run()V".into(),
+                },
+            ]);
+            doc.set_usages_enabled(true);
+            doc.metadata_fold.as_mut().unwrap().folds[0].expanded = expanded;
+            let render = |doc: &mut CodeDocument, time, events| {
+                context.run(
+                    egui::RawInput {
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            doc.show(ui, CodeTheme::Ocean, 14.0);
+                        });
+                    },
+                )
+            };
+            render(&mut doc, 0.0, vec![]);
+            let target = if expanded {
+                dex_start + 1
+            } else {
+                java_start + 1
+            };
+            let display = doc.source_to_display(target);
+            let galley = &doc.cache.as_ref().unwrap().galley;
+            let left = galley.pos_from_ccursor(egui::text::CCursor::new(display));
+            let right = galley.pos_from_ccursor(egui::text::CCursor::new(display + 1));
+            let point = doc.last_galley_pos.unwrap()
+                + egui::vec2((left.left() + right.left()) / 2.0, left.center().y);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            render(
+                &mut doc,
+                0.1,
+                vec![egui::Event::PointerMoved(point), button(true)],
+            );
+            render(&mut doc, 0.2, vec![button(false)]);
+            render(&mut doc, 0.3, vec![]);
+            for name in [
+                "Go to declaration",
+                "Find usages",
+                "Method references",
+                "Copy symbol name",
+                "Copy as Frida snippet",
+            ] {
+                assert!(
+                    doc.menu_items.iter().find(|item| item.0 == name).unwrap().2,
+                    "{name}, expanded={expanded}"
+                );
+            }
+            assert_eq!(
+                doc.menu_link.as_ref().unwrap().label,
+                if expanded {
+                    "sample.Target.go()V"
+                } else {
+                    "sample.C.run()V"
+                }
+            );
+        }
+    }
+
     #[test]
     fn context_menu_navigates_copies_and_preserves_selection() {
         for (action, blank, metadata, usages_enabled) in [

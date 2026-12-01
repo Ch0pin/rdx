@@ -10,6 +10,12 @@ Expand **Original DEX** to inspect the exact original method, native failure rea
 and alternate diagnostics. RadGuard produces Java-like pseudocode; displaying a
 method does not establish Java compilation or semantic equivalence.
 
+Fallback method declarations retain their exact DEX identity for navigation, usages
+and call-graph actions. Original DEX retains its symbol links. Unverified Java
+references are linked only for unique matching original DEX symbols; ambiguous
+overloads remain unlinked. These are symbol links, not Java-to-instruction source
+maps. Expand Original DEX for exact references when a Java token is unresolved.
+
 The native helper is bundled beside RDX on macOS and Linux. It runs in a separate
 process, with a 30 second timeout, 512 MiB sampled resident-memory ceiling, 8 MiB
 output ceiling, and a 64 MiB per-project disk cache shared across fallback engines.

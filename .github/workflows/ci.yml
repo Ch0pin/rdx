@@ -78,5 +78,6 @@ jobs:
           "$helper" tests/fixtures/hello.dex sample.Hello > radguard-smoke.json
           python -c "import json; d=json.load(open('radguard-smoke.json')); assert d['class']=='sample.Hello'; assert d['methods'][0]['id']=='sample.Hello.answer()I'; assert 'return 42;' in d['methods'][0]['java']"
           RDX_RADGUARD_HELPER="$helper" cargo test --locked --test radguard_real -- --ignored
+          RDX_ANDROGUARD_HELPER="$PWD/tools/androguard-helper/target/${{ matrix.target }}/release/rdx-androguard-helper" RDX_RADGUARD_HELPER="$helper" cargo test --locked --lib fallback_navigation_real_backends -- --ignored
           cargo test --locked --manifest-path tools/radguard-helper/Cargo.toml --target-dir target
       # Ignored corpus tests require locally supplied APKs; never publish those inputs.

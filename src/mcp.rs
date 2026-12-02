@@ -157,7 +157,7 @@ struct LoadedProject {
 impl LoadedProject {
     fn from_snapshot(snapshot: ProjectSnapshot, stop: Arc<AtomicBool>) -> Result<Self> {
         let ProjectSnapshot {
-            mut engine,
+            engine,
             project,
             identity,
         } = snapshot;
@@ -507,7 +507,14 @@ impl Server {
                     }
                     let response = match response {
                         Ok(result) => json!({"result":result}),
-                        Err(error) => json!({"error":format!("{error:#}")}),
+                        Err(error) => {
+                            let mut frame = json!({"error":format!("{error:#}")});
+                            if let Some(empty) = error.downcast_ref::<exports::NoClasses>() {
+                                frame["error_details"] =
+                                    json!({"code":"NO_CLASSES","details":empty.details});
+                            }
+                            frame
+                        }
                     };
                     if let Err(error) = write_response(&mut stream, &response) {
                         status.lock().unwrap().last_error = format!("Transport write: {error:#}");
@@ -1234,7 +1241,13 @@ fn dispatch(
         let method_name = required(&normalized, "method_name")?;
         let descriptor = normalized["descriptor"].as_str();
         let owner = resolve_class_id(project, class_name)?;
-        let method_id = review::named_member(engine, owner, method_name, descriptor, true)?;
+        let method_id = review::named_member(
+            engine,
+            owner,
+            method_name,
+            descriptor,
+            review::MemberLookup::Method,
+        )?;
         let method_id = crate::method_lookup::normalize(&method_id)?;
         let mut selector = json!({"class_name":class_name,"method_name":method_name});
         if let Some(descriptor) = descriptor {
@@ -1588,12 +1601,7 @@ fn dispatch_resolved(
         "export_package_source" => discovery::export_package(engine,project,args,cancel),
         "search_resource_xml" | "list_nav_deeplinks" | "find_layout_references" => xml_discovery::search(engine,project,name,args,cancel),
         "find_webview_chooser_flows" => chooser::search(engine,project,args,cancel),
-        "get_class_source" => {
-            let (code, coverage) = engine.decompile_class_source_report(required(args,"class_id")?, cancel)?;
-            let mut result = text_page(code.source, args, "java-or-mixed-dex")?;
-            result["coverage"] = coverage;
-            Ok(result)
-        },
+        "get_class_source" => review::class_source(engine,args,cancel),
         "get_class_disassembly"=> {let name=required(args,"class_id")?; let class=engine.dex_class(name).context("SYMBOL_NOT_FOUND")?; text_page(crate::native_engine::disassembly::render(name,class).source,args,"rdx-dex")},
         "get_methods_of_class"|"get_fields_of_class"=>{
             let owner=required(args,"class_id")?;
@@ -1602,7 +1610,10 @@ fn dispatch_resolved(
         },
         "find_implementations"=> {
             let root = required(args,"class_id")?;
-            let mut result = page(engine.implementation_names(root,cancel)?.into_iter().map(|c|json!({"class_id":c})).collect(),args)?;
+            let selector = args["declares_method"].as_str().map(review::declaration_filter).transpose()?;
+            let candidates = engine.implementation_names(root,cancel)?;
+            let (items, filter_coverage) = review::implementation_items(engine,candidates,selector,cancel)?;
+            let mut result = page(items,args)?;
             let mut external = std::collections::BTreeSet::new();
             for name in &project.classes {
                 ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
@@ -1618,6 +1629,10 @@ fn dispatch_resolved(
             result["referenced_type"] = json!(engine.references_type(root));
             result["declared_hierarchy_edge"] = json!(engine.references_supertype(root));
             result["coverage"] = json!({"loaded_classes_scanned":project.classes.len(),"declared_edge_scan_complete":true,"external_ancestry_complete":external.is_empty(),"unavailable_parent_definitions":external.len(),"scope":"Known DEX superclass/interface edges. Zero results means zero known implementations; references in signatures or instructions alone do not establish inheritance. External and dynamically loaded ancestry may be unavailable."});
+            if let Some(filter_coverage) = filter_coverage {
+                result["coverage"]["declares_method"] = filter_coverage;
+                result["coverage"]["scope"] = json!("Known DEX superclass/interface edges with exact own-method declarations. Zero results means zero matching known implementations. External and dynamically loaded ancestry may be unavailable.");
+            }
             Ok(result)
         },
         "find_direct_subclasses"=>page(engine.direct_subclass_names(required(args,"class_id")?).iter().map(|c|json!({"class_id":c})).collect(),args),
@@ -1756,6 +1771,16 @@ fn remote_controlled(
     .context("INSTANCE_TRANSPORT_ERROR: GUI read failed; retry the read-only query")?
     .context("INSTANCE_DISCONNECTED: GUI closed the connection; rediscover instances")?;
     if let Some(error) = reply["error"].as_str() {
+        if name == "export_package_source"
+            && error.starts_with("NO_CLASSES:")
+            && reply["error_details"]["code"] == "NO_CLASSES"
+            && let Some(details) = reply["error_details"]["details"].as_object()
+        {
+            return Err(exports::NoClasses {
+                details: json!(details),
+            }
+            .into());
+        }
         if (error == "Unknown tool" || error == format!("Unknown tool: {name}"))
             && tools_list()["tools"]
                 .as_array()
@@ -1851,7 +1876,7 @@ fn tools_list() -> Value {
         ),
         (
             "export_package_source",
-            "Start a source export for one package_prefix or a union of up to 64 prefixes. An empty string selects all classes. One worker per project exports each matching class once in deterministic order. Poll get_export_status; cancel with cancel_export. Durable export-status.json and completion.json describe progress, errors and interruption; resume=true validates the same out_path, APK, renderer and normalized package scope. Numeric paths and manifest.jsonl preserve case-colliding identities. background=false waits synchronously and remains subject to the transport deadline.",
+            "Start a source export for one package_prefix or a union of up to 64 prefixes. An empty string selects all classes. An unmatched scope returns NO_CLASSES and candidate scopes; the requested scope is used exactly. One worker per project exports each matching class once in deterministic order. Poll get_export_status; cancel with cancel_export. Durable export-status.json and completion.json describe progress, errors and interruption; resume=true validates the same out_path, APK, renderer and normalized package scope. Numeric paths and manifest.jsonl preserve case-colliding identities. background=false waits synchronously and remains subject to the transport deadline.",
             vec!["out_path", "package_prefix"],
             true,
         ),
@@ -1881,7 +1906,7 @@ fn tools_list() -> Value {
         ),
         (
             "export_source",
-            "Export complete class or method source plus coverage.json into a NEW absolute directory supplied as out_path. Returns paths, hashes, byte size and project identity. Never overwrites existing paths. Select class_name (or class_id), method_id, or class_name plus method_name/descriptor. format=dex is available for method export.",
+            "Export complete class or method source plus coverage.json into a NEW absolute directory supplied as out_path. Set create_parents=true to create missing parent directories. Returns paths, hashes, byte size and project identity. Never overwrites existing paths. Select class_name (or class_id), method_id, or class_name plus method_name/descriptor. format=dex is available for method export.",
             vec!["out_path"],
             true,
         ),
@@ -2055,7 +2080,7 @@ fn tools_list() -> Value {
         ),
         (
             "get_class_source",
-            "Read Java or mixed Java/DEX source with per-method decompiled/dex-fallback/omitted status and reasons. class_id or class_name accepts FQCN or unique short name. limit (alias max_chars) counts Unicode characters. Follow next_offset until null; full_text_in_response distinguishes a whole document from a slice. Coverage describes the entire class, not just this page; decompiled status is not a proof of semantic equivalence.",
+            "Read Java or mixed Java/DEX source with per-method decompiled/dex-fallback/omitted status and reasons. class_id or class_name accepts FQCN or unique short name. Set method_name and optional full DEX descriptor to start near a declaration owned by this class. Explicit offset remains absolute; follow next_offset and reuse source_hash for safe continuation. limit (alias max_chars) counts Unicode characters. full_text_in_response distinguishes a whole document from a slice. Coverage describes the entire class, not just this page; decompiled status is not a proof of semantic equivalence.",
             vec!["class_id"],
             true,
         ),
@@ -2103,7 +2128,7 @@ fn tools_list() -> Value {
         ),
         (
             "find_implementations",
-            "List concrete implementations, including transitive app-declared superclass/interface edges. class_id or class_name accepts loaded classes or FQCN/DEX descriptors or unique short names of referenced external supertypes; framework definitions need not be bundled.",
+            "List concrete implementations, including transitive app-declared superclass/interface edges. class_id or class_name accepts loaded classes or FQCN/DEX descriptors or unique short names of referenced external supertypes; framework definitions need not be bundled. Optional declares_method filters each candidate's own DEX declarations by exact method name, parameters and return type before pagination.",
             vec!["class_id"],
             true,
         ),
@@ -2158,6 +2183,16 @@ fn tools_list() -> Value {
             properties.insert("background".into(),json!({"type":"boolean","default":true}));
             properties.insert("resume".into(),json!({"type":"boolean","default":false}));
             properties.insert("package_prefix".into(),json!({"type":["string","array"],"minLength":0,"minItems":1,"maxItems":64,"items":{"type":"string","minLength":1},"description":"One dotted package/class prefix or the union of up to 64 prefixes, matched at package boundaries. A normalized list must fit in 16 KiB of JSON. An empty string selects all classes. Trailing dots, order and repeated prefixes do not affect resume identity."}));
+        }
+        if name=="export_source" {
+            properties.insert("create_parents".into(),json!({"type":"boolean","default":false,"description":"Create missing parent directories after resolving and rendering the requested source. out_path must still name a new directory."}));
+        }
+        if name=="get_class_source" {
+            properties.insert("method_name".into(),json!({"type":"string","minLength":1,"description":"Anchor an initial Unicode text window near this class's own method declaration. An explicit offset selects an absolute position in the same full class source."}));
+            properties.insert("descriptor".into(),json!({"type":"string","minLength":1,"description":"With method_name, select a full DEX descriptor, for example (I)I. An ambiguous name returns candidate IDs."}));
+        }
+        if name=="find_implementations" {
+            properties.insert("declares_method".into(),json!({"type":"string","minLength":1,"description":"Exact own declaration selector with method name, parameter and return descriptors, e.g. draw(Landroid/graphics/Canvas;)V. Includes matching bridge declarations and excludes inherited-only methods."}));
         }
         if name=="open_apk" {
             properties.insert("load_profile".into(),json!({"type":"string","enum":["standard","large"],"default":"standard","description":"Headless only. Explicit bounded loader profile; standard is the default. large uses the existing higher limits for this project only. Profile changes require a new request_key, including after failure. The effective profile is returned in launch and instance info."}));
@@ -2423,7 +2458,7 @@ impl std::error::Error for ArgumentError {}
 fn source_argument_hint(name: &str) -> Option<&'static str> {
     match name {
         "get_class_source" => Some(
-            "Use class_id or class_name to select a class. Set limit or max_chars to page its source in Unicode characters.",
+            "Use class_id or class_name to select a class. Set limit or max_chars to page its source in Unicode characters. Set method_name and optional descriptor to anchor the initial page.",
         ),
         "export_source" => Some(
             "Use class_name or class_id for a class, or method_id or class_name plus method_name for a method. Supply a new absolute out_path.",
@@ -2598,6 +2633,19 @@ fn validate_arguments(name: &str, args: &Value) -> Result<()> {
     }
     if name == "search_method_source" {
         method_search::validate(args)?;
+    }
+    if name == "get_class_source" {
+        let descriptor = args["descriptor"].as_str();
+        if let Some(method_name) = args["method_name"].as_str() {
+            crate::method_lookup::validate_named_method(method_name, descriptor)?;
+        } else {
+            ensure!(descriptor.is_none(), "descriptor requires method_name");
+        }
+    }
+    if name == "find_implementations"
+        && let Some(selector) = args["declares_method"].as_str()
+    {
+        review::declaration_filter(selector)?;
     }
     if name == "find_network_stacks" && args["include_observer"] == true {
         ensure!(
@@ -5003,6 +5051,10 @@ mod method_format_tests;
 #[cfg(test)]
 #[path = "mcp_reviewer_tests.rs"]
 mod reviewer_tests;
+
+#[cfg(test)]
+#[path = "mcp_usability_tests.rs"]
+mod usability_tests;
 
 #[path = "mcp_compose_navigation.rs"]
 mod compose_navigation;

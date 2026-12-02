@@ -360,6 +360,8 @@ fn stdio_handshake_tools_and_errors_are_machine_readable() {
     assert!(schema("forget_instance")["properties"]["instance_id"].is_object());
     let class_source = schema("get_class_source");
     assert!(class_source["properties"]["class_name"].is_object());
+    assert_eq!(class_source["properties"]["method_name"]["type"], "string");
+    assert_eq!(class_source["properties"]["descriptor"]["type"], "string");
     assert_eq!(class_source["properties"]["max_chars"]["type"], "integer");
     assert_eq!(class_source["properties"]["max_chars"]["minimum"], 1);
     assert_eq!(class_source["properties"]["max_chars"]["maximum"], 128000);
@@ -421,6 +423,14 @@ fn stdio_handshake_tools_and_errors_are_machine_readable() {
     let source_export = schema("export_source");
     assert_eq!(source_export["properties"]["out_path"]["type"], "string");
     assert_eq!(source_export["properties"]["class_id"]["type"], "string");
+    assert_eq!(
+        source_export["properties"]["create_parents"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        source_export["properties"]["create_parents"]["default"],
+        false
+    );
     assert!(
         source_export["anyOf"]
             .as_array()
@@ -633,6 +643,10 @@ fn stdio_handshake_tools_and_errors_are_machine_readable() {
     assert_eq!(
         implementations["inputSchema"]["anyOf"],
         json!([{"required":["class_id"]},{"required":["class_name"]}])
+    );
+    assert_eq!(
+        implementations["inputSchema"]["properties"]["declares_method"]["type"],
+        "string"
     );
     assert!(tools.iter().any(|t| t["name"] == "get_call_graph"));
     assert!(tools.iter().any(|t| t["name"] == "open_apk"));

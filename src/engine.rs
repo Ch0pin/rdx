@@ -647,7 +647,7 @@ impl NativeEngine {
     pub fn resource_table(&self) -> &crate::resource_table::ResourceTable {
         &self.resources
     }
-    pub fn read_resource_with_metadata(&mut self, name: &str) -> Result<DecompiledCode> {
+    pub fn read_resource_with_metadata(&self, name: &str) -> Result<DecompiledCode> {
         let bytes = self.resource_bytes(name)?;
         if !name.ends_with(".xml") && !bytes.starts_with(&[3, 0, 8, 0]) {
             let source = archive_text(&bytes)?.to_owned();

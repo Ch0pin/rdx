@@ -60,7 +60,12 @@ impl Controller {
             jobs.values().all(|j| j.done.load(Ordering::Acquire)),
             "EXPORT_BUSY: one export per project; poll or cancel the active job"
         );
-        let mut session = Session::open(&project.project, args, &project.hash)?;
+        let mut session = Session::open(
+            &project.analysis_snapshot,
+            &project.project,
+            args,
+            &project.hash,
+        )?;
         let progress = Arc::new(Mutex::new(session.state.clone()));
         let job = Job {
             progress: progress.clone(),
@@ -158,6 +163,107 @@ fn selected<'a>(project: &'a Project, scope: &PackageScope) -> Vec<&'a String> {
         .filter(|n| scope.matches(n))
         .collect()
 }
+
+#[derive(Debug)]
+pub(super) struct NoClasses {
+    pub(super) details: Value,
+}
+impl std::fmt::Display for NoClasses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NO_CLASSES: No classes match package_prefix")
+    }
+}
+impl std::error::Error for NoClasses {}
+
+fn no_classes(engine: &NativeEngine, project: &Project, scope: &PackageScope) -> NoClasses {
+    const MAX_CANDIDATES: usize = 8;
+    const MAX_PACKAGE_BYTES: usize = 512;
+    let package_of = |class: &str| class.rfind('.').filter(|split| *split > 0);
+    let mut loaded_packages = BTreeMap::<&str, usize>::new();
+    let mut default_package_classes = 0;
+    for class in &project.classes {
+        if let Some(split) = package_of(class) {
+            *loaded_packages.entry(&class[..split]).or_default() += 1;
+        } else {
+            default_package_classes += 1;
+        }
+    }
+    let matches = |prefix: &str| {
+        project
+            .classes
+            .iter()
+            .filter(|class| crate::package_scope::prefix_matches(prefix, class))
+            .count()
+    };
+    let mut loaded: Vec<_> = loaded_packages
+        .iter()
+        .filter(|(prefix, _)| prefix.len() <= MAX_PACKAGE_BYTES)
+        .collect();
+    loaded.sort_unstable_by_key(|&(prefix, count)| (std::cmp::Reverse(*count), *prefix));
+    let loaded_candidates: Vec<_> = loaded.into_iter().take(MAX_CANDIDATES)
+        .map(|(prefix, count)| json!({"package_prefix":prefix,"direct_classes":count,"matching_classes":matches(prefix)}))
+        .collect();
+
+    let manifest = engine
+        .read_resource_with_metadata("AndroidManifest.xml")
+        .ok();
+    let application_id = manifest
+        .as_ref()
+        .and_then(|code| crate::manifest_summary::package_name(&code.source).ok())
+        .filter(|name| name.len() <= MAX_PACKAGE_BYTES);
+    let components = manifest
+        .as_ref()
+        .and_then(|code| crate::manifest_summary::components(&code.source).ok());
+    let mut component_packages = BTreeMap::<&str, usize>::new();
+    if let Some(components) = &components {
+        for component in components {
+            for (attribute, class) in std::iter::once(("name", &component.name)).chain(
+                (component.kind == "activity-alias")
+                    .then_some(("targetActivity", &component.target)),
+            ) {
+                if let Some(split) = package_of(class)
+                    && !class.starts_with(['@', '?'])
+                    && split < class.len() - 1
+                    && component.details.iter().any(|(key, value)| {
+                        let raw = value.trim();
+                        key == attribute && !raw.is_empty() && !raw.starts_with(['@', '?'])
+                    })
+                {
+                    *component_packages.entry(&class[..split]).or_default() += 1;
+                }
+            }
+        }
+    }
+    let mut manifest_scopes: Vec<_> = component_packages
+        .iter()
+        .filter(|(prefix, _)| prefix.len() <= MAX_PACKAGE_BYTES)
+        .collect();
+    manifest_scopes.sort_unstable_by_key(|&(prefix, count)| {
+        (
+            std::cmp::Reverse(loaded_packages.contains_key(prefix)),
+            std::cmp::Reverse(*count),
+            *prefix,
+        )
+    });
+    let manifest_candidates: Vec<_> = manifest_scopes.into_iter().take(MAX_CANDIDATES)
+        .map(|(prefix, count)| json!({"package_prefix":prefix,"component_class_references":count,"matching_classes":matches(prefix)}))
+        .collect();
+    let normalized = scope.export_identity();
+    let scope_echo_omitted =
+        serde_json::to_string(&normalized).is_ok_and(|text| text.len() > 16 * 1024);
+    NoClasses {
+        details: json!({
+            "package_prefix":(!scope_echo_omitted).then_some(normalized),"scope_echo_omitted":scope_echo_omitted,
+            "matching_classes":0,"loaded_classes":project.classes.len(),"default_package_classes":default_package_classes,
+            "loaded_package_candidates":loaded_candidates,"loaded_package_count":loaded_packages.len(),
+            "manifest_application_id":application_id,"manifest_components_available":components.is_some(),
+            "manifest_component_package_candidates":manifest_candidates,"manifest_component_package_count":component_packages.len(),
+            "max_candidates_per_list":MAX_CANDIDATES,
+            "hint":"These are candidate scopes. Choose a package_prefix and retry. The manifest application ID can differ from the DEX class packages."
+        }),
+    }
+}
+
 struct Session {
     out: PathBuf,
     _lock: File,
@@ -165,12 +271,19 @@ struct Session {
     scope: PackageScope,
 }
 impl Session {
-    fn open(project: &Project, args: &Value, apk_hash: &str) -> Result<Self> {
+    fn open(
+        engine: &NativeEngine,
+        project: &Project,
+        args: &Value,
+        apk_hash: &str,
+    ) -> Result<Self> {
         let out = PathBuf::from(required(args, "out_path")?);
         ensure!(out.is_absolute(), "out_path must be absolute");
         let scope = PackageScope::for_export(&args["package_prefix"])?;
         let names = selected(project, &scope);
-        ensure!(!names.is_empty(), "No classes match package_prefix");
+        if names.is_empty() {
+            return Err(no_classes(engine, project, &scope).into());
+        }
         let prefix = scope.export_identity();
         // Existing single-prefix status files keep their representation.
         let checkpoint_version = if prefix.is_array() { 2 } else { 1 };
@@ -429,7 +542,7 @@ pub(super) fn synchronous(
     cancel: &AtomicBool,
 ) -> Result<Value> {
     let hash = digest(engine.opened_path().context("No loaded project path")?)?;
-    let mut session = Session::open(project, args, &hash)?;
+    let mut session = Session::open(engine, project, args, &hash)?;
     let result = session.run(engine, project, cancel, None, || Ok(()));
     session.finish(result, cancel, None);
     Ok(session.state)
@@ -503,7 +616,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let args = json!({"out_path":tmp.path().join("export"),"package_prefix":"","instance_id":"i","project_id":"p"});
         validate("export_package_source", &args).unwrap();
-        let mut session = Session::open(&project, &args, &hash).unwrap();
+        let mut session = Session::open(&engine, &project, &args, &hash).unwrap();
         let cancel = AtomicBool::new(false);
         let visits = AtomicUsize::new(0);
         let result = session.run(&mut engine, &project, &cancel, None, || {
@@ -533,7 +646,7 @@ mod tests {
         let mut resume = args.clone();
         resume["resume"] = json!(true);
         assert!(
-            Session::open(&project, &resume, &hash)
+            Session::open(&engine, &project, &resume, &hash)
                 .err()
                 .unwrap()
                 .to_string()
@@ -541,13 +654,13 @@ mod tests {
         );
         drop(session);
         assert!(
-            Session::open(&project, &resume, "wrong-hash")
+            Session::open(&engine, &project, &resume, "wrong-hash")
                 .err()
                 .unwrap()
                 .to_string()
                 .contains("EXPORT_IDENTITY_MISMATCH")
         );
-        let mut session = Session::open(&project, &resume, &hash).unwrap();
+        let mut session = Session::open(&engine, &project, &resume, &hash).unwrap();
         let cancel = AtomicBool::new(false);
         let result = session.run(&mut engine, &project, &cancel, None, || Ok(()));
         session.finish(result, &cancel, None);
@@ -563,7 +676,7 @@ mod tests {
         );
         drop(session);
         assert!(
-            Session::open(&project, &resume, &hash)
+            Session::open(&engine, &project, &resume, &hash)
                 .err()
                 .unwrap()
                 .to_string()
@@ -575,7 +688,7 @@ mod tests {
         let (mut engine, project, hash) = fixture();
         let tmp = tempfile::tempdir().unwrap();
         let args = json!({"out_path":tmp.path().join("export"),"package_prefix":"sample"});
-        let mut session = Session::open(&project, &args, &hash).unwrap();
+        let mut session = Session::open(&engine, &project, &args, &hash).unwrap();
         let cancel = AtomicBool::new(false);
         let visits = AtomicUsize::new(0);
         let result = session.run(&mut engine, &project, &cancel, None, || {
@@ -654,7 +767,7 @@ mod tests {
         let mut args = json!({"out_path":out,"package_prefix":["sample.Target.","sample.","sample.Target","sample"],
             "instance_id":"i","project_id":"p"});
         validate("export_package_source", &args).unwrap();
-        let session = Session::open(&project, &args, &hash).unwrap();
+        let session = Session::open(&engine, &project, &args, &hash).unwrap();
         assert_eq!(session.state["checkpoint_version"], 2);
         assert_eq!(
             session.state["package_prefix"],
@@ -666,14 +779,14 @@ mod tests {
         args["resume"] = json!(true);
         args["package_prefix"] = json!("sample");
         assert!(
-            Session::open(&project, &args, &hash)
+            Session::open(&engine, &project, &args, &hash)
                 .err()
                 .unwrap()
                 .to_string()
                 .contains("EXPORT_IDENTITY_MISMATCH")
         );
         args["package_prefix"] = json!(["sample", "sample.Target", "sample."]);
-        let mut resumed = Session::open(&project, &args, &hash).unwrap();
+        let mut resumed = Session::open(&engine, &project, &args, &hash).unwrap();
         let cancel = AtomicBool::new(false);
         let result = resumed.run(&mut engine, &project, &cancel, None, || Ok(()));
         resumed.finish(result, &cancel, None);
@@ -694,13 +807,13 @@ mod tests {
         }
 
         let mut legacy = json!({"out_path":tmp.path().join("legacy"),"package_prefix":"sample."});
-        let old = Session::open(&project, &legacy, &hash).unwrap();
+        let old = Session::open(&engine, &project, &legacy, &hash).unwrap();
         assert_eq!(old.state["checkpoint_version"], 1);
         assert_eq!(old.state["package_prefix"], "sample");
         drop(old);
         legacy["resume"] = json!(true);
         legacy["package_prefix"] = json!(["sample", "sample."]);
-        let resumed = Session::open(&project, &legacy, &hash).unwrap();
+        let resumed = Session::open(&engine, &project, &legacy, &hash).unwrap();
         assert_eq!(resumed.state["checkpoint_version"], 1);
         assert_eq!(resumed.state["package_prefix"], "sample");
     }
@@ -722,12 +835,12 @@ mod tests {
             args["package_prefix"] = scope;
             validate("export_package_source", &args).unwrap();
         }
-        let (_engine, project, hash) = fixture();
+        let (engine, project, hash) = fixture();
         let tmp = tempfile::tempdir().unwrap();
         let out = tmp.path().join("oversized");
         args["out_path"] = json!(out);
         args["package_prefix"] = json!(["bad, prefix"]);
-        let absent = Session::open(&project, &args, &hash)
+        let absent = Session::open(&engine, &project, &args, &hash)
             .err()
             .unwrap()
             .to_string();
@@ -738,13 +851,13 @@ mod tests {
             error.to_string().contains("16384-byte checkpoint"),
             "{error}"
         );
-        assert!(Session::open(&project, &args, &hash).is_err());
+        assert!(Session::open(&engine, &project, &args, &hash).is_err());
         assert!(!out.exists());
     }
 
     #[test]
     fn legacy_scalar_export_prefixes_keep_literal_dex_matching() {
-        let (_, _, hash) = fixture();
+        let (engine, _, hash) = fixture();
         let project = Project {
             classes: vec![
                 "obfuscated-root.X".into(),
@@ -767,14 +880,14 @@ mod tests {
             assert_eq!(selected(&project, &scope), legacy);
         }
         let mut args = json!({"package_prefix":"sample.Has Space.","out_path":tmp.path().join("legacy-spaces")});
-        let session = Session::open(&project, &args, &hash).unwrap();
+        let session = Session::open(&engine, &project, &args, &hash).unwrap();
         assert_eq!(session.state["checkpoint_version"], 1);
         assert_eq!(session.state["package_prefix"], "sample.Has Space");
         assert_eq!(session.state["total"], 2);
         drop(session);
         args["resume"] = json!(true);
         args["package_prefix"] = json!(["sample.Has Space", "sample.Has Space."]);
-        let session = Session::open(&project, &args, &hash).unwrap();
+        let session = Session::open(&engine, &project, &args, &hash).unwrap();
         assert_eq!(session.state["checkpoint_version"], 1);
         assert_eq!(session.state["total"], 2);
     }

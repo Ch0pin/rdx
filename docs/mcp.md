@@ -468,6 +468,17 @@ direction selection is currently an MCP feature.
 
 `find_direct_subclasses` follows immediate superclass edges. Use `find_implementations` with `class_id` to list concrete direct and indirect implementations of an interface or class; it supports the same instance/project scope and offset/limit pagination.
 
+Pass `declares_method` to keep classes that declare an exact DEX method,
+for example `draw(Landroid/graphics/Canvas;)V`. The filter compares the
+name and full descriptor, including the return type, against each concrete
+candidate's own declarations. A matching bridge, static method or private
+method qualifies. An inherited body or a different covariant return type alone
+does not qualify. Pagination counts filtered classes. Each result includes
+`matched_method.method_id`, `access_flags`, and `body_available`.
+`coverage.declares_method` reports the number of known candidates checked
+and any missing candidate definitions. External or dynamically loaded
+ancestry may hide additional candidates.
+
 ### Class source coverage
 
 `get_class_source` returns `coverage` for the entire class on every page.
@@ -485,6 +496,23 @@ When a method uses DEX fallback or is omitted, source text starts with an
 the complete list and full reasons. The same header appears in the GUI source.
 Navigation offsets and `source_hash` include the header. Fully reconstructed
 classes retain their usual Java header.
+
+To start near a method in its enclosing class source, pass `method_name` and
+optionally its full DEX `descriptor`. For example, `class_id: "sample.Target"`,
+`method_name: "doubleValue"`, `descriptor: "(I)I"`, and `limit: 4000` select a
+window near the declaration. An ambiguous name returns candidate method IDs.
+The requested class must own the method, and `SOURCE_ANCHOR_UNAVAILABLE`
+means the renderer has no standalone declaration span for it. Java and labelled
+DEX fallback declarations both support anchors.
+
+`anchor` reports the method name, exact ID, representation status and
+Unicode scalar declaration range in the full class source. Its
+`declaration_in_page` flag reports whether the full range appears in `text`.
+`class_context` provides a bounded excerpt of the enclosing class declaration
+when its position is available. The response's `source_hash` identifies the
+same full class document as a request without an anchor. An explicit `offset`
+still selects an absolute character position. To continue, pass `next_offset`
+as `offset` with the same selector and `source_hash`.
 
 For paged text, `returned_chars`, `page_end`, `has_more`, and
 `full_text_in_response` describe the returned slice. `full_text_in_response: true`
@@ -1463,8 +1491,10 @@ lookup preserves subclass shadowing. Use the original DEX names. Supply either
 a canonical member ID or the separate class/member selector, not both.
 
 `export_source` writes full source and coverage metadata directly on the RDX
-host. `out_path` must be an absolute path to a **new directory** whose parent
-exists. It creates `source.txt` and `coverage.json`, returning their absolute
+host. `out_path` must be an absolute path to a **new directory**. Its parent
+must exist by default. Set `create_parents: true` to create missing parents
+after the selected source resolves and renders. The export directory contains
+`source.txt` and `coverage.json`, and the tool returns their absolute
 paths, hashes and source size without the source text. Existing paths are never
 overwritten. Source may contain Java or explicitly labelled DEX fallback.
 Select `class_name` (alias `class_id`), an exact `method_id`, or `class_name`
@@ -1539,9 +1569,6 @@ annotation owners. The scan counts all matching sites within that scope.
 the full projection with
 `package_prefix` set to the group's `owner.class_id` and follow occurrence pages.
 
-`export_source` reports the full missing parent path before rendering. Create the
-parent explicitly; a new export directory must not already exist.
-
 `export_package_source(out_path, package_prefix)` starts a background job by
 default and returns `job_id` immediately. Poll `get_export_status(job_id)` and
 use `cancel_export(job_id)` for cooperative cancellation. Both tools require the
@@ -1557,6 +1584,14 @@ deterministic class order. An empty string selects every loaded class. Files
 retain collision-safe numeric names (`class-00000000.txt`, etc.).
 `manifest.jsonl` maps class IDs and exact descriptors to absolute paths,
 source hashes and reconstruction coverage.
+
+An unmatched `package_prefix` returns `NO_CLASSES` before creating output.
+`error.details` includes up to eight loaded DEX package candidates ranked by
+direct class count, and up to eight packages derived from manifest component
+names and alias targets. Each candidate's `matching_classes` counts the loaded
+classes its prefix would select, including subpackages. The manifest application
+ID can differ from the DEX class packages. Choose a candidate prefix explicitly
+to retry with that scope.
 
 `export-status.json` is an atomically replaced checkpoint with job identity,
 `status`, `next_class`, `exported`, `failed`, `total`, and any terminal error.

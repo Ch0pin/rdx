@@ -6,6 +6,13 @@ use crate::annotation_values::elements_value;
 use crate::native_dex::{DexSymbols, DexValue};
 use crate::native_engine::disassembly;
 
+#[derive(Clone, Copy)]
+pub(super) enum MemberLookup {
+    Method,
+    DeclaredMethod,
+    Field,
+}
+
 pub(super) fn member_selector(
     engine: &NativeEngine,
     project: &Project,
@@ -45,8 +52,16 @@ pub(super) fn member_selector(
         resolve_class_id(project, required(args, "class_name")?)?,
         required(args, name_key)?,
         args["descriptor"].as_str(),
-        method,
+        if method {
+            MemberLookup::Method
+        } else {
+            MemberLookup::Field
+        },
     )
+}
+
+fn method_descriptor(method: &crate::native_dex::DexMethod) -> String {
+    format!("({}){}", method.parameters.join(""), method.return_type)
 }
 
 pub(super) fn named_member(
@@ -54,8 +69,9 @@ pub(super) fn named_member(
     requested_owner: &str,
     name: &str,
     descriptor: Option<&str>,
-    method: bool,
+    lookup: MemberLookup,
 ) -> Result<String> {
+    let method = !matches!(lookup, MemberLookup::Field);
     let id_key = if method { "method_id" } else { "field_id" };
     let mut owner = requested_owner.to_owned();
     let mut seen = std::collections::HashSet::new();
@@ -68,7 +84,7 @@ pub(super) fn named_member(
         if method {
             for m in &c.methods {
                 if m.name.as_ref() == name {
-                    let sig = format!("({}){}", m.parameters.join(""), m.return_type);
+                    let sig = method_descriptor(m);
                     choices
                         .entry(sig)
                         .or_insert_with(|| disassembly::method_id(m));
@@ -89,7 +105,7 @@ pub(super) fn named_member(
                 break;
             }
         }
-        if name.starts_with('<') {
+        if name.starts_with('<') || matches!(lookup, MemberLookup::DeclaredMethod) {
             break;
         }
         let Some(parent) = &c.superclass else {
@@ -114,8 +130,13 @@ pub(super) fn named_member(
             bytes <= 16_384
         })
         .collect();
+    let hint = if matches!(lookup, MemberLookup::DeclaredMethod) {
+        format!("supply an exact descriptor for a method declared by {requested_owner}")
+    } else {
+        format!("supply an exact descriptor or canonical {id_key}")
+    };
     bail!(
-        "{}: {}; candidates={}; candidate_count={}; supply an exact descriptor or canonical {}",
+        "{}: {}; candidates={}; candidate_count={}; {}",
         if matches.is_empty() {
             "SYMBOL_NOT_FOUND"
         } else {
@@ -124,9 +145,158 @@ pub(super) fn named_member(
         name,
         serde_json::to_string(&candidates)?,
         choices.len(),
-        id_key
+        hint
     )
 }
+
+pub(super) fn declaration_filter(selector: &str) -> Result<(&str, &str)> {
+    let start = selector.find('(').context(
+        "declares_method requires a name and full DEX descriptor, e.g. draw(Landroid/graphics/Canvas;)V",
+    )?;
+    let (name, descriptor) = selector.split_at(start);
+    crate::method_lookup::validate_named_method(name, Some(descriptor))
+        .context("Invalid declares_method; use a method name and full DEX descriptor")?;
+    Ok((name, descriptor))
+}
+
+pub(super) fn implementation_items(
+    engine: &NativeEngine,
+    candidates: Vec<String>,
+    selector: Option<(&str, &str)>,
+    cancel: &AtomicBool,
+) -> Result<(Vec<Value>, Option<Value>)> {
+    let Some((name, descriptor)) = selector else {
+        return Ok((
+            candidates
+                .into_iter()
+                .map(|class| json!({"class_id":class}))
+                .collect(),
+            None,
+        ));
+    };
+    let candidate_count = candidates.len();
+    let mut unavailable = 0;
+    let mut items = Vec::new();
+    for candidate in candidates {
+        ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
+        let Some(class) = engine.dex_class(&candidate) else {
+            unavailable += 1;
+            continue;
+        };
+        if let Some(method) = class.methods.iter().find(|method| {
+            method.declaring_type == class.descriptor
+                && method.name.as_ref() == name
+                && method_descriptor(method) == descriptor
+        }) {
+            items.push(json!({"class_id":candidate,"matched_method":{
+                "method_id":disassembly::method_id(method),"access_flags":method.access_flags,
+                "body_available":method.code.is_some()}}));
+        }
+    }
+    Ok((
+        items,
+        Some(json!({"name":name,"descriptor":descriptor,
+        "candidate_classes":candidate_count,"classes_checked":candidate_count-unavailable,
+        "unavailable_class_definitions":unavailable,"complete_for_known_candidates":unavailable==0,
+        "scope":"Exact name plus parameter and return descriptors in each candidate's own loaded DEX declarations. Inherited methods do not satisfy the filter; a declaration is not dispatch evidence."})),
+    ))
+}
+
+pub(super) fn class_source(
+    engine: &mut NativeEngine,
+    args: &Value,
+    cancel: &AtomicBool,
+) -> Result<Value> {
+    let class = required(args, "class_id")?;
+    let descriptor = args["descriptor"].as_str();
+    let selected = if let Some(name) = args["method_name"].as_str() {
+        crate::method_lookup::validate_named_method(name, descriptor)?;
+        let id = named_member(
+            engine,
+            class,
+            name,
+            descriptor,
+            MemberLookup::DeclaredMethod,
+        )?;
+        Some((name, id))
+    } else {
+        ensure!(descriptor.is_none(), "descriptor requires method_name");
+        None
+    };
+    let (code, coverage) = engine.decompile_class_source_report(class, cancel)?;
+    let mut result = match selected {
+        Some((name, id)) => anchored_class_page(code, &coverage, args, class, name, &id)?,
+        None => text_page(code.source, args, "java-or-mixed-dex")?,
+    };
+    result["coverage"] = coverage;
+    Ok(result)
+}
+
+fn anchored_class_page(
+    code: crate::engine::DecompiledCode,
+    coverage: &Value,
+    args: &Value,
+    class: &str,
+    name: &str,
+    method_id: &str,
+) -> Result<Value> {
+    let method = coverage["methods"].as_array().and_then(|methods| {
+        methods
+            .iter()
+            .find(|method| method["method_id"] == method_id)
+    });
+    let status = method
+        .and_then(|m| m["status"].as_str())
+        .unwrap_or("unavailable");
+    let span = method.map_or(&Value::Null, |m| &m["declaration_offset"]);
+    let unavailable = || {
+        format!(
+            "SOURCE_ANCHOR_UNAVAILABLE: {method_id} has no standalone declaration span in this class source (status={status}); use get_method_source or get_class_disassembly"
+        )
+    };
+    let start = span["start"].as_u64().with_context(unavailable)? as usize;
+    let end = span["end"].as_u64().with_context(unavailable)? as usize;
+    let chars: Vec<_> = code.source.chars().collect();
+    ensure!(start < end && end <= chars.len(), "{}", unavailable());
+
+    let mut page_args = args.clone();
+    if args.get("offset").is_none() {
+        let limit = args["limit"].as_u64().unwrap_or(32000) as usize;
+        // Keep the entire declaration span on the initial page when it fits.
+        let lead = (limit / 4).min(2048).min(limit.saturating_sub(end - start));
+        page_args["offset"] = json!(start.saturating_sub(lead));
+    }
+    let mut result = text_page(code.source, &page_args, "java-or-mixed-dex")?;
+    let page_start = result["offset"].as_u64().unwrap_or(0) as usize;
+    let page_end = result["page_end"].as_u64().unwrap_or(0) as usize;
+    result["anchor"] = json!({"method_id":method_id,"method_name":name,"status":status,
+        "declaration_offset":span,"declaration_in_page":page_start<=start && end<=page_end});
+
+    if let Some(declaration) = code
+        .definitions
+        .iter()
+        .find(|d| d.kind == "class" && d.name == class && d.start < d.end && d.end <= chars.len())
+    {
+        let left_bound = declaration.start.saturating_sub(256);
+        let left = chars[left_bound..declaration.start]
+            .iter()
+            .rposition(|c| *c == '\n')
+            .map_or(left_bound, |line| left_bound + line + 1);
+        let right_bound = (left + 768).min(chars.len());
+        let right = if declaration.end <= right_bound {
+            chars[declaration.end..right_bound]
+                .iter()
+                .position(|c| *c == '\n')
+                .map_or(right_bound, |line| declaration.end + line)
+        } else {
+            right_bound
+        };
+        result["class_context"] = json!({"class_id":class,"text":chars[left..right].iter().collect::<String>(),
+            "offset":left,"page_end":right,"offset_unit":"Unicode scalar characters"});
+    }
+    Ok(result)
+}
+
 pub(super) fn annotations(
     engine: &NativeEngine,
     project: &Project,
@@ -272,7 +442,16 @@ pub(super) fn export(
         out.is_absolute(),
         "out_path must be an absolute path for a new export directory"
     );
-    super::discovery::check_export_parent(out)?;
+    let create_parents = args["create_parents"] == true;
+    let parent = out
+        .parent()
+        .context("Export path has no parent directory")?;
+    if create_parents {
+        check_creatable_export(out, parent)?;
+    } else {
+        super::discovery::check_export_parent(out)?;
+    }
+    ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
     let method = args.get("method_id").is_some() || args.get("method_name").is_some();
     let (source, coverage, identity) = if method {
         let id = member_selector(engine, project, args, true)?;
@@ -300,6 +479,16 @@ pub(super) fn export(
     };
     ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
     let mut metadata = json!({"identity":identity,"apk_identity":apk_identity,"coverage":coverage,"instance_id":args["instance_id"],"project_id":args["project_id"],"sha256":format!("{:x}",Sha256::digest(source.as_bytes())),"size_bytes":source.len()});
+    ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
+    if create_parents {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Cannot create export parent directory: {}",
+                parent.display()
+            )
+        })?;
+        ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
+    }
     fs::create_dir(out)
         .context("Export directory must be new; existing paths are never overwritten")?;
     let source_path = out.join("source.txt");
@@ -327,6 +516,35 @@ pub(super) fn export(
     metadata["coverage_sha256"] = json!(digest(&metadata_path)?);
     metadata["coverage_size_bytes"] = json!(fs::metadata(&metadata_path)?.len());
     Ok(metadata)
+}
+
+fn check_creatable_export(out: &Path, parent: &Path) -> Result<()> {
+    use std::io::ErrorKind;
+
+    ensure!(
+        out.file_name().is_some(),
+        "Export path must name a new directory: {}",
+        out.display()
+    );
+    for ancestor in parent.ancestors() {
+        if ancestor.is_dir() {
+            break;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            _ => bail!(
+                "Export parent is not an accessible directory: {}",
+                ancestor.display()
+            ),
+        }
+    }
+    match fs::symlink_metadata(out) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error)
+            .with_context(|| format!("Cannot inspect export directory: {}", out.display())),
+        Ok(_) => bail!("Export directory must be new: {}", out.display()),
+    }
 }
 
 pub(super) fn call_arguments(
@@ -473,6 +691,33 @@ pub(super) fn argument_filter(result: &mut Value, args: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn class_anchor_rejects_an_omitted_declaration_even_when_its_name_appears_as_text() {
+        let text = "// missing()V\nclass Owner { }\n";
+        let code = crate::engine::DecompiledCode {
+            source: text.into(),
+            source_hash: crate::engine::source_identity(text),
+            links: vec![],
+            definitions: vec![],
+        };
+        let coverage = json!({"methods":[{"method_id":"sample.Owner.missing()V",
+            "status":"omitted","declaration_offset":null}]});
+        let error = anchored_class_page(
+            code,
+            &coverage,
+            &json!({}),
+            "sample.Owner",
+            "missing",
+            "sample.Owner.missing()V",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.starts_with("SOURCE_ANCHOR_UNAVAILABLE:") && error.contains("status=omitted"),
+            "{error}"
+        );
+    }
 
     fn site(offset: u64, proof: Value) -> Value {
         json!({"caller_method_id":"app.Caller.run()V","call_site_offset":offset,"depth":1,

@@ -220,6 +220,9 @@ fn tool_response(result: Result<Value>) -> Value {
             if let Some(argument) = error.downcast_ref::<ArgumentError>() {
                 detail["code"] = json!("INVALID_ARGUMENT");
                 detail["details"] = argument.details.clone();
+            } else if let Some(empty) = error.downcast_ref::<exports::NoClasses>() {
+                detail["code"] = json!("NO_CLASSES");
+                detail["details"] = empty.details.clone();
             } else if let Some(unavailable) = error.downcast_ref::<InstanceToolUnavailable>() {
                 detail["code"] = json!("INSTANCE_TOOL_UNAVAILABLE");
                 detail["details"] = json!({

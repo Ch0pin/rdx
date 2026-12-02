@@ -124,6 +124,26 @@ pub(crate) fn complete(id: &str) -> bool {
         .is_some_and(|(_, tail)| tail.split_once(')').is_some_and(|(_, ret)| !ret.is_empty()))
 }
 
+/// A name with an optional full DEX descriptor, for tools that supply the owner separately.
+pub(crate) fn validate_named_method(name: &str, descriptor: Option<&str>) -> Result<()> {
+    ensure!(
+        name.len() <= 4096 && member_name(name),
+        "Expected a DEX method name"
+    );
+    if let Some(descriptor) = descriptor {
+        ensure!(
+            descriptor.starts_with('(')
+                && complete(descriptor)
+                && name.len().saturating_add(descriptor.len()) <= 4096 - "Example.".len(),
+            "Expected a full DEX method descriptor including return type, e.g. (I)I or ()V"
+        );
+        normalize(&format!("Example.{name}{descriptor}")).context(
+            "Expected a full DEX method descriptor including return type, e.g. (I)I or ()V",
+        )?;
+    }
+    Ok(())
+}
+
 /// Parameter descriptors of a selector, when parentheses are present.
 fn parameters(id: &str) -> Option<&str> {
     id.split_once('(')

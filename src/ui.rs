@@ -2241,7 +2241,7 @@ impl App {
             self.selected = existing;
             return;
         }
-        let (Some(name), Some(path), Some(mut engine)) = (
+        let (Some(name), Some(path), Some(engine)) = (
             self.entry_name(index),
             self.path.clone(),
             self.engine.take(),
@@ -2273,7 +2273,7 @@ impl App {
         let Some(name) = self.entry_name(index) else {
             return;
         };
-        let Some(mut engine) = self.engine.take() else {
+        let Some(engine) = self.engine.take() else {
             return;
         };
         self.busy = true;

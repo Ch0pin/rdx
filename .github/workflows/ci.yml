@@ -20,8 +20,11 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
+          # ARM64 hosted jobs can expire before acquiring a runner. Keep the
+          # full macOS suite native on Intel and cross-check ARM64 below.
+          # release.yml retains native ARM64 release tests and packaging.
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
@@ -54,6 +57,13 @@ jobs:
       - run: cargo test --locked --no-fail-fast
         env:
           RUST_BACKTRACE: '1'
+      - name: Check macOS ARM64 compilation
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo check --locked --all-targets --target aarch64-apple-darwin
+          cargo check --locked --manifest-path tools/androguard-helper/Cargo.toml --target-dir tools/androguard-helper/target --target aarch64-apple-darwin
+          cargo check --locked --manifest-path tools/radguard-helper/Cargo.toml --target-dir target --target aarch64-apple-darwin
       - name: Build pinned native Androguard helper
         if: runner.os != 'Windows'
         run: cargo build --locked --release --manifest-path tools/androguard-helper/Cargo.toml --target-dir tools/androguard-helper/target --target ${{ matrix.target }}

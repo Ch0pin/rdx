@@ -59,6 +59,8 @@ pub struct SearchWindow {
     cancel_requested: bool,
     errors: Vec<String>,
     was_visible: bool,
+    /// Raise the native window once for an explicit open, never for worker updates.
+    focus_requested: bool,
     started_at: Option<Instant>,
     node_fraction: f32,
     preview_cache: VecDeque<((usize, bool), egui::text::LayoutJob)>,
@@ -101,6 +103,7 @@ impl Default for SearchWindow {
             cancel_requested: false,
             errors: Vec::new(),
             was_visible: false,
+            focus_requested: false,
             started_at: None,
             node_fraction: 0.5,
             preview_cache: VecDeque::new(),
@@ -171,6 +174,7 @@ impl SearchWindow {
         let before = self.query.clone();
         mode.apply(&mut self.query);
         self.visible = true;
+        self.focus_requested = true;
         if before != self.query {
             self.mode_changed = true;
             self.stale_scope = self.running;
@@ -377,7 +381,12 @@ impl SearchWindow {
     pub fn show(&mut self, ctx: &egui::Context, can_start: bool) -> SearchActions {
         if !self.visible {
             self.was_visible = false;
+            self.focus_requested = false;
             return SearchActions::default();
+        }
+        if std::mem::take(&mut self.focus_requested) {
+            ctx.send_viewport_cmd_to(Self::viewport_id(), egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(Self::viewport_id(), egui::ViewportCommand::Focus);
         }
         ctx.show_viewport_immediate(
             Self::viewport_id(),
@@ -924,6 +933,113 @@ mod tests {
         window.finish(SearchSummary::default());
         assert!(!window.running);
         assert!(window.status.starts_with("Class search"));
+    }
+
+    #[test]
+    fn reopening_search_raises_once_without_restarting_or_clearing_session() {
+        // The immediate renderer is thread-local. Exercise a separate native
+        // viewport without changing other tests' embedded rendering behavior.
+        std::thread::spawn(check_search_reopening).join().unwrap();
+    }
+
+    fn check_search_reopening() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        egui::Context::set_immediate_viewport_renderer(|ctx, mut viewport| {
+            let mut input = egui::RawInput {
+                viewport_id: viewport.ids.this,
+                ..Default::default()
+            };
+            input.viewports.insert(
+                viewport.ids.this,
+                egui::ViewportInfo {
+                    parent: Some(viewport.ids.parent),
+                    ..Default::default()
+                },
+            );
+            let _ = ctx.run(input, |ctx| (viewport.viewport_ui_cb)(ctx));
+        });
+        let mut window = SearchWindow {
+            visible: true,
+            was_visible: true,
+            keep_open: true,
+            running: true,
+            results: vec![session_hit(7), session_hit(20)],
+            selected_result: Some(1),
+            node_fraction: 0.35,
+            status: "Searching…".into(),
+            ..Default::default()
+        };
+        window.query.text = "target".into();
+        let query = window.query.clone();
+        let render = |window: &mut SearchWindow| {
+            ctx.run(egui::RawInput::default(), |ctx| {
+                let actions = window.show(ctx, false);
+                assert!(actions.start.is_none());
+                assert!(!actions.cancel && !actions.resume);
+                assert!(actions.open.is_none());
+            })
+        };
+        for _ in 0..2 {
+            window.open_mode(SearchMode::Code);
+            let output = render(&mut window);
+            let commands = &output.viewport_output[&SearchWindow::viewport_id()].commands;
+            assert!(
+                commands
+                    .iter()
+                    .any(|c| matches!(c, egui::ViewportCommand::Minimized(false)))
+            );
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter(|c| matches!(c, egui::ViewportCommand::Focus))
+                    .count(),
+                1
+            );
+            assert_eq!(window.query, query);
+            assert_eq!(window.results.len(), 2);
+            assert_eq!(window.results[1].start, 20);
+            assert_eq!(window.selected_result, Some(1));
+            assert_eq!(window.node_fraction, 0.35);
+            assert!(window.running && window.keep_open);
+            assert!(!window.stale_scope);
+
+            // Repaints and background search progress must not take focus back
+            // after a result has brought the main code window forward.
+            window.update(SearchUpdate::Progress {
+                scanned: 3,
+                total: 10,
+                hits: 2,
+                skipped: 0,
+            });
+            SearchWindow::wake(&ctx);
+            let output = render(&mut window);
+            assert!(
+                output
+                    .viewport_output
+                    .get(&SearchWindow::viewport_id())
+                    .is_none_or(|v| {
+                        !v.commands.iter().any(|c| {
+                            matches!(
+                                c,
+                                egui::ViewportCommand::Focus | egui::ViewportCommand::Minimized(_)
+                            )
+                        })
+                    })
+            );
+        }
+        window.visible = false;
+        render(&mut window);
+        window.open_mode(SearchMode::Code);
+        let output = render(&mut window);
+        assert!(
+            output.viewport_output[&SearchWindow::viewport_id()]
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Focus))
+        );
+        assert_eq!(window.query, query);
+        assert_eq!(window.results.len(), 2);
     }
 
     #[test]
@@ -1588,6 +1704,12 @@ mod tests {
             "search controls stay fixed"
         );
         assert_eq!(window.result_preview_width.unwrap().0, 1);
+        window.open_mode(SearchMode::Code);
+        let (_, reopened) = render(&mut window, 0.35, vec![]);
+        assert!(
+            position(&reopened, &preview).x <= shifted.x + 1.0,
+            "reopening the same search preserves its horizontal scroll position"
+        );
         let button = |pressed| egui::Event::PointerButton {
             pos: point,
             button: egui::PointerButton::Primary,

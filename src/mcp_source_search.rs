@@ -1,5 +1,5 @@
 //! Generated-source search paginated by hits, with a bounded resumable scan.
-use super::{NativeEngine, Project, required};
+use super::{NativeEngine, Project, feedback, required};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -302,8 +302,7 @@ pub(super) fn search_hits_with_progress(
         item[if resource {"path"} else {"class_id"}] = json!(hit.origin.name);
         item
     }).collect();
-    Ok(
-        json!({"items":items,"pagination":pagination,"scope":resource_scope,"regex":regex,
+    let mut result = json!({"items":items,"pagination":pagination,"scope":resource_scope,"regex":regex,
         "case_sensitive":sensitive,"offset":offset,"limit":limit,"scanned_classes":scanned_classes,
         "total_classes":classes.len(),"scanned_resources":scanned_resources,"total_resources":resources.len(),
         "skipped_binary_resources":skipped_binary,"truncated_resources":truncated_resources,
@@ -312,8 +311,9 @@ pub(super) fn search_hits_with_progress(
         "next_cursor":cursor,"exhausted":!more,"scan_boundary":boundary,"page_error_count":error_count,
         "errors_truncated":error_count>errors.len(),"scan_budget_ms":20000,"elapsed_ms":started.elapsed().as_millis(),
         "package_scope":scope.describe(),"resource_prefix":prefix,
-        "hint":identifier_hint(query,items.is_empty(),!more)}),
-    )
+        "hint":identifier_hint(query,items.is_empty(),!more)});
+    feedback::class_literal_hint(&mut result, args);
+    Ok(result)
 }
 
 #[cfg(test)]

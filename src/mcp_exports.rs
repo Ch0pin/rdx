@@ -455,6 +455,8 @@ impl Session {
             let record = match engine.decompile_native_class_source_report(name, cancel) {
                 Ok((code, coverage)) => {
                     ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
+                    let identity =
+                        review::class_identity(engine.dex_class(name).context("SYMBOL_NOT_FOUND")?);
                     let hash = format!("{:x}", Sha256::digest(code.source.as_bytes()));
                     if path.symlink_metadata().is_ok() {
                         // A crash can publish source before its journal record. Re-render
@@ -471,7 +473,7 @@ impl Session {
                         file.as_file().sync_all()?;
                         file.persist_noclobber(&path).map_err(|e| e.error)?;
                     }
-                    json!({"class_id":name,"descriptor":format!("L{};",name.replace('.',"/")),"source_path":path,
+                    json!({"class_id":name,"descriptor":identity["descriptor"],"runtime_binary_name":identity["runtime_binary_name"],"source_path":path,
                         "sha256":hash,"size_bytes":code.source.len(),"coverage":coverage})
                 }
                 Err(error) => {

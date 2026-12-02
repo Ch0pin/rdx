@@ -232,6 +232,55 @@ pub(super) fn literals(
     Ok(result)
 }
 
+pub(super) const MAX_ASSET_QUERIES: usize = 16;
+pub(super) const MAX_ASSET_QUERY_BYTES: usize = 4096;
+pub(super) const MAX_ASSET_QUERY_BATCH_BYTES: usize = 16 * 1024;
+const MAX_ASSET_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_ASSET_DIAGNOSTICS: usize = 100;
+const MAX_BATCH_DIAGNOSTICS_BYTES: usize = 128 * 1024;
+
+pub(super) fn asset_queries(args: &Value) -> Result<Vec<&str>> {
+    let Some(batch) = args.get("queries") else {
+        return Ok(vec![required(args, "query")?]);
+    };
+    ensure!(args["scope"] == "assets", "queries requires scope=assets");
+    ensure!(
+        args.get("query").is_none(),
+        "Supply either query or queries"
+    );
+    let items = batch
+        .as_array()
+        .context("queries must be an array of strings")?;
+    ensure!(
+        (1..=MAX_ASSET_QUERIES).contains(&items.len()),
+        "queries must contain 1..={MAX_ASSET_QUERIES} strings"
+    );
+    let mut total_bytes = 0;
+    let mut queries = Vec::with_capacity(items.len());
+    for item in items {
+        let query = item.as_str().context("queries must contain strings")?;
+        ensure!(
+            (1..=MAX_ASSET_QUERY_BYTES).contains(&query.len()),
+            "Each asset query must contain 1..={MAX_ASSET_QUERY_BYTES} UTF-8 bytes"
+        );
+        total_bytes += query.len();
+        queries.push(query);
+    }
+    ensure!(
+        total_bytes <= MAX_ASSET_QUERY_BATCH_BYTES,
+        "queries exceed the {MAX_ASSET_QUERY_BATCH_BYTES}-byte aggregate limit"
+    );
+    Ok(queries)
+}
+
+fn asset_search_text(text: &str, sensitive: bool) -> std::borrow::Cow<'_, str> {
+    if sensitive {
+        text.into()
+    } else {
+        text.to_lowercase().into()
+    }
+}
+
 /// Stream asset contents one archive member at a time. Never retain a corpus.
 pub(super) fn assets(
     engine: &NativeEngine,
@@ -243,20 +292,13 @@ pub(super) fn assets(
         args.get("config").is_none(),
         "config applies to scope=resource_table; asset files have no ARSC configuration"
     );
-    let query = required(args, "query")?;
+    let queries = asset_queries(args)?;
+    let batch = args.get("queries").is_some();
     let sensitive = args["case_sensitive"].as_bool().unwrap_or(true);
-    let needle = if sensitive {
-        query.to_owned()
-    } else {
-        query.to_lowercase()
-    };
-    let matches = |s: &str| {
-        if sensitive {
-            s.contains(&needle)
-        } else {
-            s.to_lowercase().contains(&needle)
-        }
-    };
+    let needles: Vec<_> = queries
+        .iter()
+        .map(|query| asset_search_text(query, sensitive))
+        .collect();
     let mut files: Vec<_> = project
         .resources
         .iter()
@@ -270,48 +312,124 @@ pub(super) fn assets(
     let total_files = files.len();
     let mut reader = engine.resource_reader()?;
     let mut page = Page::new(args)?;
+    let mut totals = vec![0; queries.len()];
     let mut scanned = 0;
     let mut skipped = 0;
     let mut diagnostics = Vec::new();
     let include_details = args["include_skipped_details"].as_bool().unwrap_or(false);
     let mut diagnostics_hash = Sha256::new();
+    // Sum encoded rows and delimiters, including the surrounding array.
+    let mut diagnostics_bytes = 1;
+    let mut diagnostics_budget_limited = false;
+    ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
     for path in files {
         ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
-        let content = reader
-            .read_path(path, 8 * 1024 * 1024)
-            .and_then(|b| Ok(crate::engine::archive_text(&b)?.to_owned()));
+        let bytes = reader.read_path(path, MAX_ASSET_BYTES);
+        let content = bytes
+            .as_deref()
+            .map_err(ToString::to_string)
+            .and_then(|bytes| {
+                crate::engine::archive_text(bytes).map_err(|error| error.to_string())
+            });
         match content {
             Ok(content) => {
                 scanned += 1;
-                let mut count = 0;
-                let mut preview = Vec::new();
+                let mut hits = vec![(0, Vec::new()); queries.len()];
                 for (i, line) in content.lines().enumerate() {
                     ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
-                    if matches(line) {
-                        count += 1;
-                        if preview.len() < 8 {
-                            preview.push(json!({"line":i+1,"text":line.chars().take(512).collect::<String>(),"text_truncated":line.chars().count()>512}));
+                    let haystack = asset_search_text(line, sensitive);
+                    let mut line_preview = None;
+                    for (needle, (count, preview)) in needles.iter().zip(&mut hits) {
+                        if haystack.contains(needle.as_ref()) {
+                            *count += 1;
+                            if preview.len() < 8 {
+                                let evidence = line_preview.get_or_insert_with(|| {
+                                    let mut chars = line.chars();
+                                    let text = chars.by_ref().take(512).collect::<String>();
+                                    json!({"line":i+1,"text":text,"text_truncated":chars.next().is_some()})
+                                });
+                                preview.push(evidence.clone());
+                            }
                         }
                     }
                 }
-                if count > 0 || matches(path) {
-                    page.add(json!({"resource_path":path,"matched_path":matches(path),"matching_lines":count,"preview":preview,"preview_truncated":count>8,"source_hash":crate::engine::source_identity(&content),"size_bytes":content.len()}))?;
+                let path_text = asset_search_text(path, sensitive);
+                let mut source_hash = None;
+                for (index, ((count, preview), needle)) in
+                    hits.into_iter().zip(&needles).enumerate()
+                {
+                    let matched_path = path_text.contains(needle.as_ref());
+                    if count > 0 || matched_path {
+                        let hash = source_hash
+                            .get_or_insert_with(|| crate::engine::source_identity(content));
+                        let mut row = json!({"resource_path":path,"matched_path":matched_path,"matching_lines":count,
+                            "preview":preview,"preview_truncated":count>8,"source_hash":hash.as_str(),"size_bytes":content.len()});
+                        if batch {
+                            row["query_index"] = json!(index);
+                        }
+                        totals[index] += 1;
+                        page.add(row)?;
+                    }
                 }
             }
             Err(e) => {
                 skipped += 1;
-                let diagnostic = json!({"resource_path":path,"reason":e.to_string()});
-                diagnostics_hash.update(serde_json::to_vec(&diagnostic)?);
+                let diagnostic = json!({"resource_path":path,"reason":e});
+                let encoded = serde_json::to_vec(&diagnostic)?;
+                diagnostics_hash.update(&encoded);
                 diagnostics_hash.update(b"\n");
-                if include_details && diagnostics.len() < 100 {
-                    diagnostics.push(diagnostic);
+                if include_details
+                    && diagnostics.len() < MAX_ASSET_DIAGNOSTICS
+                    && !diagnostics_budget_limited
+                {
+                    diagnostics_bytes += encoded.len() + 1;
+                    if !batch || diagnostics_bytes <= MAX_BATCH_DIAGNOSTICS_BYTES {
+                        diagnostics.push(diagnostic);
+                    } else {
+                        diagnostics_budget_limited = true;
+                    }
                 }
             }
         }
     }
+    ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
     let mut result = page.finish()?;
+    if batch {
+        group_asset_page(&mut result, &queries, &totals)?;
+        result["limit"] = json!(args["limit"].as_u64().unwrap_or(100));
+    }
     result["scope"] = json!("assets");
     result["complete"] = json!(skipped == 0);
-    result["coverage"] = json!({"files_total":total_files,"text_files_scanned":scanned,"files_skipped":skipped,"skipped_files":if include_details {json!(diagnostics)} else {Value::Null},"skipped_details_included":include_details,"diagnostics_id":format!("{:x}",diagnostics_hash.finalize()),"diagnostics_truncated":include_details && skipped>100,"skipped_details_hint":if !include_details && skipped>0 {Some("Repeat with include_skipped_details=true to read skipped-file reasons (up to 100)")}else{None},"per_file_byte_limit":8*1024*1024});
+    result["coverage"] = json!({"files_total":total_files,"text_files_scanned":scanned,"files_skipped":skipped,"skipped_files":if include_details {json!(diagnostics)} else {Value::Null},"skipped_details_included":include_details,"diagnostics_id":format!("{:x}",diagnostics_hash.finalize()),"diagnostics_truncated":include_details && skipped>diagnostics.len(),"skipped_details_hint":if !include_details && skipped>0 {Some("Repeat with include_skipped_details=true to read skipped-file reasons (up to 100)")}else{None},"per_file_byte_limit":MAX_ASSET_BYTES});
+    if batch {
+        result["coverage"]["skipped_details_byte_budget"] = json!(MAX_BATCH_DIAGNOSTICS_BYTES);
+    }
     Ok(result)
+}
+
+fn group_asset_page(result: &mut Value, queries: &[&str], totals: &[usize]) -> Result<()> {
+    let Some(Value::Array(rows)) = result.as_object_mut().and_then(|page| page.remove("items"))
+    else {
+        bail!("Missing asset page items");
+    };
+    let mut items = vec![Vec::new(); queries.len()];
+    for mut row in rows {
+        let index = row
+            .as_object_mut()
+            .context("Expected asset row")?
+            .remove("query_index")
+            .and_then(|index| index.as_u64())
+            .context("Missing asset query index")? as usize;
+        items
+            .get_mut(index)
+            .context("Invalid asset query index")?
+            .push(row);
+    }
+    let groups: Vec<_> = queries.iter().zip(totals).zip(items).enumerate().map(|(index, ((query, total), items))| {
+        json!({"query_index":index,"query":query,"total":total,"items":items})
+    }).collect();
+    result["groups"] = json!(groups);
+    result["pagination_order"] = json!("resource_path_then_query_index");
+    result["offset_unit"] = json!("matching asset-query pairs");
+    Ok(())
 }

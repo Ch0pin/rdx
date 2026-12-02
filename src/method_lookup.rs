@@ -55,6 +55,10 @@ fn descriptor_end(value: &str, start: usize, allow_void: bool) -> Option<usize> 
     }
 }
 
+pub(crate) fn is_reference_descriptor(value: &str) -> bool {
+    value.starts_with(['[', 'L']) && descriptor_end(value, 0, false) == Some(value.len())
+}
+
 pub(crate) fn normalize(id: &str) -> Result<String> {
     ensure!(
         !id.is_empty() && id.len() <= 4096,

@@ -229,7 +229,12 @@ pub(super) fn class_source(
         None => text_page(code.source, args, "java-or-mixed-dex")?,
     };
     result["coverage"] = coverage;
+    result["class_identity"] = class_identity(engine.dex_class(class).context("SYMBOL_NOT_FOUND")?);
     Ok(result)
+}
+
+pub(super) fn class_identity(class: &crate::native_dex::DexClass) -> Value {
+    json!({"descriptor":class.descriptor.as_ref(),"runtime_binary_name":disassembly::type_name(&class.descriptor)})
 }
 
 fn anchored_class_page(
@@ -453,7 +458,7 @@ pub(super) fn export(
     }
     ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
     let method = args.get("method_id").is_some() || args.get("method_name").is_some();
-    let (source, coverage, identity) = if method {
+    let (source, coverage, symbol) = if method {
         let id = member_selector(engine, project, args, true)?;
         let id = crate::method_lookup::normalize(&id)?;
         let format =
@@ -462,7 +467,7 @@ pub(super) fn export(
         (
             report.code.source,
             json!({"format":report.format,"fallback_reason":report.fallback_reason,"reconstruction_attempted":report.reconstruction_attempted}),
-            json!({"method_id":id}),
+            id,
         )
     } else {
         ensure!(
@@ -475,8 +480,16 @@ pub(super) fn export(
         );
         let id = resolve_class_id(project, required(args, "class_name")?)?;
         let (code, coverage) = engine.decompile_class_source_report(id, cancel)?;
-        (code.source, coverage, json!({"class_id":id}))
+        (code.source, coverage, id.to_owned())
     };
+    let owner = if method {
+        crate::method_lookup::owner(&symbol)?
+    } else {
+        &symbol
+    };
+    let class = engine.dex_class(owner).context("SYMBOL_NOT_FOUND")?;
+    let mut identity = class_identity(class);
+    identity[if method { "method_id" } else { "class_id" }] = json!(symbol);
     ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
     let mut metadata = json!({"identity":identity,"apk_identity":apk_identity,"coverage":coverage,"instance_id":args["instance_id"],"project_id":args["project_id"],"sha256":format!("{:x}",Sha256::digest(source.as_bytes())),"size_bytes":source.len()});
     ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");

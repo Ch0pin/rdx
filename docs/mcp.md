@@ -525,6 +525,15 @@ Pass it back as the optional `source_hash` argument of `get_class_source`,
 instead of paging a document that changed underneath. Coverage remains
 class-wide even when only a small source slice is returned.
 
+`get_class_source`, `get_class_disassembly`, and `get_method_source` include
+`class_identity.descriptor` and `class_identity.runtime_binary_name`, taken
+from the original DEX class definition. For example, `Lsample/Outer$Inner;`
+has binary name `sample.Outer$Inner`, and `LRoot;` has binary name `Root`.
+The binary name retains original Unicode and obfuscated names when the Java
+renderer uses an alias. Method responses identify the declaring class, even
+when an inherited lookup started from another class. This metadata leaves
+source text, source hashes and character offsets unchanged.
+
 ### Method source
 
 `get_method_source` requires `instance_id`, `project_id`, and either a
@@ -1499,7 +1508,8 @@ paths, hashes and source size without the source text. Existing paths are never
 overwritten. Source may contain Java or explicitly labelled DEX fallback.
 Select `class_name` (alias `class_id`), an exact `method_id`, or `class_name`
 plus `method_name` and optional `descriptor`. Method exports accept
-`format: "auto"|"dex"`. The sidecar
+`format: "auto"|"dex"`. The response and sidecar include the original
+`descriptor` and `runtime_binary_name` under `identity`. The sidecar also
 records project/instance and APK identity, the source hash and reconstruction coverage.
 A failed write reports the incomplete export directory so it can be inspected.
 
@@ -1545,6 +1555,17 @@ All queries below require `instance_id` and `project_id`. New scans support canc
 - `get_all_classes` and `search_classes_by_keyword` accept `case_sensitive:false`. Returned IDs preserve case; an empty case-sensitive search includes up to 20 case-insensitive near matches. Resolution never silently substitutes a case variant. Missing-class errors describe absence from the loaded DEX set, without asserting runtime loading. `package_prefix` accepts one prefix, an array of prefixes, or `obfuscated-root`; near-match `suggestions` ignore it and say so in `suggestions_scope`.
 - Validation errors can include `accepted_parameters` with the tool input schema and selector alternatives. `get_class_source` and `export_source` show short selection hints in text and provide the schema in structured error details. `get_call_graph_batch` wraps a single `method_id` alias into `method_ids`.
 - `find_type_references(class_name, package_prefix?)` pages exact original DEX type references. Use FQCN or a DEX descriptor. It includes class literals, casts, type checks, allocations, inheritance, field/parameter/return declaration types, and explicit class/field/method/parameter annotation types with decoded values. Annotation hits follow identifier hits; the combined source hash covers both. Array component matches preserve the actual array operand. Annotation defaults and nested value types are outside this projection.
+
+For `Widget.class` or `const-class v0, Lsample/Widget;`, use
+`find_type_references(class_name="Lsample/Widget;")`. Inspect full-projection
+instruction rows for `opcode_value: 28` (`0x1c`) to identify `const-class`.
+`search_code` and `start_source_search` still run the selected search and add
+`class_literal_search_hint` for recognizable literal queries. Its optional
+class selector is a candidate from the query text. Supply the intended class
+when the query only names the opcode. A single literal `package_prefix`
+carries over to the suggested query. Other scoped forms include guidance for
+choosing explicit prefixes.
+
 - `search_kotlin_metadata(query, case_sensitive?, package_prefix?)` searches `kotlin.Metadata.d2`, returning owning DEX class, table index and matched string. These are discovery evidence, **not verified original-name aliases**: a d2 entry may describe a referenced type or member. Canonical lookup continues to use DEX identities.
 
 `find_type_references(projection="compact")` keeps the occurrence ordering and
@@ -1582,8 +1603,8 @@ its jobs. A one-shot headless connector must stay alive for the export.
 matching overlapping prefixes is exported once in
 deterministic class order. An empty string selects every loaded class. Files
 retain collision-safe numeric names (`class-00000000.txt`, etc.).
-`manifest.jsonl` maps class IDs and exact descriptors to absolute paths,
-source hashes and reconstruction coverage.
+`manifest.jsonl` maps class IDs, exact descriptors and runtime binary names
+to absolute paths, source hashes and reconstruction coverage.
 
 An unmatched `package_prefix` returns `NO_CLASSES` before creating output.
 `error.details` includes up to eight loaded DEX package candidates ranked by
@@ -1744,6 +1765,22 @@ scanned and skipped files; `complete=false` identifies binary, oversized or
 unreadable entries. Previews have their own truncation markers; use
 `get_resource_file` or export for full content. The default resource-table scope
 is unchanged and assets have no ARSC configuration selector.
+
+Use `queries` with `scope="assets"` to search up to 16 literals together, for
+example `search_resources(scope="assets", queries=["base_url", "region"])`.
+The `query` argument remains the single-literal form. Batches allow 4096 UTF-8
+bytes per literal and 16 KiB across the list. Each selected asset is read and
+scanned once per request. `groups` follows input order and repeats entries for
+duplicate inputs. Each `groups[].total` counts files matching that query across
+the whole scope. Paths and contents together can produce one row per file per
+query. The top-level `offset`, `limit`, `total`, and `next_offset` count those
+matching pairs in archive-path order, then by input query index. Repeat the
+same query list and filters with `offset=next_offset` to continue. Group items
+contain the current page only and can be empty even when their full-scope
+total is positive. All groups share one coverage report and diagnostics ID.
+The 1 MiB page byte budget applies to matching rows. With
+`include_skipped_details=true`, batch diagnostics include up to 100 reasons
+within a separate 128 KiB budget and report truncation when either bound is hit.
 
 ### WebView chooser-flow candidates
 

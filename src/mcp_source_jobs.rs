@@ -243,7 +243,7 @@ impl Controller {
         let from_start = initial_cursor.is_null()
             && query["offset"].as_u64().unwrap_or(0) == 0
             && query["source_offset"].as_u64().unwrap_or(0) == 0;
-        let state = json!({"job_id":id,"status":"running","phase":"queued","query":query,
+        let mut state = json!({"job_id":id,"status":"running","phase":"queued","query":query,
             "project_id":project.project_id,"apk_sha256":project.hash,"disk_budget_bytes":disk_budget,
             "stored_bytes":0,"committed_items":0,"committed_pages":0,"scan_complete":false,
             "coverage_complete":false,"started_from_beginning":from_start,"initial_cursor":initial_cursor,
@@ -256,6 +256,7 @@ impl Controller {
             "progress":{"position":query["offset"].as_u64().unwrap_or(0),"source_offset":query["source_offset"].as_u64().unwrap_or(0)},
             "result_retention":"Explicit release_source_search or project/service shutdown; retrieval never changes scan completion.",
             "completion_contract":"scan_complete means every cursor from this job's start was consumed. coverage_complete additionally requires start at beginning and no diagnostic gaps. Results can be read while running; retain earlier job diagnostics when resuming a suffix."});
+        feedback::class_literal_hint(&mut state, &query);
         let job = Job {
             control: Control {
                 id: id.clone(),

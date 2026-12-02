@@ -1,6 +1,107 @@
 //! Cheap query feedback: no source rendering or additional indexes.
 use super::*;
 
+pub(super) const CLASS_LITERAL_GUIDANCE: &str = "For X.class or const-class references, call find_type_references with the class FQCN or DEX descriptor and inspect full-projection instruction rows for opcode_value=28 (0x1c).";
+
+/// Treat a recognizable literal-shaped query as a suggestion, without changing its search.
+pub(super) fn class_literal_hint(result: &mut Value, args: &Value) {
+    if args["scope"] == "resources" || args["regex"] == true {
+        return;
+    }
+    let Some(query) = args["query"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| text.len() <= 4096)
+    else {
+        return;
+    };
+    let Some(class_name) = class_literal_target(query) else {
+        return;
+    };
+    let mut suggested_args = class_name.map(|name| json!({"class_name":name}));
+    let prefixes = args["package_prefix"].as_array();
+    let prefix = args["package_prefix"].as_str().or_else(|| {
+        prefixes
+            .filter(|items| items.len() == 1)
+            .and_then(|items| items[0].as_str())
+    });
+    let scope_note = if prefixes.is_some_and(|items| items.len() > 1) {
+        Some(
+            "The source query uses multiple package filters. Run find_type_references for one intended package_prefix at a time.",
+        )
+    } else if prefix == Some(crate::package_scope::OBFUSCATED_ROOT) {
+        Some(
+            "The obfuscated-root scope uses a heuristic. Choose explicit package prefixes to scope find_type_references.",
+        )
+    } else {
+        if let (Some(suggested), Some(prefix)) =
+            (&mut suggested_args, prefix.filter(|p| !p.is_empty()))
+        {
+            suggested["package_prefix"] = json!(prefix);
+        }
+        None
+    };
+    let mut hint = json!({
+        "tool":"find_type_references","arguments":suggested_args,
+        "target_status":if class_name.is_some() {"query_candidate"} else {"class_name_required"},
+        "opcode":"const-class","opcode_value":0x1c,"message":CLASS_LITERAL_GUIDANCE
+    });
+    if let Some(note) = scope_note {
+        hint["scope_note"] = json!(note);
+    }
+    result["class_literal_search_hint"] = hint;
+}
+
+fn class_literal_target(query: &str) -> Option<Option<&str>> {
+    let class_name = |name: &str| {
+        name.split('.').all(|segment| {
+            let mut chars = segment.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || matches!(c, '$' | '_'))
+                && chars.all(|c| c.is_alphanumeric() || matches!(c, '$' | '_'))
+        })
+    };
+    if let Some(name) = query.strip_suffix(".class") {
+        let primitive = matches!(
+            name,
+            "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double" | "void"
+        );
+        return (!primitive && class_name(name)).then_some(Some(name));
+    }
+    // Disassembly lines may start with a hexadecimal DEX code-unit offset.
+    let instruction = query
+        .split_once(':')
+        .filter(|(offset, _)| {
+            (1..=8).contains(&offset.len()) && offset.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+        .map_or(query, |(_, instruction)| instruction.trim_start());
+    if instruction == "const-class" {
+        return Some(None);
+    }
+    let operands = instruction
+        .strip_prefix("const-class")?
+        .strip_prefix(char::is_whitespace)?
+        .trim();
+    let is_dex_register = |token: &str| {
+        token.strip_prefix(['v', 'p']).is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    };
+    let operand = match operands.split_once(',') {
+        Some((register, operand)) => {
+            if !is_dex_register(register.trim()) {
+                return None;
+            }
+            operand.trim()
+        }
+        None if is_dex_register(operands) => return None,
+        None => operands,
+    };
+    (class_name(operand) || crate::method_lookup::is_reference_descriptor(operand))
+        .then_some(Some(operand))
+}
+
 /// Canonical parameter names with the aliases each tool accepts. Schema
 /// generation and request normalization share this table, so an alias is
 /// always advertised, never inferred. Aliases never change meaning.

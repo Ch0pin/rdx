@@ -903,6 +903,7 @@ fn exports_report_missing_parent_and_preserve_class_identity() {
             row["descriptor"],
             format!("L{};", row["class_id"].as_str().unwrap().replace('.', "/"))
         );
+        assert_eq!(row["runtime_binary_name"], row["class_id"]);
     }
     assert!(
         dispatch(

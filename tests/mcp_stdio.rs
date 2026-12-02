@@ -420,6 +420,27 @@ fn stdio_handshake_tools_and_errors_are_machine_readable() {
         schema("search_resources")["properties"]["query"]["type"],
         "string"
     );
+    let asset_batch = schema("search_resources");
+    assert_eq!(asset_batch["properties"]["queries"]["type"], "array");
+    assert_eq!(asset_batch["properties"]["queries"]["maxItems"], 16);
+    assert_eq!(
+        asset_batch["properties"]["queries"]["items"]["maxLength"],
+        4096
+    );
+    assert!(
+        asset_batch["anyOf"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"required":["query"]}))
+    );
+    assert!(
+        asset_batch["anyOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["required"] == json!(["queries", "scope"])
+                && entry["properties"]["scope"]["const"] == "assets")
+    );
     let source_export = schema("export_source");
     assert_eq!(source_export["properties"]["out_path"]["type"], "string");
     assert_eq!(source_export["properties"]["class_id"]["type"], "string");

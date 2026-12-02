@@ -710,7 +710,8 @@ fn project_request(
     }
     if name == "search_code" && args["mode"] == "identifiers" {
         check_project_file(project)?;
-        let result = project.analysis_snapshot.search_identifiers(args, cancel)?;
+        let mut result = project.analysis_snapshot.search_identifiers(args, cancel)?;
+        feedback::class_literal_hint(&mut result, args);
         ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
         check_project_file(project)?;
         return Ok(result);
@@ -1135,7 +1136,9 @@ fn search_code(
     cancel: &AtomicBool,
 ) -> Result<Value> {
     if args["mode"] == "identifiers" {
-        return engine.search_identifiers(args, cancel);
+        let mut result = engine.search_identifiers(args, cancel)?;
+        feedback::class_literal_hint(&mut result, args);
+        return Ok(result);
     }
     source_search::search_hits(engine, project, args, cancel)
 }
@@ -1568,6 +1571,9 @@ fn dispatch_resolved(
                 .then(|| navigation::call_site_table(engine, &id, requested_format == crate::engine::MethodSourceFormat::Dex, &report, cancel))
                 .transpose()?;
             let mut result = method_source_page(report.code.source, args, report.format)?;
+            let owner = crate::method_lookup::owner(&id)?;
+            let class = engine.dex_class(owner).context("SYMBOL_NOT_FOUND")?;
+            result["class_identity"] = review::class_identity(class);
             if let Some(call_sites) = call_sites {
                 result["call_sites"] = call_sites;
                 ensure!(
@@ -1602,7 +1608,13 @@ fn dispatch_resolved(
         "search_resource_xml" | "list_nav_deeplinks" | "find_layout_references" => xml_discovery::search(engine,project,name,args,cancel),
         "find_webview_chooser_flows" => chooser::search(engine,project,args,cancel),
         "get_class_source" => review::class_source(engine,args,cancel),
-        "get_class_disassembly"=> {let name=required(args,"class_id")?; let class=engine.dex_class(name).context("SYMBOL_NOT_FOUND")?; text_page(crate::native_engine::disassembly::render(name,class).source,args,"rdx-dex")},
+        "get_class_disassembly"=> {
+            let name=required(args,"class_id")?;
+            let class=engine.dex_class(name).context("SYMBOL_NOT_FOUND")?;
+            let mut result = text_page(crate::native_engine::disassembly::render(name,class).source,args,"rdx-dex")?;
+            result["class_identity"] = review::class_identity(class);
+            Ok(result)
+        },
         "get_methods_of_class"|"get_fields_of_class"=>{
             let owner=required(args,"class_id")?;
             let class=engine.dex_class(owner).context("SYMBOL_NOT_FOUND")?;
@@ -1900,7 +1912,7 @@ fn tools_list() -> Value {
         ),
         (
             "search_resources",
-            "Search decoded resource names and values across configurations. Pages count variants. Case-sensitive substring query; optional exact stored config.",
+            "Search decoded resource names and values across configurations with a case-sensitive substring query and optional exact stored config. scope=assets searches UTF-8 asset contents and paths. Pass queries instead of query to search up to 16 literals in one asset scan per page, with grouped results and shared coverage. Batch offset and limit count matching asset-query pairs ordered by archive path, then input query index.",
             vec!["query"],
             true,
         ),
@@ -2222,6 +2234,10 @@ fn tools_list() -> Value {
                 "description":"exact_descriptor compares the complete descriptor; simple_name compares the class name after the last package separator, so GET matches retrofit2.http.GET and relocated copies; prefix matches a literal FQCN or package prefix such as retrofit2.http on the internal name"}));
         }
         if name=="search_resources" {
+            required.retain(|key| *key != "query");
+            properties.insert("queries".into(),json!({"type":"array","minItems":1,"maxItems":scan::MAX_ASSET_QUERIES,
+                "items":{"type":"string","minLength":1,"maxLength":scan::MAX_ASSET_QUERY_BYTES},
+                "description":"scope=assets only. Alternative to query. Each literal is limited to 4096 UTF-8 bytes and the batch to 16 KiB. Input order and duplicates are retained."}));
             properties.insert("include_skipped_details".into(),json!({"type":"boolean","default":false,"description":"For scope=assets, include up to 100 skipped-file reasons. Counts and diagnostics_id are always returned."}));
             properties.insert("scope".into(),json!({"type":"string","enum":["resource_table","assets"],"default":"resource_table","description":"assets searches UTF-8 asset contents and paths, one paginated record per matching file; skipped binary/oversized files are explicit"}));
             properties.insert("asset_prefix".into(),json!({"type":"string"}));
@@ -2422,6 +2438,7 @@ fn tools_list() -> Value {
         if name=="export_source" {schema["anyOf"]=json!([{"required":["class_name"]},{"required":["method_id"]}]);}
         if name=="get_guard_summary" {schema["anyOf"]=json!([{"required":["method_id"]},{"required":["caller_method_id","call_site_offset"]}]);}
         if name=="get_resource_value" {schema["anyOf"]=json!([{"required":["resource_id"]},{"required":["resource_name"]}]);}
+        if name=="search_resources" {schema["anyOf"]=json!([{"required":["query"]},{"required":["queries","scope"],"properties":{"scope":{"const":"assets"}}}]);}
         for (canonical, names) in feedback::argument_aliases(name) {
             if schema["required"].as_array().unwrap().iter().any(|v| v==canonical) {
                 schema["required"].as_array_mut().unwrap().retain(|v| v!=canonical);
@@ -2438,7 +2455,9 @@ fn tools_list() -> Value {
             }
         }
         let description = if name == "search_code" {
-            format!("{} {description}", source_search::COMPLETION_GUIDANCE)
+            format!("{} {description} {}", source_search::COMPLETION_GUIDANCE, feedback::CLASS_LITERAL_GUIDANCE)
+        } else if name == "start_source_search" {
+            format!("{description} {}", feedback::CLASS_LITERAL_GUIDANCE)
         } else { description.to_owned() };
         json!({"name":name,"description":description,"inputSchema":schema,"annotations":{"readOnlyHint":!["open_apk","forget_instance","export_source","export_package_source","cancel_export","run_plugin_analysis","cancel_plugin_analysis","start_source_search","cancel_source_search","release_source_search"].contains(&name),"destructiveHint":name=="forget_instance","openWorldHint":false}})
     }).collect::<Vec<_>>()})
@@ -2551,6 +2570,8 @@ fn validate_arguments(name: &str, args: &Value) -> Result<()> {
                         .all(|m| m.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 4096)),
                 "method_ids must contain 1..16 nonempty method selectors of at most 4096 bytes"
             );
+        } else if name == "search_resources" && key == "queries" {
+            scan::asset_queries(args)?;
         } else if name == "find_integer_references" && key == "values" {
             ensure!(value.is_array(), "values must be an array");
         } else if name == "get_call_graph" && key == "argument_literal" {

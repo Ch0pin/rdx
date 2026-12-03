@@ -9,7 +9,7 @@ The canonical source is [RDX plugins/logical-webview-inventory](https://github.c
 ## Try it in the GUI
 
 1. Open an APK in RDX, or open the included `demo/classes.dex` fixture from this plugin's directory.
-2. Open **Tools → Plugins**, choose **Add plugin…**, select this directory's `plugin.json`, and tick its enable checkbox.
+2. Open **Tools → Plugins** and enable **Logical WebView inventory** in the automatically discovered list. Use **Refresh** to rescan the bundled folder, or **Add plugin…** for a manifest stored elsewhere.
 3. Click **Run analysis**. A separate results window explains each WebView reference in plain language. **Show code locations** opens the relevant methods; **Technical evidence** reveals the exact receiver/register information. **Copy JSON for an agent** preserves the structured evidence exposed through MCP. Both the Plugins manager and results window can be moved outside the main RDX window.
 
 The demo contains five sink sites and should yield four groups: Help (two sinks), Checkout, an embedded factory allocation, and a dynamic parameter. Help and Checkout have distinct client registrations. `Screen.java` is the original demo source; the DEX is static analysis input, not an installable application.

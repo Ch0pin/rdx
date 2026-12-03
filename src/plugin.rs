@@ -7,6 +7,10 @@ use std::{
     process::Command,
 };
 
+#[path = "plugin_discovery.rs"]
+mod discovery;
+pub use discovery::{Discovery, bundled_directory, discover};
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutableBase {
@@ -15,7 +19,7 @@ pub enum ExecutableBase {
     Application,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Plugin {
     pub protocol: u32,

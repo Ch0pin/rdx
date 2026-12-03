@@ -4,6 +4,25 @@ Protocol 1 supports `source.analyze`: a plugin receives the selected class's nat
 
 Bundled plugins live in the repository's dedicated [plugins directory](https://github.com/Ch0pin/rdx/tree/main/plugins). The [Logical WebView inventory](https://github.com/Ch0pin/rdx/tree/main/plugins/logical-webview-inventory) is the first project-analysis plugin. It requires Python 3.9+; the native application and source-statistics plugin do not. Release archives include plugin manifests, implementations and demos; plugins remain disabled until explicitly enabled.
 
+Opening **Plugins** discovers manifests from the bundled plugin folder: macOS
+applications use `Contents/Resources/plugins`; portable installations use
+`plugins` beside the executable. Standard Cargo debug/release builds use the
+checkout's `plugins` directory when no adjacent plugin folder is present.
+The **Plugin folder** disclosure shows the resolved path.
+
+Discovery reads JSON manifests directly in that folder and `plugin.json` in
+its immediate subdirectories. It does not recursively scan source/test trees,
+import scripts, start executables, or analyze an APK. The resulting list is
+cached between explicit opens or **Refresh** clicks. Each entry has a **Run
+analysis** button and identifies whether it uses the active class or loaded
+project. **Add plugin…** still loads a manifest from any other folder.
+
+Refreshing deduplicates IDs and preserves unchanged enablement. Changed bundled
+manifests require fresh enablement; removed entries are disabled and removed
+after a complete directory scan. Manually added definitions are preserved.
+Invalid manifests and duplicate IDs appear under **Plugin discovery messages**;
+other valid plugins remain available.
+
 ## Manifest
 
 Create a UTF-8 JSON manifest:
@@ -49,7 +68,7 @@ Use stderr for logs. Response lines must not exceed 16 MiB. The host applies a 6
 
 ## Trust and compatibility
 
-Loading a manifest reads metadata only. Use the toolbar’s **Plugins** button, load a manifest, tick its name to enable it, then choose **Run on active class**. The GUI requires explicit enablement and invocation before execution. Loaded manifests and enablement are session-local; there is no saved plugin configuration. A plugin process inherits ordinary user privileges and can access files or the network regardless of its declared capability. The capability describes the protocol, not an enforced permission boundary. Run only plugins you trust.
+Loading a manifest reads metadata only. Use the toolbar’s **Plugins** button, tick a discovered or manually added plugin to enable it, then choose its **Run analysis** button. The GUI requires explicit enablement and invocation before execution. Enablement and manually added manifests are session-local; bundled plugins are rediscovered when the manager opens in a new session. A plugin process inherits ordinary user privileges and can access files or the network regardless of its declared capability. The capability describes the protocol, not an enforced permission boundary. Run only plugins you trust.
 
 This is an initial RDX-specific protocol. Existing JADX GUI plugins are not compatible, and there is no plugin marketplace, signature verification, dependency installer, automatic update mechanism, or operating-system sandbox.
 
@@ -57,7 +76,7 @@ See [`src/bin/rdx-source-stats.rs`](../src/bin/rdx-source-stats.rs) and [`plugin
 
 ## Project analysis preview (protocol 2)
 
-Use a manifest with `protocol: 2` and `capability: "project.analyze"`. The GUI must explicitly enable it before GUI or MCP execution. **Run analysis** starts a background job; the optional JSON arguments field configures the analyzer. Protocol 1 plugins continue to use **Run on active class**.
+Use a manifest with `protocol: 2` and `capability: "project.analyze"`. The GUI must explicitly enable it before GUI or MCP execution. **Run analysis** starts a background job; the optional JSON arguments field configures the analyzer. Protocol 1 plugins analyze the active class using the same button, labelled **Active class** beside the plugin name.
 
 The host sends `{"protocol":2,"id":1,"method":"project.analyze","project":{"apk_sha256":"...","class_count":10},"arguments":{}}`. To query the project, the plugin writes `{"protocol":2,"id":1,"method":"host.query","query_id":1,"tool":"get_method_source","arguments":{"method_id":"example.C.m()V"}}` and reads the matching response. The host returns `result` or `error`, echoing the analysis and query IDs. Query IDs must be unique positive or zero integers within an invocation.
 

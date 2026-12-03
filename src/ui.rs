@@ -35,6 +35,14 @@ use std::{
 
 pub(crate) const WINDOW_TITLE: &str = "RDX - Java & Android decompiler";
 
+#[derive(Default)]
+struct BundledPlugins {
+    ids: std::collections::BTreeSet<String>,
+    directory: Option<PathBuf>,
+    messages: Vec<String>,
+    refresh_requested: bool,
+}
+
 // Always return engine ownership and a terminal event after a worker panic.
 fn search_worker_result(run: impl FnOnce() -> SearchSummary) -> Result<SearchSummary, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).map_err(|payload| {
@@ -614,6 +622,7 @@ pub struct App {
     code_font: CodeFont,
     word_wrap: bool,
     plugins: Vec<(Plugin, bool)>,
+    bundled_plugins: BundledPlugins,
     show_plugins: bool,
     plugin_busy: bool,
     plugin_output: String,
@@ -769,6 +778,7 @@ impl App {
             code_font,
             word_wrap,
             plugins: Vec::new(),
+            bundled_plugins: BundledPlugins::default(),
             show_plugins: false,
             plugin_busy: false,
             plugin_output: String::new(),
@@ -3334,8 +3344,75 @@ impl App {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
 
+    fn open_plugins(&mut self, ctx: &egui::Context) {
+        self.show_plugins = true;
+        self.bundled_plugins.refresh_requested = true;
+        let id = crate::plugin_window::manager_id();
+        ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+    }
+
+    fn refresh_bundled_plugins(&mut self) {
+        self.bundled_plugins.refresh_requested = false;
+        match rdx::plugin::bundled_directory() {
+            Ok(directory) => self.refresh_plugins_from(directory),
+            Err(error) => {
+                self.bundled_plugins.messages =
+                    vec![format!("Cannot locate plugin folder: {error:#}")]
+            }
+        }
+    }
+
+    fn refresh_plugins_from(&mut self, directory: PathBuf) {
+        let report = rdx::plugin::discover(&directory);
+        self.bundled_plugins.directory = Some(directory);
+        self.bundled_plugins.messages = report.messages;
+        let previous = std::mem::take(&mut self.bundled_plugins.ids);
+        let found: std::collections::BTreeSet<_> =
+            report.plugins.iter().map(|p| p.id.clone()).collect();
+        if report.complete {
+            self.plugins.retain(|(plugin, _)| {
+                if previous.contains(&plugin.id) && !found.contains(&plugin.id) {
+                    self.project_plugins.set_enabled(plugin, false);
+                    false
+                } else {
+                    true
+                }
+            });
+        } else {
+            // A temporary folder-read failure must not discard loaded entries.
+            self.bundled_plugins.ids = previous.clone();
+        }
+        for plugin in report.plugins {
+            if let Some((loaded, enabled)) =
+                self.plugins.iter_mut().find(|(p, _)| p.id == plugin.id)
+            {
+                if previous.contains(&plugin.id) {
+                    self.bundled_plugins.ids.insert(plugin.id.clone());
+                    if *loaded != plugin {
+                        self.project_plugins.set_enabled(loaded, false);
+                        self.bundled_plugins.messages.push(format!(
+                            "{} changed. Enable it again to run the updated plugin.",
+                            plugin.name
+                        ));
+                        *loaded = plugin;
+                        *enabled = false;
+                    }
+                } else if loaded != &plugin {
+                    self.bundled_plugins.messages.push(format!("Plugin ID {} is already loaded from {}. Keeping the manually added plugin.", plugin.id, loaded.directory.display()));
+                }
+            } else {
+                self.bundled_plugins.ids.insert(plugin.id.clone());
+                self.plugins.push((plugin, false));
+            }
+        }
+    }
+
     fn plugins_window(&mut self, ctx: &egui::Context) {
         if self.show_plugins {
+            if self.bundled_plugins.refresh_requested {
+                self.refresh_bundled_plugins();
+            }
             ctx.show_viewport_immediate(
                 crate::plugin_window::manager_id(),
                 egui::ViewportBuilder::default()
@@ -3382,9 +3459,13 @@ impl App {
         }
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("Plugins");
-            ui.label("Add an analysis plugin, enable it, then run it on your loaded project.");
+            ui.label("Plugins in RDX’s plugin folder appear here automatically. Enable a plugin, then run its analysis.");
             ui.weak("Enabled plugins run with your user permissions. Enable code you trust.");
-            if ui.button("Add plugin…").clicked()
+            ui.horizontal(|ui| {
+            if ui.button("Refresh").on_hover_text("Rescan the plugin folder. This does not run plugins.").clicked() {
+                self.refresh_bundled_plugins();
+            }
+            if ui.button("Add plugin…").on_hover_text("Choose a plugin manifest from another folder.").clicked()
                 && let Some(id) = self.begin_dialog()
             {
                 let future = rfd::AsyncFileDialog::new()
@@ -3396,6 +3477,17 @@ impl App {
                     let _ = tx.send(Event::Dialog(generation, id, DialogResult::Plugin(path)));
                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                     ctx.request_repaint_of(crate::plugin_window::manager_id());
+                });
+            }
+            });
+            if let Some(directory) = &self.bundled_plugins.directory {
+                ui.collapsing("Plugin folder", |ui| {
+                    ui.monospace(directory.display().to_string());
+                });
+            }
+            if !self.bundled_plugins.messages.is_empty() {
+                ui.collapsing(format!("Plugin discovery messages ({})", self.bundled_plugins.messages.len()), |ui| {
+                    for message in &self.bundled_plugins.messages { ui.label(message); }
                 });
             }
             ui.add_space(8.0);
@@ -3429,9 +3521,10 @@ impl App {
                         .filter(|t| matches!(t.target, Target::Class(_)));
                     for (plugin, enabled) in &mut self.plugins {
                         ui.horizontal_wrapped(|ui| {
-                            if ui.checkbox(enabled, &plugin.name).changed() {
+                            if ui.checkbox(enabled, &plugin.name).on_hover_text(plugin.directory.display().to_string()).changed() {
                                 self.project_plugins.set_enabled(plugin, *enabled);
                             }
+                            ui.weak(if plugin.protocol == 2 { "Loaded project" } else { "Active class" });
                             if plugin.protocol == 2 {
                                 if ui
                                     .add_enabled(
@@ -3467,7 +3560,7 @@ impl App {
                                     *enabled
                                         && !self.plugin_busy
                                         && active_class.is_some_and(|t| t.text().is_some()),
-                                    egui::Button::new("Run on active class"),
+                                    egui::Button::new("Run analysis"),
                                 )
                                 .clicked()
                             {
@@ -3494,7 +3587,7 @@ impl App {
                         });
                     }
                     if self.plugins.is_empty() {
-                        ui.label("Choose the plugin.json file from your plugin folder.");
+                        ui.label("No plugins found. Add a plugin folder containing plugin.json, then click Refresh, or choose Add plugin…");
                     }
                     if let Some(jobs) = available["analyses"].as_array()
                         && !jobs.is_empty()
@@ -3959,11 +4052,7 @@ impl eframe::App for App {
                                 ui.close_menu();
                             }
                             if ui.button("Plugins…").clicked() {
-                                self.show_plugins = true;
-                                ctx.send_viewport_cmd_to(
-                                    crate::plugin_window::manager_id(),
-                                    egui::ViewportCommand::Focus,
-                                );
+                                self.open_plugins(ctx);
                                 ui.close_menu();
                             }
                         });
@@ -4031,11 +4120,7 @@ impl eframe::App for App {
                                 self.go_forward(ctx);
                             }
                             if icons::button(ui, Icon::Plugin, "Manage plugins", true).clicked() {
-                                self.show_plugins = true;
-                                ctx.send_viewport_cmd_to(
-                                    crate::plugin_window::manager_id(),
-                                    egui::ViewportCommand::Focus,
-                                );
+                                self.open_plugins(ctx);
                             }
                             if icons::button(
                                 ui,
@@ -5232,6 +5317,7 @@ mod settings_tests {
             code_font: CodeFont::default(),
             word_wrap: false,
             plugins: Vec::new(),
+            bundled_plugins: BundledPlugins::default(),
             show_plugins: false,
             plugin_busy: false,
             plugin_output: String::new(),
@@ -5244,6 +5330,150 @@ mod settings_tests {
             screenshot: crate::screenshot::RegionCapture::Idle,
             screenshot_remapped_primary: false,
         }
+    }
+
+    #[test]
+    fn bundled_plugin_refresh_preserves_manual_entries_and_requires_explicit_enablement() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("plugins");
+        std::fs::create_dir(&directory).unwrap();
+        let manifest = |id: &str, args: &[&str]| {
+            serde_json::json!({
+                "protocol":2,"id":id,"name":id,"executable":"must-not-run",
+                "args":args,"capability":"project.analyze"
+            })
+            .to_string()
+        };
+        let path = directory.join("bundled.json");
+        std::fs::write(&path, manifest("bundled", &[])).unwrap();
+        let manual_path = temp.path().join("manual.json");
+        std::fs::write(&manual_path, manifest("manual", &[])).unwrap();
+        let mut app = navigation_test_app();
+        let manual = Plugin::load(&manual_path).unwrap();
+        app.project_plugins.set_enabled(&manual, true);
+        app.plugins.push((manual.clone(), true));
+
+        app.refresh_plugins_from(directory.clone());
+        assert_eq!(app.plugins.len(), 2);
+        assert!(!app.plugins[1].1, "discovery never enables code");
+        assert_eq!(
+            app.project_plugins.list()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            app.project_plugins.list()["analyses"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        app.plugins[1].1 = true;
+        app.project_plugins.set_enabled(&app.plugins[1].0, true);
+        app.refresh_plugins_from(directory.clone());
+        assert_eq!(app.plugins.len(), 2, "refresh deduplicates entries");
+        assert!(app.plugins[1].1, "unchanged manifests retain enablement");
+        app.refresh_plugins_from(temp.path().join("temporarily-unavailable"));
+        assert_eq!(app.plugins.len(), 2);
+        assert!(
+            app.plugins[1].1,
+            "a failed folder read preserves loaded definitions"
+        );
+
+        std::fs::write(&path, manifest("bundled", &["new-argument"])).unwrap();
+        std::fs::write(
+            directory.join("collision.json"),
+            manifest("manual", &["different"]),
+        )
+        .unwrap();
+        app.refresh_plugins_from(directory.clone());
+        assert_eq!(
+            app.plugins[0],
+            (manual, true),
+            "automatic discovery preserves the manual definition"
+        );
+        assert!(
+            !app.plugins[1].1,
+            "changed definitions require fresh enablement"
+        );
+        assert_eq!(app.plugins[1].0.args, ["new-argument"]);
+        assert_eq!(
+            app.project_plugins.list()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(app.bundled_plugins.messages.len(), 2);
+
+        app.plugins[1].1 = true;
+        app.project_plugins.set_enabled(&app.plugins[1].0, true);
+        std::fs::remove_file(path).unwrap();
+        app.refresh_plugins_from(directory);
+        assert_eq!(app.plugins.len(), 1);
+        assert_eq!(app.plugins[0].0.id, "manual");
+        assert_eq!(
+            app.project_plugins.list()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        app.refresh_plugins_from(temp.path().join("unavailable"));
+        assert_eq!(app.plugins.len(), 1);
+        assert!(!app.bundled_plugins.messages.is_empty());
+    }
+
+    #[test]
+    fn plugin_manager_lists_one_run_button_per_discovered_plugin_without_starting_workers() {
+        let temp = tempfile::tempdir().unwrap();
+        for (id, protocol, capability) in [
+            ("Source statistics", 1, "source.analyze"),
+            ("WebView inventory", 2, "project.analyze"),
+        ] {
+            std::fs::write(temp.path().join(format!("{protocol}.json")), serde_json::json!({
+                "protocol":protocol,"id":id,"name":id,"executable":"must-not-run","capability":capability
+            }).to_string()).unwrap();
+        }
+        let mut app = navigation_test_app();
+        app.refresh_plugins_from(temp.path().to_owned());
+        let ctx = egui::Context::default();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 440.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.plugin_manager_contents(ctx),
+        );
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            labels
+                .iter()
+                .filter(|text| **text == "Run analysis")
+                .count(),
+            2
+        );
+        assert!(labels.contains(&"Source statistics") && labels.contains(&"WebView inventory"));
+        assert!(labels.contains(&"Active class") && labels.contains(&"Loaded project"));
+        assert!(app.plugins.iter().all(|(_, enabled)| !enabled));
+        assert!(
+            app.project_plugins.list()["analyses"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!app.plugin_busy);
     }
     #[test]
     fn analysis_results_reject_stale_generation_and_query_id() {

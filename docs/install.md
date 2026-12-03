@@ -13,7 +13,7 @@ connected device. APK analysis runs locally.
 | `linux-x86_64.tar.gz` | x86-64 Linux, glibc 2.35 or newer (Ubuntu 22.04+), X11 or Wayland desktop and OpenGL support | Run `./rdx` in the extracted folder |
 
 Keep the accompanying notices and documentation when redistributing an archive.
-`rdx-source-stats` is an optional sample plugin, not required to launch RDX.
+`rdx-metadata-plugin` powers the bundled Annotation Search and Retrofit Services plugins; keep it beside the main executable. `rdx-source-stats` supports the developer example, whose manifest is outside the default plugin list.
 
 macOS and Linux packages include the native `rdx-androguard-helper` and
 `rdx-radguard-helper` beside RDX, with license notices and corresponding source

@@ -198,6 +198,51 @@ impl Transport {
         outcome
     }
 
+    /// Single-use protocol-1 plugin request with cooperative job cancellation.
+    pub fn source_request(
+        &mut self,
+        mut request: Value,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Value> {
+        use std::{sync::atomic::Ordering, time::Instant};
+        let outcome = (|| {
+            anyhow::ensure!(!self.failed, "Worker transport is closed");
+            anyhow::ensure!(request.is_object(), "Worker request must be an object");
+            self.next_id += 1;
+            request["protocol"] = json!(1);
+            request["id"] = json!(self.next_id);
+            let mut bytes = serde_json::to_vec(&request)?;
+            anyhow::ensure!(bytes.len() <= 8 * 1024 * 1024, "Plugin frame exceeds 8 MiB");
+            bytes.push(b'\n');
+            self.requests
+                .try_send(bytes)
+                .context("Plugin input queue unavailable")?;
+            let deadline = Instant::now() + self.timeout;
+            loop {
+                anyhow::ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
+                anyhow::ensure!(Instant::now() < deadline, "Plugin request exceeded timeout");
+                let response = match self.replies.recv_timeout(Duration::from_millis(50)) {
+                    Ok(value) => value.map_err(anyhow::Error::msg)?,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                anyhow::ensure!(
+                    response["protocol"] == 1 && response["id"] == self.next_id,
+                    "Plugin protocol or request ID mismatch"
+                );
+                if let Some(error) = response.get("error") {
+                    bail!("Plugin: {error}");
+                }
+                return response
+                    .get("result")
+                    .cloned()
+                    .context("Missing plugin result");
+            }
+        })();
+        self.terminate();
+        outcome
+    }
+
     pub fn request(&mut self, mut request: Value) -> Result<Value> {
         if self.failed {
             bail!("Worker transport is closed; reopen the project to retry");

@@ -3,6 +3,95 @@
   "id": "semantic-guard-summary",
   "name": "Semantic guard summary",
   "executable": "python3",
-  "args": ["analyzer.py"],
-  "capability": "project.analyze"
+  "args": [
+    "analyzer.py"
+  ],
+  "capability": "project.analyze",
+  "description": "Explain a comparison helper or a specific call site using original DEX evidence. Supply an exact method ID from your loaded project. Examples show the input format; replace their sample identifiers.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "method_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096
+      },
+      "method_signature": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096
+      },
+      "signature": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096
+      },
+      "caller_method_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096
+      },
+      "call_site_offset": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Original DEX instruction offset in code units, entered as a decimal integer."
+      }
+    },
+    "additionalProperties": false,
+    "oneOf": [
+      {
+        "title": "A helper method ID",
+        "properties": {
+          "method_id": {},
+          "method_signature": {},
+          "signature": {}
+        },
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "method_id"
+            ]
+          },
+          {
+            "required": [
+              "method_signature"
+            ]
+          },
+          {
+            "required": [
+              "signature"
+            ]
+          }
+        ]
+      },
+      {
+        "title": "A caller method ID and call-site offset",
+        "properties": {
+          "caller_method_id": {},
+          "call_site_offset": {}
+        },
+        "required": [
+          "caller_method_id",
+          "call_site_offset"
+        ],
+        "additionalProperties": false
+      }
+    ]
+  },
+  "examples": [
+    {
+      "label": "Helper method \u2014 replace the sample method ID",
+      "arguments": {
+        "method_id": "com.example.Guard.matches(Ljava/lang/String;Ljava/lang/String;Z)Z"
+      }
+    },
+    {
+      "label": "Call site \u2014 replace the caller and DEX offset",
+      "arguments": {
+        "caller_method_id": "com.example.Caller.check(Ljava/lang/String;)Z",
+        "call_site_offset": 38
+      }
+    }
+  ]
 }

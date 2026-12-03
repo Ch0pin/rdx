@@ -1,6 +1,5 @@
 use crate::code_fonts::CodeFont;
 use crate::{
-    analysis_window::{AnalysisKind, AnalysisWindow, Query as AnalysisQuery},
     code_view::{CodeDocument, CodeTheme},
     icons::{self, Icon},
     navigation::{self, AssetGrouping, Node, Target},
@@ -37,7 +36,6 @@ pub(crate) const WINDOW_TITLE: &str = "RDX - Java & Android decompiler";
 
 #[derive(Default)]
 struct BundledPlugins {
-    ids: std::collections::BTreeSet<String>,
     directory: Option<PathBuf>,
     messages: Vec<String>,
     refresh_requested: bool,
@@ -91,7 +89,7 @@ enum Event {
     Resource(u64, usize, NativeEngine, Result<DecompiledCode, String>),
     ResourceRefresh(u64, usize, NativeEngine, Result<DecompiledCode, String>),
     ManifestSummary(u64, usize, NativeEngine, Result<String, String>),
-    Plugin(u64, Result<String, String>),
+    Plugin(u64, Result<(serde_json::Value, String), String>),
     Exported(u64, Option<NativeEngine>, Result<PathBuf, String>),
     SearchUpdate(u64, u64, SearchUpdate),
     SearchDone(u64, u64, NativeEngine, Result<SearchSummary, String>),
@@ -115,13 +113,23 @@ enum Event {
     ),
     UsagesUpdate(u64, u64, UsageUpdate),
     UsagesDone(u64, u64, NativeEngine, UsageSummary),
-    AnalysisDone(u64, u64, Result<serde_json::Value, String>),
+}
+
+struct PluginExportRequest {
+    plan: rdx::plugin_analysis::ExportPlan,
+    snapshot: Option<ProjectSnapshot>,
+}
+struct PluginExportTask {
+    cancel: Arc<AtomicBool>,
+    status: Arc<Mutex<serde_json::Value>>,
+    reported: bool,
 }
 
 enum DialogResult {
     Open(Option<PathBuf>),
     Export(Target, Option<PathBuf>),
     Plugin(Option<PathBuf>),
+    PluginExport(Box<PluginExportRequest>, Option<PathBuf>),
     /// `None`: the save dialog was cancelled.
     Screenshot(Option<Result<PathBuf, String>>),
     /// Reopen the native save dialog for the corrected path before writing.
@@ -553,10 +561,7 @@ pub struct App {
     mcp_error: String,
     mcp_auto_start: bool,
     search: SearchWindow,
-    analysis: AnalysisWindow,
-    analysis_cancel: Option<Arc<AtomicBool>>,
     source_cancel: Option<Arc<AtomicBool>>,
-    analysis_id: u64,
     usages: UsagesWindow,
     call_graph: crate::call_graph_window::CallGraphWindow,
     usages_cancel: Option<Arc<AtomicBool>>,
@@ -621,15 +626,16 @@ pub struct App {
     font_size: f32,
     code_font: CodeFont,
     word_wrap: bool,
-    plugins: Vec<(Plugin, bool)>,
     bundled_plugins: BundledPlugins,
     show_plugins: bool,
     plugin_busy: bool,
     plugin_output: String,
+    plugin_output_context: Option<serde_json::Value>,
+    plugin_export: Option<PluginExportTask>,
     project_plugins: Arc<rdx::plugin_analysis::Controller>,
     plugin_analysis_id: Option<String>,
     plugin_page: usize,
-    plugin_arguments: String,
+    plugin_arguments: std::collections::BTreeMap<String, String>,
     plugin_results: crate::plugin_window::ResultsWindow,
     diagnostics: Vec<String>,
     screenshot: crate::screenshot::RegionCapture,
@@ -710,10 +716,7 @@ impl App {
             mcp_error: String::new(),
             mcp_auto_start: std::env::var_os("RDX_MCP_AUTO_START").is_some(),
             search,
-            analysis: AnalysisWindow::default(),
-            analysis_cancel: None,
             source_cancel: None,
-            analysis_id: 0,
             usages,
             call_graph: crate::call_graph_window::CallGraphWindow::default(),
             usages_cancel: None,
@@ -777,15 +780,16 @@ impl App {
             font_size,
             code_font,
             word_wrap,
-            plugins: Vec::new(),
             bundled_plugins: BundledPlugins::default(),
             show_plugins: false,
             plugin_busy: false,
             plugin_output: String::new(),
+            plugin_output_context: None,
+            plugin_export: None,
             project_plugins: Arc::default(),
             plugin_analysis_id: None,
             plugin_page: 0,
-            plugin_arguments: "{}".into(),
+            plugin_arguments: Default::default(),
             plugin_results: Default::default(),
             diagnostics: settings_error.into_iter().collect(),
             screenshot: crate::screenshot::RegionCapture::Idle,
@@ -893,11 +897,12 @@ impl App {
         );
     }
     fn stop(&mut self) {
-        self.project_plugins.cancel_all();
-        self.project_plugins = Arc::default();
-        for (plugin, enabled) in &self.plugins {
-            self.project_plugins.set_enabled(plugin, *enabled);
+        if let Some(export) = self.plugin_export.take() {
+            export.cancel.store(true, Ordering::Relaxed);
         }
+        self.plugin_output_context = None;
+        self.project_plugins.cancel_all();
+        self.project_plugins = Arc::new(self.project_plugins.fork_catalog());
         self.plugin_analysis_id = None;
         self.plugin_page = 0;
         self.plugin_results = Default::default();
@@ -906,11 +911,6 @@ impl App {
         if let Some(cancel) = self.source_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
-        if let Some(cancel) = self.analysis_cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        self.analysis.stop_project();
-        self.analysis_id = self.analysis_id.wrapping_add(1);
         if let Some(index) = self.usage_index.take() {
             index.cancel_project();
         }
@@ -1867,55 +1867,6 @@ impl App {
             ctx.request_repaint();
         });
     }
-    fn open_analysis(&mut self, kind: AnalysisKind) {
-        if self.analysis.open(kind) {
-            if let Some(cancel) = self.analysis_cancel.take() {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            self.analysis_id = self.analysis_id.wrapping_add(1);
-        }
-    }
-    fn start_analysis(&mut self, query: AnalysisQuery, ctx: &egui::Context) {
-        let Some(snapshot) = self.shared_project.clone() else {
-            self.analysis.status = "Open an APK, XAPK, APKS, or DEX first.".into();
-            return;
-        };
-        if let Some(cancel) = self.analysis_cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.analysis_cancel = Some(cancel.clone());
-        self.analysis_id = self.analysis_id.wrapping_add(1);
-        self.analysis.begin(query.clone());
-        let (tx, generation, id, ctx) = (
-            self.tx.clone(),
-            self.generation,
-            self.analysis_id,
-            ctx.clone(),
-        );
-        thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let args = query.arguments();
-                let output = match query.kind {
-                    AnalysisKind::Annotations => {
-                        snapshot
-                            .engine()
-                            .annotation_usages(snapshot.project(), &args, &cancel)
-                    }
-                    AnalysisKind::Services => {
-                        snapshot
-                            .engine()
-                            .network_stacks(snapshot.project(), &args, &cancel)
-                    }
-                };
-                output.map_err(|error| format!("{error:#}"))
-            }))
-            .unwrap_or_else(|_| Err("Analysis worker failed unexpectedly.".into()));
-            let _ = tx.send(Event::AnalysisDone(generation, id, result));
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-            ctx.request_repaint_of(AnalysisWindow::viewport_id());
-        });
-    }
     fn start_search(&mut self, query: SearchQuery, ctx: &egui::Context) {
         // A fresh run drops the resume point of the stopped scan.
         self.search_continuation = None;
@@ -2675,11 +2626,21 @@ impl App {
                         DialogResult::Export(target, Some(directory)) => {
                             self.export_to_directory(target, directory, ctx);
                         }
-                        DialogResult::Plugin(Some(path)) => match Plugin::load(&path) {
-                            Ok(plugin) if !self.plugins.iter().any(|(p, _)| p.id == plugin.id) => {
-                                self.plugins.push((plugin, false));
+                        DialogResult::PluginExport(request, path) => {
+                            if let Some(path) = path {
+                                self.start_plugin_export(*request, path, ctx);
+                            } else {
+                                self.plugin_results.export_status = Some(
+                                    serde_json::json!({"status":"cancelled","message":"Export cancelled"}),
+                                );
                             }
-                            Ok(_) => self.error("This plugin is already loaded".into()),
+                        }
+                        DialogResult::Plugin(Some(path)) => match Plugin::load(&path) {
+                            Ok(plugin) => {
+                                if let Err(error) = self.project_plugins.register(plugin) {
+                                    self.error(format!("Plugin manifest: {error:#}"));
+                                }
+                            }
                             Err(error) => self.error(format!("Plugin manifest: {error:#}")),
                         },
                         DialogResult::Screenshot(Some(Ok(path))) => {
@@ -3100,12 +3061,6 @@ impl App {
                     self.usages.finish(summary.status, summary.errors);
                     self.status = self.usages.status.clone();
                 }
-                Event::AnalysisDone(generation, id, result)
-                    if generation == self.generation && id == self.analysis_id =>
-                {
-                    self.analysis_cancel = None;
-                    self.analysis.finish(result);
-                }
                 Event::SearchUpdate(generation, id, update)
                     if generation == self.generation && id == self.search_id =>
                 {
@@ -3231,8 +3186,15 @@ impl App {
                         continue;
                     }
                     match result {
-                        Ok(output) => self.plugin_output = output,
-                        Err(error) => self.error(error),
+                        Ok((context, output)) => {
+                            self.plugin_output = output;
+                            self.plugin_output_context = Some(context);
+                        }
+                        Err(error) => {
+                            self.plugin_output_context = None;
+                            self.plugin_output = error.clone();
+                            self.error(error);
+                        }
                     }
                 }
                 _ => {}
@@ -3352,63 +3314,213 @@ impl App {
         ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
     }
 
-    fn refresh_bundled_plugins(&mut self) {
-        self.bundled_plugins.refresh_requested = false;
-        match rdx::plugin::bundled_directory() {
-            Ok(directory) => self.refresh_plugins_from(directory),
-            Err(error) => {
-                self.bundled_plugins.messages =
-                    vec![format!("Cannot locate plugin folder: {error:#}")]
-            }
+    fn choose_plugin_export(
+        &mut self,
+        plan: rdx::plugin_analysis::ExportPlan,
+        ctx: &egui::Context,
+    ) {
+        if self
+            .plugin_export
+            .as_ref()
+            .is_some_and(|task| task.status.lock().unwrap()["status"] == "running")
+        {
+            return;
         }
+        let Some(id) = self.begin_dialog() else {
+            return;
+        };
+        self.plugin_export = None;
+        self.plugin_results.export_status = Some(
+            serde_json::json!({"status":"choosing_path","message":"Choose an export destination"}),
+        );
+        let stem: String = plan
+            .name
+            .chars()
+            .take(80)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let future = rfd::AsyncFileDialog::new()
+            .set_title("Export plugin results")
+            .add_filter("JSON results", &["json"])
+            .set_file_name(format!(
+                "{}-results.json",
+                if stem.is_empty() { "plugin" } else { &stem }
+            ))
+            .save_file();
+        let request = Box::new(PluginExportRequest {
+            plan,
+            snapshot: self.shared_project.clone(),
+        });
+        let (tx, generation, ctx) = (self.tx.clone(), self.generation, ctx.clone());
+        thread::spawn(move || {
+            let path = pollster::block_on(future).map(|file| file.path().to_owned());
+            let _ = tx.send(Event::Dialog(
+                generation,
+                id,
+                DialogResult::PluginExport(request, path),
+            ));
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            ctx.request_repaint_of(crate::plugin_window::results_id());
+        });
     }
 
-    fn refresh_plugins_from(&mut self, directory: PathBuf) {
-        let report = rdx::plugin::discover(&directory);
-        self.bundled_plugins.directory = Some(directory);
-        self.bundled_plugins.messages = report.messages;
-        let previous = std::mem::take(&mut self.bundled_plugins.ids);
-        let found: std::collections::BTreeSet<_> =
-            report.plugins.iter().map(|p| p.id.clone()).collect();
-        if report.complete {
-            self.plugins.retain(|(plugin, _)| {
-                if previous.contains(&plugin.id) && !found.contains(&plugin.id) {
-                    self.project_plugins.set_enabled(plugin, false);
-                    false
-                } else {
-                    true
+    fn start_plugin_export(
+        &mut self,
+        request: PluginExportRequest,
+        path: PathBuf,
+        ctx: &egui::Context,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(Mutex::new(
+            serde_json::json!({"status":"running","loads_query_pages":request.plan.loads_query_pages(),"plugin_name":request.plan.name,"message":"Exporting results…","path":path.display().to_string(),"pages":0,"items":0}),
+        ));
+        self.plugin_export = Some(PluginExportTask {
+            cancel: cancel.clone(),
+            status: status.clone(),
+            reported: false,
+        });
+        let (controller, ctx) = (self.project_plugins.clone(), ctx.clone());
+        thread::spawn(move || {
+            let PluginExportRequest { plan, snapshot } = request;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                controller.export_json(plan, snapshot.as_ref(), &path, &cancel, |progress| {
+                    let mut state = status.lock().unwrap();
+                    state["pages"] = serde_json::json!(progress.pages);
+                    state["items"] = serde_json::json!(progress.items);
+                    state["message"] = serde_json::json!(format!(
+                        "Exporting: {} results · {} pages",
+                        progress.items, progress.pages
+                    ));
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                })
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Plugin result export failed unexpectedly")));
+            let mut state = status.lock().unwrap();
+            match outcome {
+                Ok(summary) => {
+                    state["status"] = serde_json::json!("complete");
+                    state["bytes"] = serde_json::json!(summary.bytes);
+                    state["message"] = serde_json::json!(format!(
+                        "Exported {} results · {} pages to {}",
+                        summary.items,
+                        summary.pages,
+                        path.display()
+                    ));
                 }
-            });
-        } else {
-            // A temporary folder-read failure must not discard loaded entries.
-            self.bundled_plugins.ids = previous.clone();
-        }
-        for plugin in report.plugins {
-            if let Some((loaded, enabled)) =
-                self.plugins.iter_mut().find(|(p, _)| p.id == plugin.id)
-            {
-                if previous.contains(&plugin.id) {
-                    self.bundled_plugins.ids.insert(plugin.id.clone());
-                    if *loaded != plugin {
-                        self.project_plugins.set_enabled(loaded, false);
-                        self.bundled_plugins.messages.push(format!(
-                            "{} changed. Enable it again to run the updated plugin.",
-                            plugin.name
-                        ));
-                        *loaded = plugin;
-                        *enabled = false;
-                    }
-                } else if loaded != &plugin {
-                    self.bundled_plugins.messages.push(format!("Plugin ID {} is already loaded from {}. Keeping the manually added plugin.", plugin.id, loaded.directory.display()));
+                Err(error) => {
+                    state["status"] = serde_json::json!(if cancel.load(Ordering::Relaxed) {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    });
+                    state["message"] = serde_json::json!(format!(
+                        "Export {} for {}: {error:#}",
+                        if cancel.load(Ordering::Relaxed) {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        },
+                        path.display()
+                    ));
                 }
-            } else {
-                self.bundled_plugins.ids.insert(plugin.id.clone());
-                self.plugins.push((plugin, false));
             }
+            drop(state);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            ctx.request_repaint_of(crate::plugin_window::results_id());
+            ctx.request_repaint_of(crate::plugin_window::manager_id());
+        });
+    }
+
+    fn refresh_bundled_plugins(&mut self) {
+        self.bundled_plugins.refresh_requested = false;
+        self.project_plugins.refresh();
+    }
+
+    fn run_selected_plugin(
+        &mut self,
+        plugin: Arc<Plugin>,
+        arguments: serde_json::Value,
+        ctx: &egui::Context,
+    ) {
+        if plugin.protocol == 2 {
+            if let Some(snapshot) = &self.shared_project {
+                match self
+                    .project_plugins
+                    .start(snapshot.clone(), &plugin.id, arguments)
+                {
+                    Ok(job) => {
+                        self.plugin_analysis_id = job["analysis_id"].as_str().map(str::to_owned);
+                        self.plugin_page = 0;
+                        self.plugin_results.open();
+                        ctx.send_viewport_cmd_to(
+                            crate::plugin_window::results_id(),
+                            egui::ViewportCommand::Focus,
+                        );
+                    }
+                    Err(error) => {
+                        self.plugin_output = format!("{error:#}");
+                        self.plugin_output_context = None;
+                    }
+                }
+            }
+        } else if let Some(tab) = self
+            .tabs
+            .get(self.selected)
+            .filter(|tab| matches!(tab.target, Target::Class(_)))
+            && let Some(source) = tab.text()
+        {
+            let (name, source, tx, generation, ctx) = (
+                tab.name.clone(),
+                source.to_owned(),
+                self.tx.clone(),
+                self.generation,
+                ctx.clone(),
+            );
+            self.plugin_busy = true;
+            let apk_sha256 = self
+                .shared_project
+                .as_ref()
+                .map(|p| p.apk_sha256().to_owned());
+            thread::spawn(move || {
+                let context = serde_json::json!({"plugin_id":plugin.id,"plugin_name":plugin.name,"plugin_protocol":plugin.protocol,"capability":plugin.capability,"class_id":name,"arguments":arguments,"source_hash":rdx::engine::source_identity(&source),"apk_sha256":apk_sha256,"result_scope":"retained_analysis_result"});
+                let result = plugin
+                    .analyze_with_arguments(&name, &source, &arguments)
+                    .and_then(|v| Ok((context, serde_json::to_string_pretty(&v)?)))
+                    .map_err(|e| format!("Plugin failed: {e:#}"));
+                let _ = tx.send(Event::Plugin(generation, result));
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                ctx.request_repaint_of(crate::plugin_window::manager_id());
+            });
         }
     }
 
     fn plugins_window(&mut self, ctx: &egui::Context) {
+        if let Some(task) = &mut self.plugin_export {
+            let status = task.status.lock().unwrap().clone();
+            self.plugin_results.export_status = Some(status.clone());
+            if status["status"] == "running" {
+                ctx.request_repaint_after_for(
+                    std::time::Duration::from_millis(200),
+                    egui::ViewportId::ROOT,
+                );
+                ctx.request_repaint_after_for(
+                    std::time::Duration::from_millis(200),
+                    crate::plugin_window::results_id(),
+                );
+            } else if !task.reported {
+                task.reported = true;
+                self.status = status["message"]
+                    .as_str()
+                    .unwrap_or("Result export finished")
+                    .into();
+            }
+        }
         if self.show_plugins {
             if self.bundled_plugins.refresh_requested {
                 self.refresh_bundled_plugins();
@@ -3433,6 +3545,30 @@ impl App {
                 serde_json::json!({})
             };
             let actions = self.plugin_results.show(ctx, &page);
+            if actions.cancel_export
+                && let Some(task) = &self.plugin_export
+            {
+                task.cancel.store(true, Ordering::Relaxed);
+            }
+            if let Some(scope) = actions.export
+                && let (Some(id), Some(snapshot)) = (&self.plugin_analysis_id, &self.shared_project)
+            {
+                match self
+                    .project_plugins
+                    .prepare_export(id, snapshot.apk_sha256(), scope)
+                {
+                    Ok(plan) => self.choose_plugin_export(plan, ctx),
+                    Err(error) => {
+                        self.plugin_export = None;
+                        self.plugin_results.export_status = Some(
+                            serde_json::json!({"status":"failed","message":format!("Cannot export results: {error:#}")}),
+                        )
+                    }
+                }
+            }
+            if actions.next_query || actions.previous_query {
+                self.navigate_plugin_query(&page, actions.previous_query, ctx);
+            }
             if actions.cancel
                 && let (Some(id), Some(snapshot)) = (&self.plugin_analysis_id, &self.shared_project)
             {
@@ -3450,6 +3586,64 @@ impl App {
             if let Some(method) = actions.method {
                 self.navigate_analysis_owner(method, true, ctx);
             }
+            if let Some(class) = actions.class {
+                self.navigate_analysis_owner(class, false, ctx);
+            }
+        }
+    }
+
+    fn navigate_plugin_query(
+        &mut self,
+        page: &serde_json::Value,
+        previous: bool,
+        ctx: &egui::Context,
+    ) {
+        let Some(snapshot) = self.shared_project.clone() else {
+            return;
+        };
+        let Some(plugin_id) = page["plugin_id"].as_str() else {
+            return;
+        };
+        let restore = if previous {
+            self.plugin_results.query_history.last().cloned()
+        } else {
+            None
+        };
+        let arguments = if let Some(position) = &restore {
+            let mut args = page["arguments"].clone();
+            args["offset"] = serde_json::json!(position.query_offset);
+            args
+        } else if previous {
+            return;
+        } else {
+            page["next_query_arguments"].clone()
+        };
+        match self.project_plugins.start(snapshot, plugin_id, arguments) {
+            Ok(job) => {
+                self.plugin_analysis_id = job["analysis_id"].as_str().map(str::to_owned);
+                if let Some(position) = restore {
+                    self.plugin_results.query_history.pop();
+                    self.plugin_page = position.view_offset;
+                    self.plugin_results.previous_offsets = position.previous_offsets;
+                } else {
+                    self.plugin_results
+                        .query_history
+                        .push(crate::plugin_window::QueryPosition {
+                            query_offset: page["query_page"]["offset"].as_u64().unwrap_or(0)
+                                as usize,
+                            view_offset: self.plugin_page,
+                            previous_offsets: std::mem::take(
+                                &mut self.plugin_results.previous_offsets,
+                            ),
+                        });
+                    self.plugin_page = 0;
+                }
+                self.plugin_results.paging_error = None;
+                ctx.request_repaint_of(crate::plugin_window::results_id());
+            }
+            Err(error) => {
+                self.plugin_results.paging_error = Some(format!("Cannot load page: {error:#}"))
+            }
         }
     }
     fn plugin_manager_contents(&mut self, ctx: &egui::Context) {
@@ -3457,10 +3651,24 @@ impl App {
             self.show_plugins = false;
             return;
         }
+        let plugins = self.project_plugins.plugins();
+        let available = self.project_plugins.list();
+        self.bundled_plugins.directory = available["discovery"]["directory"]
+            .as_str()
+            .map(PathBuf::from);
+        self.bundled_plugins.messages = available["discovery"]["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        let mut run_request = None;
+        let mut export_source_result = false;
+        let mut cancel_source_export = false;
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("Plugins");
-            ui.label("Plugins in RDX’s plugin folder appear here automatically. Enable a plugin, then run its analysis.");
-            ui.weak("Enabled plugins run with your user permissions. Enable code you trust.");
+            ui.label("Expand a plugin to see its description, options and examples, then run its analysis.");
+            ui.weak("Running a plugin executes local code with your user permissions.");
             ui.horizontal(|ui| {
             if ui.button("Refresh").on_hover_text("Rescan the plugin folder. This does not run plugins.").clicked() {
                 self.refresh_bundled_plugins();
@@ -3491,18 +3699,8 @@ impl App {
                 });
             }
             ui.add_space(8.0);
-            ui.collapsing("Advanced analysis options", |ui| {
-                ui.label(
-                    "Optional JSON arguments supplied to the plugin. Leave {} for its defaults.",
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.plugin_arguments)
-                        .desired_width(f32::INFINITY),
-                );
-            });
             ui.separator();
-            let available = self.project_plugins.list();
-            let running = available["analyses"]
+            let running = available["export_running"]==true || available["analyses"]
                 .as_array()
                 .is_some_and(|jobs| jobs.iter().any(|j| j["status"] == "running"));
             if running {
@@ -3519,76 +3717,44 @@ impl App {
                         .tabs
                         .get(self.selected)
                         .filter(|t| matches!(t.target, Target::Class(_)));
-                    for (plugin, enabled) in &mut self.plugins {
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.checkbox(enabled, &plugin.name).on_hover_text(plugin.directory.display().to_string()).changed() {
-                                self.project_plugins.set_enabled(plugin, *enabled);
-                            }
-                            ui.weak(if plugin.protocol == 2 { "Loaded project" } else { "Active class" });
-                            if plugin.protocol == 2 {
-                                if ui
-                                    .add_enabled(
-                                        *enabled && self.shared_project.is_some() && !running,
-                                        egui::Button::new("Run analysis"),
-                                    )
-                                    .clicked()
-                                {
-                                    let arguments = serde_json::from_str(&self.plugin_arguments)
-                                        .map_err(anyhow::Error::from);
-                                    match arguments.and_then(|args| {
-                                        self.project_plugins.start(
-                                            self.shared_project.clone().unwrap(),
-                                            &plugin.id,
-                                            args,
-                                        )
-                                    }) {
-                                        Ok(job) => {
-                                            self.plugin_analysis_id =
-                                                job["analysis_id"].as_str().map(str::to_owned);
-                                            self.plugin_page = 0;
-                                            self.plugin_results.open();
-                                            ctx.send_viewport_cmd_to(
-                                                crate::plugin_window::results_id(),
-                                                egui::ViewportCommand::Focus,
-                                            );
-                                        }
-                                        Err(error) => self.plugin_output = format!("{error:#}"),
+                    for plugin in &plugins {
+                        egui::CollapsingHeader::new(&plugin.name)
+                            .id_salt(("plugin_entry", &plugin.id)).default_open(false)
+                            .show(ui, |ui| {
+                                if !plugin.description.is_empty() { ui.label(&plugin.description); }
+                                ui.weak(if plugin.protocol==2 {"Analyzes the loaded project"} else {"Analyzes the active class"});
+                                let text=self.plugin_arguments.entry(plugin.id.clone()).or_insert_with(||"{}".into());
+                                if plugin.has_options() {
+                                    let required=plugin.input_schema.is_some() && plugin.validate_arguments(&serde_json::json!({})).is_err();
+                                    ui.strong(if required {"Required options (JSON)"} else if plugin.input_schema.is_some() {"Options (JSON; {} uses defaults)"} else {"Plugin options (JSON)"});
+                                    ui.add(egui::TextEdit::multiline(text).code_editor().desired_rows(4).desired_width(f32::INFINITY).char_limit(16384));
+                                    for example in &plugin.examples {
+                                        ui.collapsing(format!("Example: {}", example.label), |ui| {
+                                            let json=serde_json::to_string_pretty(&example.arguments).unwrap_or_default();
+                                            ui.monospace(&json);
+                                            ui.horizontal(|ui| {
+                                                if ui.button("Use example").clicked() { *text=json.clone(); }
+                                                if ui.button("Copy example").clicked() { ui.ctx().copy_text(json); }
+                                            });
+                                        });
                                     }
                                 }
-                            } else if ui
-                                .add_enabled(
-                                    *enabled
-                                        && !self.plugin_busy
-                                        && active_class.is_some_and(|t| t.text().is_some()),
-                                    egui::Button::new("Run analysis"),
-                                )
-                                .clicked()
-                            {
-                                let tab = active_class.unwrap();
-                                let (plugin, name, source, tx, generation, ctx) = (
-                                    plugin.clone(),
-                                    tab.name.clone(),
-                                    tab.text().unwrap().to_owned(),
-                                    self.tx.clone(),
-                                    self.generation,
-                                    ctx.clone(),
-                                );
-                                self.plugin_busy = true;
-                                thread::spawn(move || {
-                                    let result = plugin
-                                        .analyze(&name, &source)
-                                        .and_then(|v| Ok(serde_json::to_string_pretty(&v)?))
-                                        .map_err(|e| format!("Plugin failed: {e:#}"));
-                                    let _ = tx.send(Event::Plugin(generation, result));
-                                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                                    ctx.request_repaint_of(crate::plugin_window::manager_id());
-                                });
-                            }
-                        });
+                                let parsed=serde_json::from_str::<serde_json::Value>(if text.trim().is_empty(){"{}"}else{text})
+                                    .map_err(|e|format!("Invalid JSON: {e}"))
+                                    .and_then(|args| plugin.validate_arguments(&args).map(|()|args).map_err(|e|e.to_string()));
+                                let ready=if plugin.protocol==2 {self.shared_project.is_some() && !running} else {!self.plugin_busy && active_class.is_some_and(|t|t.text().is_some())};
+                                if let Err(error)=&parsed {ui.label(error);}
+                                if !ready {
+                                    ui.weak(if plugin.protocol==2 {
+                                        if running {"Wait for the current analysis, or cancel it in its results window."} else {"Load an APK or DEX project to run this analysis."}
+                                    } else if self.plugin_busy {"Wait for the current class analysis."} else {"Open a class source tab to run this analysis."});
+                                }
+                                if ui.add_enabled(ready && parsed.is_ok(),egui::Button::new("Run analysis")).clicked() {
+                                    run_request=Some((plugin.clone(),parsed.unwrap()));
+                                }
+                            });
                     }
-                    if self.plugins.is_empty() {
-                        ui.label("No plugins found. Add a plugin folder containing plugin.json, then click Refresh, or choose Add plugin…");
-                    }
+                    if plugins.is_empty() {ui.label("No plugins found. Refresh the plugin folder or use Add plugin…");}
                     if let Some(jobs) = available["analyses"].as_array()
                         && !jobs.is_empty()
                     {
@@ -3596,11 +3762,10 @@ impl App {
                         ui.strong("Recent analyses");
                         for (index, job) in jobs.iter().enumerate() {
                             let id = job["analysis_id"].as_str().unwrap_or("");
-                            let name = self
-                                .plugins
+                            let name = plugins
                                 .iter()
-                                .find(|(p, _)| Some(p.id.as_str()) == job["plugin_id"].as_str())
-                                .map(|(p, _)| p.name.as_str())
+                                .find(|p| Some(p.id.as_str()) == job["plugin_id"].as_str())
+                                .map(|p| p.name.as_str())
                                 .unwrap_or("Analysis");
                             let state = match job["status"].as_str() {
                                 Some("complete") => "Ready",
@@ -3613,7 +3778,7 @@ impl App {
                                 if ui.button("View results").clicked() {
                                     if self.plugin_analysis_id.as_deref() != Some(id) {
                                         self.plugin_page = 0;
-                                        self.plugin_results.previous_offsets.clear();
+                                        self.plugin_results.open();
                                     }
                                     self.plugin_analysis_id = Some(id.into());
                                     self.plugin_results.visible = true;
@@ -3630,10 +3795,37 @@ impl App {
                     }
                     if !self.plugin_output.is_empty() {
                         ui.separator();
+                        if self.plugin_output_context.is_some() {
+                            export_source_result=ui.add_enabled(!self.plugin_busy && self.plugin_results.export_status.as_ref().is_none_or(|s|!matches!(s["status"].as_str(),Some("running"|"choosing_path"))),egui::Button::new("Export results (JSON)…")).clicked();
+                            if let Some(status)=&self.plugin_results.export_status {
+                                if let Some(message)=status["message"].as_str(){ui.label(message);}
+                                if status["status"]=="running" {cancel_source_export=ui.button("Cancel export").clicked();}
+                            }
+                        }
                         ui.label(&self.plugin_output);
                     }
                 });
         });
+        if cancel_source_export && let Some(task) = &self.plugin_export {
+            task.cancel.store(true, Ordering::Relaxed);
+        }
+        if export_source_result && let Some(context) = &self.plugin_output_context {
+            match serde_json::from_str(&self.plugin_output) {
+                Ok(result) => self.choose_plugin_export(
+                    rdx::plugin_analysis::ExportPlan::from_source(context.clone(), result),
+                    ctx,
+                ),
+                Err(error) => {
+                    self.plugin_export = None;
+                    self.plugin_results.export_status = Some(
+                        serde_json::json!({"status":"failed","message":format!("Cannot export results: {error}")}),
+                    )
+                }
+            }
+        }
+        if let Some((plugin, arguments)) = run_request {
+            self.run_selected_plugin(plugin, arguments, ctx);
+        }
     }
 }
 
@@ -4036,17 +4228,8 @@ impl eframe::App for App {
                                     ui.close_menu();
                                 }
                             }
-                            ui.separator();
-                            if ui.button("Annotation usages (DEX)…").clicked() {
-                                self.open_analysis(AnalysisKind::Annotations);
-                                ui.close_menu();
-                            }
                         });
                         ui.menu_button("Tools", |ui| {
-                            if ui.button("Retrofit services…").clicked() {
-                                self.open_analysis(AnalysisKind::Services);
-                                ui.close_menu();
-                            }
                             if ui.button("MCP Server…").clicked() {
                                 self.show_mcp = true;
                                 ui.close_menu();
@@ -4647,27 +4830,6 @@ impl eframe::App for App {
             self.open_search_hit(hit, ctx);
             self.status = location;
         }
-        let actions = self
-            .analysis
-            .show(ctx, self.shared_project.is_some() && !self.loading_project);
-        if actions.cancel
-            && let Some(cancel) = &self.analysis_cancel
-        {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        if actions.invalidate {
-            self.analysis_id = self.analysis_id.wrapping_add(1);
-            self.analysis_cancel = None;
-        }
-        if let Some(query) = actions.start {
-            self.start_analysis(query, ctx);
-        }
-        if let Some(method) = actions.open_method {
-            self.navigate_analysis_owner(method, true, ctx);
-        }
-        if let Some(class) = actions.open_class {
-            self.navigate_analysis_owner(class, false, ctx);
-        }
         let (method, rebuild) = self.call_graph.show(ctx);
         if let Some(method) = method {
             self.navigate_graph_method(method, ctx);
@@ -5253,10 +5415,7 @@ mod settings_tests {
             mcp_error: String::new(),
             mcp_auto_start: false,
             search: SearchWindow::default(),
-            analysis: AnalysisWindow::default(),
-            analysis_cancel: None,
             source_cancel: None,
-            analysis_id: 0,
             usages: UsagesWindow::default(),
             call_graph: crate::call_graph_window::CallGraphWindow::default(),
             usages_cancel: None,
@@ -5316,15 +5475,16 @@ mod settings_tests {
             font_size: 14.0,
             code_font: CodeFont::default(),
             word_wrap: false,
-            plugins: Vec::new(),
             bundled_plugins: BundledPlugins::default(),
             show_plugins: false,
             plugin_busy: false,
             plugin_output: String::new(),
+            plugin_output_context: None,
+            plugin_export: None,
             project_plugins: Arc::default(),
             plugin_analysis_id: None,
             plugin_page: 0,
-            plugin_arguments: "{}".into(),
+            plugin_arguments: Default::default(),
             plugin_results: Default::default(),
             diagnostics: Vec::new(),
             screenshot: crate::screenshot::RegionCapture::Idle,
@@ -5333,140 +5493,111 @@ mod settings_tests {
     }
 
     #[test]
-    fn bundled_plugin_refresh_preserves_manual_entries_and_requires_explicit_enablement() {
+    fn plugin_manager_starts_collapsed_and_keeps_options_per_plugin() {
         let temp = tempfile::tempdir().unwrap();
-        let directory = temp.path().join("plugins");
-        std::fs::create_dir(&directory).unwrap();
-        let manifest = |id: &str, args: &[&str]| {
-            serde_json::json!({
-                "protocol":2,"id":id,"name":id,"executable":"must-not-run",
-                "args":args,"capability":"project.analyze"
-            })
-            .to_string()
-        };
-        let path = directory.join("bundled.json");
-        std::fs::write(&path, manifest("bundled", &[])).unwrap();
-        let manual_path = temp.path().join("manual.json");
-        std::fs::write(&manual_path, manifest("manual", &[])).unwrap();
-        let mut app = navigation_test_app();
-        let manual = Plugin::load(&manual_path).unwrap();
-        app.project_plugins.set_enabled(&manual, true);
-        app.plugins.push((manual.clone(), true));
-
-        app.refresh_plugins_from(directory.clone());
-        assert_eq!(app.plugins.len(), 2);
-        assert!(!app.plugins[1].1, "discovery never enables code");
-        assert_eq!(
-            app.project_plugins.list()["items"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(
-            app.project_plugins.list()["analyses"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-        app.plugins[1].1 = true;
-        app.project_plugins.set_enabled(&app.plugins[1].0, true);
-        app.refresh_plugins_from(directory.clone());
-        assert_eq!(app.plugins.len(), 2, "refresh deduplicates entries");
-        assert!(app.plugins[1].1, "unchanged manifests retain enablement");
-        app.refresh_plugins_from(temp.path().join("temporarily-unavailable"));
-        assert_eq!(app.plugins.len(), 2);
-        assert!(
-            app.plugins[1].1,
-            "a failed folder read preserves loaded definitions"
-        );
-
-        std::fs::write(&path, manifest("bundled", &["new-argument"])).unwrap();
-        std::fs::write(
-            directory.join("collision.json"),
-            manifest("manual", &["different"]),
-        )
-        .unwrap();
-        app.refresh_plugins_from(directory.clone());
-        assert_eq!(
-            app.plugins[0],
-            (manual, true),
-            "automatic discovery preserves the manual definition"
-        );
-        assert!(
-            !app.plugins[1].1,
-            "changed definitions require fresh enablement"
-        );
-        assert_eq!(app.plugins[1].0.args, ["new-argument"]);
-        assert_eq!(
-            app.project_plugins.list()["items"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(app.bundled_plugins.messages.len(), 2);
-
-        app.plugins[1].1 = true;
-        app.project_plugins.set_enabled(&app.plugins[1].0, true);
-        std::fs::remove_file(path).unwrap();
-        app.refresh_plugins_from(directory);
-        assert_eq!(app.plugins.len(), 1);
-        assert_eq!(app.plugins[0].0.id, "manual");
-        assert_eq!(
-            app.project_plugins.list()["items"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        app.refresh_plugins_from(temp.path().join("unavailable"));
-        assert_eq!(app.plugins.len(), 1);
-        assert!(!app.bundled_plugins.messages.is_empty());
-    }
-
-    #[test]
-    fn plugin_manager_lists_one_run_button_per_discovered_plugin_without_starting_workers() {
-        let temp = tempfile::tempdir().unwrap();
-        for (id, protocol, capability) in [
-            ("Source statistics", 1, "source.analyze"),
-            ("WebView inventory", 2, "project.analyze"),
-        ] {
-            std::fs::write(temp.path().join(format!("{protocol}.json")), serde_json::json!({
-                "protocol":protocol,"id":id,"name":id,"executable":"must-not-run","capability":capability
+        for id in ["Guard", "Other"] {
+            std::fs::write(temp.path().join(format!("{id}.json")),serde_json::json!({
+                "protocol":2,"id":id,"name":id,"executable":"must-not-run","capability":"project.analyze",
+                "description":"Analyze one selected method.",
+                "input_schema":{"type":"object","properties":{"method_id":{"type":"string","minLength":1}},"required":["method_id"],"additionalProperties":false},
+                "examples":[{"label":"Target method","arguments":{"method_id":"sample.Hello.answer()I"}}]
             }).to_string()).unwrap();
         }
         let mut app = navigation_test_app();
-        app.refresh_plugins_from(temp.path().to_owned());
+        app.project_plugins = Arc::new(rdx::plugin_analysis::Controller::with_plugin_directory(
+            temp.path().to_owned(),
+        ));
         let ctx = egui::Context::default();
-        let output = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(720.0, 440.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| app.plugin_manager_contents(ctx),
-        );
-        let labels: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::epaint::Shape::Text(text) => Some(text.galley.job.text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            labels
+        let render = |app: &mut App, time, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 1000.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.plugin_manager_contents(ctx),
+            )
+        };
+        let labels = |output: &egui::FullOutput| {
+            output
+                .shapes
                 .iter()
-                .filter(|text| **text == "Run analysis")
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        render(&mut app, 0.0, vec![]);
+        let closed = render(&mut app, 0.1, vec![]);
+        assert!(!labels(&closed).iter().any(|text| text == "Run analysis"));
+        assert!(app.plugin_arguments.is_empty());
+        let click = |app: &mut App, output: &egui::FullOutput, label: &str, time: f64| {
+            let point = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.job.text == label => {
+                        Some(t.pos + t.galley.rect.center().to_vec2())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            render(
+                app,
+                time,
+                vec![
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            render(
+                app,
+                time + 0.1,
+                vec![egui::Event::PointerButton {
+                    pos: point,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            render(app, time + 0.5, vec![])
+        };
+        let opened = click(&mut app, &closed, "Guard", 0.2);
+        let text = labels(&opened);
+        assert!(text.iter().any(|s| s == "Required options (JSON)"));
+        assert!(
+            text.iter()
+                .any(|s| s.contains("missing required field method_id"))
+        );
+        assert!(text.iter().any(|s| s == "Example: Target method"));
+        assert_eq!(
+            text.iter().filter(|s| s.as_str() == "Run analysis").count(),
+            1
+        );
+        app.plugin_arguments.insert(
+            "Guard".into(),
+            "{\"method_id\":\"sample.Hello.answer()I\"}".into(),
+        );
+        let other = click(&mut app, &opened, "Other", 1.0);
+        assert_eq!(
+            labels(&other)
+                .iter()
+                .filter(|s| s.as_str() == "Run analysis")
                 .count(),
             2
         );
-        assert!(labels.contains(&"Source statistics") && labels.contains(&"WebView inventory"));
-        assert!(labels.contains(&"Active class") && labels.contains(&"Loaded project"));
-        assert!(app.plugins.iter().all(|(_, enabled)| !enabled));
+        assert_eq!(app.plugin_arguments["Other"], "{}");
+        assert!(app.plugin_arguments["Guard"].contains("sample.Hello"));
         assert!(
             app.project_plugins.list()["analyses"]
                 .as_array()
@@ -5475,33 +5606,70 @@ mod settings_tests {
         );
         assert!(!app.plugin_busy);
     }
+
     #[test]
-    fn analysis_results_reject_stale_generation_and_query_id() {
+    fn plugin_query_navigation_preserves_filters_and_restores_view_offsets() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("plugin.json"),serde_json::json!({"protocol":2,"id":"paged","name":"Paged","executable":temp.path().join("does-not-exist"),"capability":"project.analyze","input_schema":{"type":"object","properties":{"offset":{"type":"integer"},"package_prefix":{"type":"string"}},"additionalProperties":false}}).to_string()).unwrap();
         let mut app = navigation_test_app();
-        app.analysis.open(AnalysisKind::Services);
-        app.analysis.begin(app.analysis.query(0).unwrap());
-        app.analysis_id = 4;
-        let old_generation = app.generation;
-        app.tx
-            .send(Event::AnalysisDone(
-                old_generation,
-                3,
-                Ok(serde_json::json!({"items":[{"class_id":"stale.Id"}],"offset":0,"total":1})),
-            ))
+        let snapshot = ProjectSnapshot::open(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hello.apk"),
+        )
+        .unwrap();
+        let hash = snapshot.apk_sha256().to_owned();
+        app.shared_project = Some(snapshot);
+        app.project_plugins = Arc::new(rdx::plugin_analysis::Controller::with_plugin_directory(
+            temp.path().to_owned(),
+        ));
+        app.plugin_arguments.insert(
+            "paged".into(),
+            "{\"package_prefix\":\"edited.but.not.run\"}".into(),
+        );
+        app.plugin_page = 25;
+        app.plugin_results.previous_offsets = vec![0];
+        let ctx = egui::Context::default();
+        let page = serde_json::json!({"plugin_id":"paged","arguments":{"package_prefix":"original.filter"},"query_page":{"offset":0},"next_query_arguments":{"package_prefix":"original.filter","offset":40}});
+        app.navigate_plugin_query(&page, false, &ctx);
+        assert_eq!(app.plugin_page, 0);
+        assert_eq!(app.plugin_results.query_history.len(), 1);
+        let id = app.plugin_analysis_id.clone().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let failed = loop {
+            let result = app.project_plugins.get(&id, &hash, 0, 25, false).unwrap();
+            if result["status"] != "running" {
+                break result;
+            }
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(failed["arguments"]["package_prefix"], "original.filter");
+        app.navigate_plugin_query(&failed, true, &ctx);
+        assert_eq!(app.plugin_page, 25);
+        assert_eq!(app.plugin_results.previous_offsets, vec![0]);
+        assert!(app.plugin_results.query_history.is_empty());
+        let restored = app
+            .project_plugins
+            .get(
+                app.plugin_analysis_id.as_ref().unwrap(),
+                &hash,
+                0,
+                25,
+                false,
+            )
             .unwrap();
-        app.events(&egui::Context::default());
-        assert!(app.analysis.page.is_none());
+        assert_eq!(restored["arguments"]["offset"], 0);
+        assert_eq!(restored["arguments"]["package_prefix"], "original.filter");
+        let mut invalid = page;
+        invalid["next_query_arguments"]["unexpected"] = serde_json::json!(true);
+        app.navigate_plugin_query(&invalid, false, &ctx);
+        assert_eq!(app.plugin_page, 25);
+        assert!(app.plugin_results.query_history.is_empty());
+        assert!(app.plugin_results.paging_error.is_some());
         app.stop();
-        app.tx
-            .send(Event::AnalysisDone(
-                old_generation,
-                4,
-                Ok(serde_json::json!({"items":[{"class_id":"old.Project"}],"offset":0,"total":1})),
-            ))
-            .unwrap();
-        app.events(&egui::Context::default());
-        assert!(app.analysis.page.is_none());
+        assert!(app.plugin_results.query_history.is_empty());
+        assert!(app.plugin_analysis_id.is_none());
     }
+
     #[test]
     fn dialog_cancel_releases_guard_and_rejects_overlap() {
         let mut app = navigation_test_app();
@@ -5513,6 +5681,50 @@ mod settings_tests {
         app.events(&egui::Context::default());
         assert_eq!(app.pending_dialog, None);
         assert!(app.begin_dialog().is_some());
+    }
+
+    #[test]
+    fn plugin_export_dialog_cancel_and_stale_project_do_not_write_files() {
+        let mut app = navigation_test_app();
+        let temp = tempfile::tempdir().unwrap();
+        let request = || {
+            Box::new(PluginExportRequest {
+                plan: rdx::plugin_analysis::ExportPlan::from_source(
+                    serde_json::json!({"plugin_id":"test","arguments":{}}),
+                    serde_json::json!({"value":1}),
+                ),
+                snapshot: None,
+            })
+        };
+        let id = app.begin_dialog().unwrap();
+        app.tx
+            .send(Event::Dialog(
+                app.generation,
+                id,
+                DialogResult::PluginExport(request(), None),
+            ))
+            .unwrap();
+        app.events(&egui::Context::default());
+        assert!(app.pending_dialog.is_none());
+        assert!(app.plugin_export.is_none());
+        assert_eq!(
+            app.plugin_results.export_status.as_ref().unwrap()["status"],
+            "cancelled"
+        );
+        let id = app.begin_dialog().unwrap();
+        let old = app.generation;
+        app.generation += 1;
+        let out = temp.path().join("should-not-exist.json");
+        app.tx
+            .send(Event::Dialog(
+                old,
+                id,
+                DialogResult::PluginExport(request(), Some(out.clone())),
+            ))
+            .unwrap();
+        app.events(&egui::Context::default());
+        assert!(!out.exists());
+        assert!(app.plugin_export.is_none());
     }
     #[test]
     fn screenshot_save_cancel_releases_dialog_guard() {

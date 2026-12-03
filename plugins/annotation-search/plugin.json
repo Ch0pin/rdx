@@ -1,0 +1,82 @@
+{
+  "protocol": 2,
+  "id": "annotation-search",
+  "name": "Annotation Search",
+  "executable": "rdx-metadata-plugin",
+  "executable_base": "application",
+  "args": [
+    "annotations"
+  ],
+  "capability": "project.analyze",
+  "description": "Find original DEX annotation usages on classes, fields, methods and parameters, including decoded values. Use the original annotation name; @ prefixes are accepted.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "annotation_type": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096,
+        "description": "Exact annotation FQCN or DEX descriptor, or a simple name with match_mode=simple_name."
+      },
+      "element": {
+        "type": "string",
+        "enum": [
+          "all",
+          "class",
+          "field",
+          "method",
+          "parameter"
+        ],
+        "default": "all"
+      },
+      "match_mode": {
+        "type": "string",
+        "enum": [
+          "exact_descriptor",
+          "simple_name",
+          "prefix"
+        ],
+        "default": "exact_descriptor"
+      },
+      "package_prefix": {
+        "type": "string",
+        "maxLength": 4096,
+        "default": "",
+        "description": "Optional owner-package prefix. Leave empty for the loaded project."
+      },
+      "page_size": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 40,
+        "default": 40,
+        "description": "Native query page size; results provide Next/Previous controls."
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 0,
+        "description": "Native result offset; normally managed by pagination."
+      }
+    },
+    "required": [
+      "annotation_type"
+    ],
+    "additionalProperties": false
+  },
+  "examples": [
+    {
+      "label": "JavaScript-exposed methods",
+      "arguments": {
+        "annotation_type": "android.webkit.JavascriptInterface",
+        "element": "method"
+      }
+    },
+    {
+      "label": "Retrofit URL parameters (use the actual name if obfuscated)",
+      "arguments": {
+        "annotation_type": "retrofit2.http.Url",
+        "element": "parameter"
+      }
+    }
+  ]
+}

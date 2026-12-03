@@ -1,4 +1,4 @@
-//! Session-local enabled plugins and bounded project analysis jobs shared by GUI/MCP.
+//! Session-local plugin catalog and bounded analysis jobs shared by GUI/MCP.
 use crate::{plugin::Plugin, project_snapshot::ProjectSnapshot, transport::Transport};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -12,41 +12,73 @@ use std::{
     thread,
 };
 
+#[path = "plugin_catalog.rs"]
+mod catalog;
+#[path = "plugin_export.rs"]
+mod export;
+pub use export::{ExportPlan, ExportProgress, ExportScope, ExportSummary};
+
 #[derive(Clone)]
 struct Job {
     plugin_id: String,
+    plugin: Arc<Plugin>,
     apk_sha256: String,
     cancel: Arc<AtomicBool>,
     state: Arc<Mutex<Value>>,
 }
 #[derive(Default)]
 pub struct Controller {
-    enabled: Mutex<BTreeMap<String, Plugin>>,
+    catalog: Mutex<catalog::Catalog>,
     jobs: Mutex<BTreeMap<String, Job>>,
     serial: AtomicU64,
+    export_active: AtomicBool,
 }
 impl Controller {
-    pub fn set_enabled(&self, plugin: &Plugin, enabled: bool) {
-        let mut entries = self.enabled.lock().unwrap();
-        if enabled && plugin.protocol == 2 {
-            entries.insert(plugin.id.clone(), plugin.clone());
-        } else {
-            entries.remove(&plugin.id);
-            for job in self
-                .jobs
-                .lock()
-                .unwrap()
-                .values()
-                .filter(|j| j.plugin_id == plugin.id)
-            {
-                job.cancel.store(true, Ordering::Relaxed);
-            }
+    pub fn with_plugin_directory(directory: std::path::PathBuf) -> Self {
+        Self {
+            catalog: Mutex::new(catalog::Catalog::at(directory)),
+            jobs: Mutex::default(),
+            serial: AtomicU64::default(),
+            export_active: AtomicBool::new(false),
+        }
+    }
+    pub fn register(&self, plugin: Plugin) -> Result<()> {
+        self.catalog.lock().unwrap().register(plugin)
+    }
+    pub fn refresh(&self) {
+        // Refresh changes future invocations; an explicit running job keeps its
+        // accepted definition and can be stopped through cancel_plugin_analysis.
+        self.catalog.lock().unwrap().refresh();
+    }
+    pub fn plugins(&self) -> Vec<Arc<Plugin>> {
+        let mut catalog = self.catalog.lock().unwrap();
+        catalog.ensure_loaded();
+        catalog.entries.values().cloned().collect()
+    }
+    pub fn fork_catalog(&self) -> Self {
+        Self {
+            catalog: Mutex::new(self.catalog.lock().unwrap().clone()),
+            jobs: Mutex::default(),
+            serial: AtomicU64::default(),
+            export_active: AtomicBool::new(false),
         }
     }
     pub fn list(&self) -> Value {
+        let (items, discovery) = {
+            let mut catalog = self.catalog.lock().unwrap();
+            catalog.ensure_loaded();
+            (
+                catalog
+                    .entries
+                    .values()
+                    .map(|p| p.metadata())
+                    .collect::<Vec<_>>(),
+                catalog.info(),
+            )
+        };
         let analyses: Vec<_> = self.jobs.lock().unwrap().iter().map(|(id,j)| json!({"analysis_id":id,"plugin_id":j.plugin_id,"status":j.state.lock().unwrap()["status"],"apk_sha256":j.apk_sha256})).collect();
-        json!({"items":self.enabled.lock().unwrap().values().map(|p|json!({"id":p.id,"name":p.name,"protocol":p.protocol,"capability":p.capability})).collect::<Vec<_>>(),
-            "analyses":analyses,"scope":"Only project plugins explicitly enabled in this GUI session; enabling executes no code"})
+        json!({"items":items,"analyses":analyses,"discovery":discovery,"enablement_required":false,"export_running":self.export_active.load(Ordering::Acquire),
+            "scope":"All discovered and manually registered plugins. Run explicitly by plugin_id; GUI enablement is not required."})
     }
     pub fn cancel_all(&self) {
         for job in self.jobs.lock().unwrap().values() {
@@ -59,18 +91,46 @@ impl Controller {
         plugin_id: &str,
         arguments: Value,
     ) -> Result<Value> {
-        ensure!(arguments.is_object(), "arguments must be an object");
-        ensure!(
-            serde_json::to_vec(&arguments)?.len() <= 16384,
-            "Plugin arguments exceed 16 KiB"
-        );
-        let enabled = self.enabled.lock().unwrap();
-        let plugin = enabled
-            .get(plugin_id)
+        self.start_with_class(snapshot, plugin_id, arguments, None)
+    }
+    pub fn start_with_class(
+        &self,
+        snapshot: ProjectSnapshot,
+        plugin_id: &str,
+        arguments: Value,
+        class_id: Option<&str>,
+    ) -> Result<Value> {
+        let mut catalog = self.catalog.lock().unwrap();
+        catalog.ensure_loaded();
+        let plugin = catalog.entries.get(plugin_id)
             .cloned()
-            .context("PLUGIN_NOT_ENABLED: enable the manifest in the GUI first")?;
+            .context("PLUGIN_NOT_FOUND: call list_analysis_plugins with refresh=true to discover installed plugins")?;
+        plugin
+            .validate_arguments(&arguments)
+            .context("PLUGIN_ARGUMENTS_INVALID")?;
+        let source_class = if plugin.protocol == 1 {
+            Some(
+                crate::mcp::resolve_class_id(
+                    &snapshot.project,
+                    class_id.context(
+                        "SOURCE_CLASS_REQUIRED: supply class_id for a source-analysis plugin",
+                    )?,
+                )?
+                .to_owned(),
+            )
+        } else {
+            ensure!(
+                class_id.is_none(),
+                "class_id applies only to source-analysis plugins"
+            );
+            None
+        };
         snapshot.verify_current()?;
         let mut jobs = self.jobs.lock().unwrap();
+        ensure!(
+            !self.export_active.load(Ordering::Acquire),
+            "PLUGIN_BUSY: wait for or cancel the result export"
+        );
         ensure!(
             !jobs
                 .values()
@@ -86,53 +146,49 @@ impl Controller {
             self.serial.fetch_add(1, Ordering::Relaxed)
         );
         let state = Arc::new(Mutex::new(
-            json!({"analysis_id":id,"plugin_id":plugin_id,"apk_sha256":snapshot.identity.hash,"status":"running","queries_completed":0}),
+            json!({"analysis_id":id,"plugin_id":plugin_id,"apk_sha256":snapshot.identity.hash,"status":"running","queries_completed":0,"arguments":arguments}),
         ));
         let cancel = Arc::new(AtomicBool::new(false));
         let job = Job {
             plugin_id: plugin_id.into(),
+            plugin: plugin.clone(),
             apk_sha256: snapshot.identity.hash.clone(),
             cancel: cancel.clone(),
             state: state.clone(),
         };
         let initial = state.lock().unwrap().clone();
         let worker = job.clone();
-        thread::Builder::new().name("rdx-plugin-analysis".into()).spawn(move || {
-            let (deadline_done, deadline_wait) = std::sync::mpsc::channel::<()>();
-            let timeout_cancel = cancel.clone();
-            thread::spawn(move || {
-                if matches!(deadline_wait.recv_timeout(std::time::Duration::from_secs(300)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
-                    timeout_cancel.store(true, Ordering::Relaxed);
+        thread::Builder::new()
+            .name("rdx-plugin-analysis".into())
+            .spawn(move || {
+                let outcome = execute_plugin(
+                    &plugin,
+                    &snapshot,
+                    &arguments,
+                    source_class.as_deref(),
+                    &cancel,
+                    || {
+                        let mut state = state.lock().unwrap();
+                        state["queries_completed"] =
+                            json!(state["queries_completed"].as_u64().unwrap() + 1);
+                    },
+                );
+                let mut state = worker.state.lock().unwrap();
+                match outcome {
+                    Ok(result) => {
+                        state["status"] = json!("complete");
+                        state["result"] = result;
+                    }
+                    Err(error) => {
+                        state["status"] = json!(if worker.cancel.load(Ordering::Relaxed) {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        });
+                        state["error"] = json!(format!("{error:#}"));
+                    }
                 }
-            });
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Value> {
-                let executable = plugin.resolve_executable()?;
-                let mut command = Command::new(executable);
-                command.args(&plugin.args).current_dir(&plugin.directory);
-                let mut transport = Transport::spawn(&mut command)?;
-                let input = json!({"method":"project.analyze","project":{"apk_sha256":snapshot.identity.hash,"class_count":snapshot.project.classes.len()},"arguments":arguments});
-                let result = transport.project_request(input, &cancel, |tool,args| {
-                    let result = crate::mcp::plugin_query(&snapshot,tool,args,&cancel);
-                    let mut state = state.lock().unwrap();
-                    state["queries_completed"] = json!(state["queries_completed"].as_u64().unwrap()+1);
-                    result
-                })?;
-                ensure!(serde_json::to_vec(&result)?.len() <= 4 * 1024 * 1024, "Plugin result exceeds 4 MiB; reduce analysis scope");
-                ensure!(result["items"].is_array(), "Plugin result must contain items array");
-                for item in result["items"].as_array().unwrap() {
-                    ensure!(serde_json::to_vec(item)?.len() <= 512 * 1024, "Plugin row exceeds 512 KiB");
-                }
-                snapshot.verify_current()?;
-                ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
-                Ok(result)
-            })).unwrap_or_else(|_| Err(anyhow::anyhow!("Plugin analysis panicked")));
-            drop(deadline_done);
-            let mut state = worker.state.lock().unwrap();
-            match outcome {
-                Ok(result) => {state["status"] = json!("complete");state["result"] = result;}
-                Err(error) => {state["status"] = json!(if worker.cancel.load(Ordering::Relaxed) {"cancelled"} else {"failed"});state["error"] = json!(format!("{error:#}"));}
-            }
-        })?;
+            })?;
         jobs.insert(id, job);
         Ok(initial)
     }
@@ -190,6 +246,19 @@ impl Controller {
                 "next_offset".into(),
                 json!((end < items.len()).then_some(end)),
             );
+            if result["query_page"]["version"] == 1
+                && result["query_page"]["kind"] == "rdx_offset_pages"
+            {
+                page.insert("query_page".into(), result["query_page"].clone());
+                // Drain this stored page before requesting another native page.
+                if end == items.len()
+                    && let Some(next) = result["query_page"]["next_offset"].as_u64()
+                {
+                    let mut arguments = state["arguments"].clone();
+                    arguments["offset"] = json!(next);
+                    page.insert("next_query_arguments".into(), arguments);
+                }
+            }
         }
         page.insert("offset".into(), json!(offset));
         page.insert(
@@ -198,6 +267,101 @@ impl Controller {
         );
         Ok(json!(page))
     }
+}
+
+fn execute_plugin(
+    plugin: &Plugin,
+    snapshot: &ProjectSnapshot,
+    arguments: &Value,
+    source_class: Option<&str>,
+    cancel: &Arc<AtomicBool>,
+    mut on_query: impl FnMut(),
+) -> Result<Value> {
+    let (deadline_done, deadline_wait) = std::sync::mpsc::channel::<()>();
+    let timeout_cancel = cancel.clone();
+    thread::spawn(move || {
+        if matches!(
+            deadline_wait.recv_timeout(std::time::Duration::from_secs(300)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            timeout_cancel.store(true, Ordering::Relaxed);
+        }
+    });
+    let outcome=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->Result<Value>{
+        snapshot.verify_current()?;
+                let source = if let Some(class) = source_class {
+                    let mut engine=snapshot.engine.clone();
+                    Some(engine.decompile_class_source_report(class,cancel)?)
+                } else {None};
+                ensure!(!cancel.load(Ordering::Relaxed),"CANCELLED");
+                let executable = plugin.resolve_executable()?;
+                let mut command = Command::new(executable);
+                command.args(&plugin.args).current_dir(&plugin.directory);
+                let mut transport = Transport::spawn(&mut command)?;
+                let result = if let Some((code,coverage)) = source {
+                    let class=source_class.unwrap();
+                    let mut input=json!({"method":"source.analyze","class":class,"source":code.source});
+                    if arguments.as_object().is_some_and(|args|!args.is_empty()) {input["arguments"]=arguments.clone();}
+                    let evidence=transport.source_request(input,cancel)?;
+                    json!({"title":plugin.name,"summary":format!("Analysis of {class}"),
+                        "items":[{"label":class,"class_id":class,"evidence":evidence}],"coverage":coverage})
+                } else {
+                    let input = json!({"method":"project.analyze","project":{"apk_sha256":snapshot.identity.hash,"class_count":snapshot.project.classes.len()},"arguments":arguments});
+                    transport.project_request(input, cancel, |tool,args| {
+                    let result = crate::mcp::plugin_query(snapshot,tool,args,cancel);
+                    on_query();
+                    result
+                    })?
+                };
+                ensure!(serde_json::to_vec(&result)?.len() <= 4 * 1024 * 1024, "Plugin result exceeds 4 MiB; reduce analysis scope");
+                ensure!(result["items"].is_array(), "Plugin result must contain items array");
+                for item in result["items"].as_array().unwrap() {
+                    ensure!(serde_json::to_vec(item)?.len() <= 512 * 1024, "Plugin row exceeds 512 KiB");
+                }
+                validate_query_page(&result, arguments)?;
+                snapshot.verify_current()?;
+                ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
+                Ok(result)
+    })).unwrap_or_else(|_|Err(anyhow::anyhow!("Plugin analysis panicked")));
+    drop(deadline_done);
+    outcome
+}
+
+fn validate_query_page(result: &Value, arguments: &Value) -> Result<()> {
+    let page = &result["query_page"];
+    if page["version"] != 1 || page["kind"] != "rdx_offset_pages" {
+        return Ok(());
+    }
+    let offset = page["offset"]
+        .as_u64()
+        .context("Plugin query page needs a numeric offset")?;
+    ensure!(
+        offset == arguments["offset"].as_u64().unwrap_or(0),
+        "Plugin query page offset does not match the request"
+    );
+    let count = result["items"]
+        .as_array()
+        .context("Missing plugin items")?
+        .len() as u64;
+    let end = offset
+        .checked_add(count)
+        .context("Plugin query page offset overflow")?;
+    if !page["next_offset"].is_null() {
+        let next = page["next_offset"]
+            .as_u64()
+            .context("Invalid plugin query continuation")?;
+        ensure!(
+            next == end && next > offset,
+            "Plugin query continuation must advance past exactly the returned items"
+        );
+    }
+    if let Some(total) = page["total"].as_u64() {
+        ensure!(
+            total >= end,
+            "Plugin query total is smaller than the returned page"
+        );
+    }
+    Ok(())
 }
 impl Drop for Controller {
     fn drop(&mut self) {
@@ -238,7 +402,7 @@ mod tests {
         }
     }
     #[test]
-    fn enabled_job_queries_same_project_and_pages_results() {
+    fn discovered_job_runs_without_enablement_and_pages_results() {
         let dir = tempfile::tempdir().unwrap();
         let p = plugin(
             dir.path(),
@@ -250,11 +414,11 @@ assert 'return' in a['result']['text']
 print(json.dumps(dict(protocol=2,id=r['id'],result={'items':[{'value':1},{'value':2}]})),flush=True)
 "#,
         );
-        let c = Controller::default();
+        let c = Controller::with_plugin_directory(dir.path().to_owned());
         let snapshot = fixture();
         let hash = snapshot.apk_sha256().to_owned();
-        assert!(c.start(snapshot.clone(), "test", json!({})).is_err());
-        c.set_enabled(&p, true);
+        assert_eq!(c.list()["items"][0]["id"], p.id);
+        assert_eq!(c.list()["enablement_required"], false);
         let job = c.start(snapshot, "test", json!({})).unwrap();
         let id = job["analysis_id"].as_str().unwrap();
         assert!(c.get(id, "wrong-project", 0, 1, false).is_err());
@@ -267,18 +431,18 @@ print(json.dumps(dict(protocol=2,id=r['id'],result={'items':[{'value':1},{'value
             c.get(id, &hash, 1, 1, false).unwrap()["result"]["items"],
             json!([{"value":2}])
         );
-        c.set_enabled(&p, false);
+        std::fs::remove_file(dir.path().join("plugin.json")).unwrap();
+        c.refresh();
         assert_eq!(c.list()["items"], json!([]));
     }
     #[test]
     fn cancellation_terminates_nonresponsive_plugin() {
         let dir = tempfile::tempdir().unwrap();
-        let p = plugin(
+        let _p = plugin(
             dir.path(),
             "import sys,time;sys.stdin.readline();time.sleep(30)",
         );
-        let c = Controller::default();
-        c.set_enabled(&p, true);
+        let c = Controller::with_plugin_directory(dir.path().to_owned());
         let snapshot = fixture();
         let hash = snapshot.apk_sha256().to_owned();
         let job = c.start(snapshot, "test", json!({})).unwrap();
@@ -303,6 +467,206 @@ print(json.dumps(dict(protocol=2,id=r['id'],result={'items':[{'value':1},{'value
                     .contains("PLUGIN_QUERY_DENIED")
             );
         }
+        assert!(
+            crate::mcp::plugin_query(
+                &snapshot,
+                "find_network_stacks",
+                &json!({"projection":"hook_maps"}),
+                &cancel
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("PLUGIN_QUERY_DENIED")
+        );
+        assert!(
+            crate::mcp::plugin_query(
+                &snapshot,
+                "find_annotation_usages",
+                &json!({"annotation_type":"demo.Tag","limit":41}),
+                &cancel
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("PLUGIN_QUERY_TOO_LARGE")
+        );
+    }
+
+    #[test]
+    fn invalid_plugin_options_fail_before_process_or_job_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = plugin(
+            dir.path(),
+            "from pathlib import Path; Path('started').write_text('yes')",
+        );
+        let path = dir.path().join("plugin.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["input_schema"] = json!({"type":"object","properties":{"method_id":{"type":"string","minLength":1}},"required":["method_id"],"additionalProperties":false});
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let c = Controller::with_plugin_directory(dir.path().to_owned());
+        assert!(
+            c.start(fixture(), "test", json!({}))
+                .unwrap_err()
+                .to_string()
+                .contains("PLUGIN_ARGUMENTS_INVALID")
+        );
+        assert!(c.list()["analyses"].as_array().unwrap().is_empty());
+        assert!(!dir.path().join("started").exists());
+        assert_eq!(
+            c.list()["items"][0]["input_schema"],
+            manifest["input_schema"]
+        );
+    }
+
+    #[test]
+    fn source_plugins_run_through_the_catalog_with_explicit_class_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = plugin(
+            dir.path(),
+            r#"import json,sys
+r=json.loads(sys.stdin.readline())
+assert r['protocol']==1 and r['method']=='source.analyze'
+assert r['class']=='sample.Hello' and 'return 42;' in r['source']
+print(json.dumps(dict(protocol=1,id=r['id'],result={'checked':True})),flush=True)
+"#,
+        );
+        let path = dir.path().join("plugin.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["protocol"] = json!(1);
+        manifest["capability"] = json!("source.analyze");
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let c = Controller::with_plugin_directory(dir.path().to_owned());
+        let snapshot = fixture();
+        let hash = snapshot.apk_sha256().to_owned();
+        assert_eq!(c.list()["items"][0]["requires_class_id"], true);
+        assert!(
+            c.start(snapshot.clone(), "test", json!({}))
+                .unwrap_err()
+                .to_string()
+                .contains("SOURCE_CLASS_REQUIRED")
+        );
+        let job = c
+            .start_with_class(snapshot, "test", json!({}), Some("sample.Hello"))
+            .unwrap();
+        let status = done(&c, job["analysis_id"].as_str().unwrap(), &hash);
+        assert_eq!(status["status"], "complete", "{status}");
+        assert_eq!(status["result"]["items"][0]["evidence"]["checked"], true);
+    }
+
+    #[test]
+    fn catalog_refresh_preserves_manual_plugins_and_does_not_execute_or_cancel_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("bundled");
+        std::fs::create_dir(&root).unwrap();
+        let p = plugin(
+            dir.path(),
+            "import sys,time;sys.stdin.readline();time.sleep(30)",
+        );
+        let c = Controller::with_plugin_directory(root.clone());
+        c.register(p.clone()).unwrap();
+        assert!(c.register(p).is_err());
+        let snapshot = fixture();
+        let hash = snapshot.apk_sha256().to_owned();
+        let job = c.start(snapshot, "test", json!({})).unwrap();
+        let id = job["analysis_id"].as_str().unwrap();
+        let mut collision: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("plugin.json")).unwrap())
+                .unwrap();
+        collision["args"] = json!(["different.py"]);
+        std::fs::write(
+            root.join("collision.json"),
+            serde_json::to_vec(&collision).unwrap(),
+        )
+        .unwrap();
+        c.refresh();
+        assert_eq!(c.plugins()[0].args, ["worker.py"]);
+        assert_eq!(
+            c.get(id, &hash, 0, 1, false).unwrap()["cancel_requested"],
+            false
+        );
+        assert!(
+            !c.list()["discovery"]["messages"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let next = c.fork_catalog();
+        assert_eq!(next.list()["items"], c.list()["items"]);
+        assert!(next.list()["analyses"].as_array().unwrap().is_empty());
+        c.get(id, &hash, 0, 1, true).unwrap();
+        assert_eq!(done(&c, id, &hash)["status"], "cancelled");
+    }
+
+    #[test]
+    fn query_pages_preserve_filters_and_drain_local_pages_beyond_job_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let _p = plugin(
+            dir.path(),
+            r#"import json,sys
+r=json.loads(sys.stdin.readline()); off=r['arguments'].get('offset',0)
+items=[{'label':str(i),'evidence':'x'*300000} for i in range(off,min(off+2,20))]
+end=off+len(items)
+result={'items':items,'coverage':{'complete':False},'query_page':{'kind':'rdx_offset_pages','version':1,'offset':off,'total':20,'next_offset':end if end<20 else None}}
+print(json.dumps(dict(protocol=2,id=r['id'],result=result)),flush=True)
+"#,
+        );
+        let c = Controller::with_plugin_directory(dir.path().to_owned());
+        let snapshot = fixture();
+        let hash = snapshot.apk_sha256().to_owned();
+        let mut args = json!({"package_prefix":"keep.this.filter"});
+        let mut first = None;
+        let mut labels = Vec::new();
+        loop {
+            let job = c.start(snapshot.clone(), "test", args.clone()).unwrap();
+            let id = job["analysis_id"].as_str().unwrap();
+            first.get_or_insert_with(|| id.to_owned());
+            done(&c, id, &hash);
+            let page = c.get(id, &hash, 0, 100, false).unwrap();
+            assert_eq!(
+                page["next_offset"], 1,
+                "byte budget must split this stored query page"
+            );
+            assert!(page.get("next_query_arguments").is_none());
+            assert_eq!(page["result"]["coverage"]["complete"], false);
+            labels.push(
+                page["result"]["items"][0]["label"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            let last = c.get(id, &hash, 1, 100, false).unwrap();
+            labels.push(
+                last["result"]["items"][0]["label"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            if let Some(next) = last.get("next_query_arguments") {
+                assert_eq!(next["package_prefix"], "keep.this.filter");
+                args = next.clone();
+            } else {
+                break;
+            }
+        }
+        assert_eq!(labels, (0..20).map(|i| i.to_string()).collect::<Vec<_>>());
+        assert!(c.get(first.as_ref().unwrap(), &hash, 0, 1, false).is_err());
+        args["offset"] = json!(0);
+        let back = c.start(snapshot, "test", args).unwrap();
+        assert_eq!(
+            done(&c, back["analysis_id"].as_str().unwrap(), &hash)["result"]["items"][0]["label"],
+            "0"
+        );
+    }
+
+    #[test]
+    fn query_page_metadata_rejects_nonadvancing_or_skipped_continuations() {
+        for next in [0, 2] {
+            assert!(validate_query_page(&json!({"items":[{}],"query_page":{"kind":"rdx_offset_pages","version":1,"offset":0,"total":5,"next_offset":next}}),&json!({})).is_err());
+        }
+        validate_query_page(
+            &json!({"items":[{}],"query_page":{"kind":"rdx_offset_pages","version":1,"offset":0,"total":5,"next_offset":1}}),
+            &json!({}),
+        )
+        .unwrap();
     }
     #[test]
     fn bundled_webview_plugin_runs_against_its_demo() {
@@ -310,8 +674,7 @@ print(json.dumps(dict(protocol=2,id=r['id'],result={'items':[{'value':1},{'value
         let plugin = Plugin::load(&root.join("plugin.json")).unwrap();
         let snapshot = ProjectSnapshot::open(&root.join("demo/classes.dex")).unwrap();
         let hash = snapshot.apk_sha256().to_owned();
-        let controller = Controller::default();
-        controller.set_enabled(&plugin, true);
+        let controller = Controller::with_plugin_directory(root.clone());
         let job = controller.start(snapshot, &plugin.id, json!({})).unwrap();
         let id = job["analysis_id"].as_str().unwrap();
         let status = done(&controller, id, &hash);
@@ -339,12 +702,11 @@ print(json.dumps(dict(protocol=2,id=r['id'],result={'items':[{'value':1},{'value
     #[test]
     fn project_plugin_rejects_wrong_protocol() {
         let dir = tempfile::tempdir().unwrap();
-        let p = plugin(
+        let _p = plugin(
             dir.path(),
             "import sys,json;r=json.loads(sys.stdin.readline());print(json.dumps(dict(protocol=1,id=r['id'],result={'items':[]})),flush=True)",
         );
-        let c = Controller::default();
-        c.set_enabled(&p, true);
+        let c = Controller::with_plugin_directory(dir.path().to_owned());
         let snapshot = fixture();
         let hash = snapshot.apk_sha256().to_owned();
         let job = c.start(snapshot, "test", json!({})).unwrap();
@@ -361,8 +723,7 @@ print(json.dumps(dict(protocol=2,id=r['id'],result={'items':[{'value':1},{'value
         let p = Plugin::load(Path::new(&manifest)).unwrap();
         let snapshot = ProjectSnapshot::open(Path::new(&apk)).unwrap();
         let hash = snapshot.apk_sha256().to_owned();
-        let c = Controller::default();
-        c.set_enabled(&p, true);
+        let c = Controller::with_plugin_directory(p.directory.clone());
         let job = c.start(snapshot, &p.id, json!({"max_sites":30})).unwrap();
         let id = job["analysis_id"].as_str().unwrap();
         let until = Instant::now() + Duration::from_secs(300);

@@ -10,6 +10,15 @@ use std::{
 #[path = "plugin_discovery.rs"]
 mod discovery;
 pub use discovery::{Discovery, bundled_directory, discover};
+#[path = "plugin_input.rs"]
+mod input;
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InputExample {
+    pub label: String,
+    pub arguments: Value,
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -31,11 +40,17 @@ pub struct Plugin {
     #[serde(default)]
     pub args: Vec<String>,
     pub capability: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub input_schema: Option<Value>,
+    #[serde(default)]
+    pub examples: Vec<InputExample>,
     #[serde(skip)]
     pub directory: PathBuf,
 }
 impl Plugin {
-    /// Reading a manifest never executes it. The GUI requires explicit enablement.
+    /// Reading a manifest never executes it. Execution requires an explicit run.
     pub fn load(path: &Path) -> Result<Self> {
         let path = path.canonicalize()?;
         ensure!(
@@ -57,7 +72,60 @@ impl Plugin {
             "Plugin ID and executable are required"
         );
         plugin.directory = path.parent().unwrap().into();
+        if let Some(schema) = &plugin.input_schema {
+            input::check_schema(schema)?;
+        }
+        ensure!(
+            plugin.examples.len() <= 16,
+            "Plugin supports at most 16 input examples"
+        );
+        for example in &plugin.examples {
+            plugin.validate_arguments(&example.arguments)?;
+        }
         Ok(plugin)
+    }
+
+    pub fn validate_arguments(&self, arguments: &Value) -> Result<()> {
+        ensure!(arguments.is_object(), "Options must be a JSON object");
+        ensure!(
+            serde_json::to_vec(arguments)?.len() <= 16384,
+            "Plugin options exceed 16 KiB"
+        );
+        if let Some(schema) = &self.input_schema {
+            input::validate(schema, arguments, "options")?;
+        }
+        Ok(())
+    }
+
+    pub fn has_options(&self) -> bool {
+        if self.validate_arguments(&json!({})).is_err() {
+            return true;
+        }
+        self.input_schema.as_ref().is_none_or(|schema| {
+            schema["additionalProperties"] != false
+                || schema["properties"]
+                    .as_object()
+                    .is_some_and(|p| !p.is_empty())
+                || schema.get("oneOf").is_some()
+                || schema.get("anyOf").is_some()
+                || schema.get("allOf").is_some()
+        })
+    }
+
+    pub fn metadata(&self) -> Value {
+        let defaults: serde_json::Map<String, Value> = self
+            .input_schema
+            .as_ref()
+            .and_then(|schema| schema["properties"].as_object())
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, schema)| schema.get("default").map(|v| (name.clone(), v.clone())))
+            .collect();
+        json!({"id":self.id,"name":self.name,"protocol":self.protocol,"capability":self.capability,
+            "description":self.description,"input_schema":self.input_schema,"examples":self.examples,
+            "defaults":defaults,"options_required":self.input_schema.as_ref().map(|_|self.validate_arguments(&json!({})).is_err()),"input_metadata_declared":self.input_schema.is_some(),
+            "execution_scope":if self.protocol==1 {"class"} else {"project"},
+            "requires_class_id":self.protocol==1,"enablement_required":false})
     }
     pub(crate) fn resolve_executable(&self) -> Result<PathBuf> {
         if self.executable_base == ExecutableBase::Application {
@@ -100,12 +168,26 @@ impl Plugin {
     }
 
     pub fn analyze(&self, class: &str, source: &str) -> Result<Value> {
+        self.analyze_with_arguments(class, source, &json!({}))
+    }
+
+    pub fn analyze_with_arguments(
+        &self,
+        class: &str,
+        source: &str,
+        arguments: &Value,
+    ) -> Result<Value> {
         ensure!(self.protocol == 1, "Use project analysis for protocol v2");
+        self.validate_arguments(arguments)?;
         let executable = self.resolve_executable()?;
         let mut command = Command::new(executable);
         command.args(&self.args).current_dir(&self.directory);
         let mut worker = Transport::spawn(&mut command)?;
-        worker.request(json!({"method":"source.analyze","class":class,"source":source}))
+        let mut request = json!({"method":"source.analyze","class":class,"source":source});
+        if arguments.as_object().is_some_and(|args| !args.is_empty()) {
+            request["arguments"] = arguments.clone();
+        }
+        worker.request(request)
     }
 }
 
@@ -115,9 +197,68 @@ mod tests {
     #[test]
     fn example_manifest_is_valid() {
         let plugin = Plugin::load(
-            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins/source-stats/plugin.json"),
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("examples/plugins/source-stats/plugin.json"),
         )
         .unwrap();
         assert_eq!(plugin.capability, "source.analyze");
+    }
+
+    #[test]
+    fn bundled_input_schemas_validate_required_selectors_and_optional_defaults() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let guard = Plugin::load(&root.join("plugins/semantic-guard-summary/plugin.json")).unwrap();
+        for args in [
+            json!({}),
+            json!({"method_id":""}),
+            json!({"caller_method_id":"a.b()Z"}),
+            json!({"caller_method_id":"a.b()Z","call_site_offset":-1}),
+            json!({"method_id":"a.b()Z","call_site_offset":1}),
+            json!({"method_id":true}),
+        ] {
+            assert!(guard.validate_arguments(&args).is_err(), "{args}");
+        }
+        for args in [
+            json!({"method_id":"a.b()Z"}),
+            json!({"method_signature":"a.b()Z"}),
+            json!({"signature":"a.b()Z"}),
+            json!({"caller_method_id":"a.b()Z","call_site_offset":0}),
+        ] {
+            guard.validate_arguments(&args).unwrap();
+        }
+        assert_eq!(guard.metadata()["options_required"], true);
+        let web =
+            Plugin::load(&root.join("plugins/logical-webview-inventory/plugin.json")).unwrap();
+        web.validate_arguments(&json!({})).unwrap();
+        assert_eq!(web.metadata()["defaults"]["max_sites"], 100);
+        assert_eq!(web.metadata()["options_required"], false);
+        for args in [
+            json!({"max_sites":201}),
+            json!({"max_sites":0}),
+            json!({"include_callers":"true"}),
+            json!({"method_id":"a.b()Z"}),
+        ] {
+            assert!(web.validate_arguments(&args).is_err(), "{args}");
+        }
+        for plugin in [&web, &guard] {
+            for example in &plugin.examples {
+                plugin.validate_arguments(&example.arguments).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn input_schema_rejects_unsupported_rules_and_excessive_depth() {
+        assert!(input::check_schema(&json!({"$ref":"https://invalid.example/schema"})).is_err());
+        let mut deep = json!({"type":"string"});
+        for _ in 0..18 {
+            deep = json!({"type":"object","properties":{"next":deep}});
+        }
+        assert!(input::check_schema(&deep).is_err());
+        let schema = json!({"type":"object","properties":{"name":{"type":"string","minLength":2,"maxLength":3},"items":{"type":"array","items":{"type":"integer"},"maxItems":2}},"required":["name"],"additionalProperties":false});
+        input::check_schema(&schema).unwrap();
+        input::validate(&schema, &json!({"name":"é😀","items":[1,2]}), "options").unwrap();
+        assert!(input::validate(&schema, &json!({"name":"x"}), "options").is_err());
+        assert!(input::validate(&schema, &json!({"name":"ok","items":[true]}), "options").is_err());
     }
 }

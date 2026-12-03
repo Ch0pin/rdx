@@ -40,7 +40,7 @@ def main():
         package_app(binary_dir, stage / 'RDX.app', helper, root=ROOT, radguard_helper=radguard_helper)
     else:
         suffix = '.exe' if args.platform.startswith('windows-') else ''
-        for executable in ['rdx', 'rdx-source-stats']:
+        for executable in ['rdx', 'rdx-source-stats', 'rdx-metadata-plugin']:
             shutil.copy2(binary_dir / (executable + suffix), stage / (executable + suffix))
         if helper is not None:
             shutil.copy2(helper, stage / HELPER)

@@ -613,11 +613,14 @@ fn project_request(
     cancel: &AtomicBool,
 ) -> Result<Value> {
     if name == "list_analysis_plugins" {
+        if args["refresh"] == true {
+            project.plugins.refresh();
+        }
         return Ok(project.plugins.list());
     }
     if name == "run_plugin_analysis" {
         check_project_file(project)?;
-        return project.plugins.start(
+        return project.plugins.start_with_class(
             ProjectSnapshot {
                 engine: project.analysis_snapshot.as_ref().clone(),
                 project: project.project.clone(),
@@ -629,6 +632,7 @@ fn project_request(
             },
             required(args, "plugin_id")?,
             args.get("arguments").cloned().unwrap_or_else(|| json!({})),
+            args["class_id"].as_str(),
         );
     }
     if matches!(name, "get_plugin_analysis" | "cancel_plugin_analysis") {
@@ -1143,7 +1147,7 @@ fn search_code(
     source_search::search_hits(engine, project, args, cancel)
 }
 
-fn resolve_class_id<'a>(project: &'a Project, requested: &str) -> Result<&'a str> {
+pub(crate) fn resolve_class_id<'a>(project: &'a Project, requested: &str) -> Result<&'a str> {
     let canonical = requested
         .strip_prefix('L')
         .and_then(|s| s.strip_suffix(';'))
@@ -1822,13 +1826,13 @@ fn tools_list() -> Value {
     let definitions = [
         (
             "list_analysis_plugins",
-            "List project-analysis plugins explicitly enabled in this GUI session.",
+            "List all bundled and manually registered plugins with descriptions, input schemas, defaults and examples. Discovery is automatic in GUI and headless sessions and executes no code. refresh=true rescans the installation plugin directory. No enablement is required.",
             vec![],
             true,
         ),
         (
             "run_plugin_analysis",
-            "Start an enabled plugin against the pinned loaded project. Returns analysis_id; poll get_plugin_analysis. Executes trusted local plugin code.",
+            "Run a discovered or manually registered plugin against the pinned loaded project; GUI enablement is not required. Read list_analysis_plugins for per-plugin arguments and examples. Source plugins additionally require class_id. Returns analysis_id; poll get_plugin_analysis. Executes local plugin code with user permissions.",
             vec!["plugin_id"],
             true,
         ),
@@ -2189,7 +2193,11 @@ fn tools_list() -> Value {
             required.retain(|key| *key != "class_id");
             properties.insert("class_name".into(),json!({"type":"string","minLength":1,"description":"Alias for class_id: exact FQCN, DEX descriptor or unique short name"}));
         }
-        if name=="run_plugin_analysis" { properties.insert("arguments".into(),json!({"type":"object"})); }
+        if name=="list_analysis_plugins" { properties.insert("refresh".into(),json!({"type":"boolean","default":false})); }
+        if name=="run_plugin_analysis" {
+            properties.insert("arguments".into(),json!({"type":"object","description":"Plugin-specific options; see its input_schema and examples in list_analysis_plugins."}));
+            properties.insert("class_id".into(),json!({"type":"string","minLength":1,"description":"Required only for protocol-1 source plugins; loaded class FQCN, DEX descriptor or unique short name."}));
+        }
         if matches!(name,"get_plugin_analysis"|"cancel_plugin_analysis") { properties.insert("limit".into(),json!({"type":"integer","minimum":1,"maximum":100})); }
         if name=="export_package_source" {
             properties.insert("background".into(),json!({"type":"boolean","default":true}));
@@ -5082,7 +5090,7 @@ mod compose_navigation;
 #[path = "mcp_hotwire.rs"]
 mod hotwire;
 
-/// Query bridge for enabled project plugins. No socket credentials or APK reopening.
+/// Query bridge for explicitly invoked project plugins. No socket credentials or APK reopening.
 pub(crate) fn plugin_query(
     snapshot: &ProjectSnapshot,
     name: &str,
@@ -5099,6 +5107,8 @@ pub(crate) fn plugin_query(
                 | "find_implementations"
                 | "find_instantiations"
                 | "get_guard_summary"
+                | "find_annotation_usages"
+                | "find_network_stacks"
         ),
         "PLUGIN_QUERY_DENIED: unsupported read-only tool {name}"
     );
@@ -5113,6 +5123,22 @@ pub(crate) fn plugin_query(
     }
     if name == "get_method_source" {
         args["format"] = json!("dex");
+    }
+    if name == "find_network_stacks" {
+        ensure!(
+            args.get("projection").is_none() || args["projection"] == "services",
+            "PLUGIN_QUERY_DENIED: only the services projection is available to plugins"
+        );
+        args["projection"] = json!("services");
+    }
+    if matches!(name, "find_annotation_usages" | "find_network_stacks") {
+        ensure!(
+            args["limit"].as_u64().unwrap_or(40) <= 40,
+            "PLUGIN_QUERY_TOO_LARGE: metadata queries allow at most 40 rows per page"
+        );
+        if args.get("limit").is_none() {
+            args["limit"] = json!(40);
+        }
     }
     validate(name, &args)?;
     let mut engine = snapshot.engine.clone();

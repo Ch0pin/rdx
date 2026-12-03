@@ -2,9 +2,12 @@
 
 This optional protocol-2 plugin presents RDX's native DEX proof for one small
 String comparison helper or one exact static call site. It requires Python 3.9+
-and uses the standard library. Enable it explicitly in **Tools → Plugins**.
+and uses the standard library. Expand it in **Tools → Plugins** to see its required
+JSON options and copyable examples. Run is enabled after a valid selector is supplied.
 
-Provide one of these selector shapes in the project's analysis arguments.
+Provide one of these selector shapes in this plugin's options, replacing sample
+identifiers with exact methods from the loaded project. Agents can send the same
+object as `run_plugin_analysis.arguments`; no GUI enablement is required.
 
 ```json
 {"method_id":"example.Guard.equal(Ljava/lang/String;Ljava/lang/String;Z)Z"}

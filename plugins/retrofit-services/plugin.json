@@ -1,0 +1,50 @@
+{
+  "protocol": 2,
+  "id": "retrofit-services",
+  "name": "Retrofit Services",
+  "executable": "rdx-metadata-plugin",
+  "executable_base": "application",
+  "args": [
+    "retrofit"
+  ],
+  "capability": "project.analyze",
+  "description": "List HTTP service methods, declared paths or dynamic URL parameters, headers, query parameters and supported service-creation evidence. Leave the package filter empty to include obfuscated owners.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "package_prefix": {
+        "type": "string",
+        "maxLength": 4096,
+        "default": "",
+        "description": "Optional owner-package prefix. Leave empty for the loaded project."
+      },
+      "page_size": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 40,
+        "default": 40,
+        "description": "Native query page size; results provide Next/Previous controls."
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 0,
+        "description": "Native result offset; normally managed by pagination."
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  },
+  "examples": [
+    {
+      "label": "All service declarations",
+      "arguments": {}
+    },
+    {
+      "label": "A package \u2014 replace com.example",
+      "arguments": {
+        "package_prefix": "com.example"
+      }
+    }
+  ]
+}

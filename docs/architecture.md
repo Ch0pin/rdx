@@ -126,7 +126,7 @@ root repaint heartbeat while searching also keeps completion delivery active.
 
 The built-in sample plugin is a Rust executable. Optional user-selected external
 plugins use a bounded JSON process transport; this transport is not a decompilation
-worker. Third-party plugins are explicitly enabled and can be arbitrary native
+worker. Third-party plugins are registered by manifest and explicitly invoked; they can be arbitrary native
 executables or interpreters installed by the user. No Java plugin is bundled.
 
 Rust/egui platform support remains macOS, Windows and Linux. This revision's GUI

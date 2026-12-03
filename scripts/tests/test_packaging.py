@@ -33,7 +33,7 @@ class PackagingTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.binary = self.root / 'build/release'
         self.binary.mkdir(parents=True)
-        for name in ('rdx', 'rdx-source-stats', 'rdx.exe', 'rdx-source-stats.exe'):
+        for name in ('rdx', 'rdx-source-stats', 'rdx-metadata-plugin', 'rdx.exe', 'rdx-source-stats.exe', 'rdx-metadata-plugin.exe'):
             (self.binary / name).write_bytes(name.encode())
         fixtures = {
             'Cargo.toml': '[package]\nversion = "0.8.0"\n',
@@ -89,6 +89,7 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual((executable / package_macos.HELPER).read_bytes(), b'helper')
         self.assertEqual((executable / package_macos.RADGUARD_HELPER).read_bytes(), b'radguard helper')
         self.assertEqual((executable / 'rdx-source-stats').read_bytes(), b'rdx-source-stats')
+        self.assertEqual((executable / 'rdx-metadata-plugin').read_bytes(), b'rdx-metadata-plugin')
         resources = output / 'Contents/Resources'
         self.assertTrue((resources / 'third_party/androguard/mpl-source/colored/src/lib.rs').is_file())
         self.assertTrue((resources / 'third_party/androguard/dependencies/dep/LICENSE').is_file())
@@ -101,7 +102,7 @@ class PackagingTests(unittest.TestCase):
         info = plistlib.loads((output / 'Contents/Info.plist').read_bytes())
         self.assertEqual(info['CFBundleExecutable'], 'rdx')
         signed = [Path(call.args[0][-1]) for call in run.call_args_list if '--sign' in call.args[0]]
-        for name in ('rdx-source-stats', package_macos.HELPER, package_macos.RADGUARD_HELPER):
+        for name in ('rdx-source-stats', 'rdx-metadata-plugin', package_macos.HELPER, package_macos.RADGUARD_HELPER):
             self.assertLess(signed.index(executable / name), signed.index(executable / 'rdx'))
         self.assertLess(signed.index(executable / 'rdx'), signed.index(output))
         self.assertEqual(run.call_args_list[-1].args[0][:4], ['codesign', '--verify', '--deep', '--strict'])
@@ -126,7 +127,7 @@ class PackagingTests(unittest.TestCase):
         other.parent.mkdir()
         other.write_bytes(b'other target')
         output = self.root / 'cross/RDX.app'
-        with mock.patch.object(package_macos.subprocess, 'check_output', side_effect=['arm64\n', 'arm64\n', 'x86_64\n', 'arm64\n']), mock.patch.object(package_macos.subprocess, 'run', side_effect=completed):
+        with mock.patch.object(package_macos.subprocess, 'check_output', side_effect=['arm64\n', 'arm64\n', 'arm64\n', 'x86_64\n', 'arm64\n']), mock.patch.object(package_macos.subprocess, 'run', side_effect=completed):
             with self.assertRaisesRegex(SystemExit, 'architecture mismatch'):
                 package_macos.package_app(self.binary, output, other, root=self.root)
         self.assertFalse(output.exists())
@@ -171,6 +172,7 @@ class PackagingTests(unittest.TestCase):
             prefix = 'rdx-v0.8.0-linux-x86_64/'
             self.assertEqual(archive.extractfile(prefix + package_macos.HELPER).read(), b'linux helper')
             self.assertIn(prefix + 'rdx-source-stats', archive.getnames())
+            self.assertIn(prefix + 'rdx-metadata-plugin', archive.getnames())
             self.assertEqual(archive.extractfile(prefix + package_macos.RADGUARD_HELPER).read(), b'radguard helper')
             self.assertIn(prefix + 'third_party/androguard/mpl-source/colored/src/lib.rs', archive.getnames())
             self.assertIn(prefix + 'plugins/example/main.py', archive.getnames())

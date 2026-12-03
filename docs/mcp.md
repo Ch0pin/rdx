@@ -1790,11 +1790,14 @@ The rule emits candidates and unresolved flows, never a vulnerability verdict. F
 
 ## Networking usage and relocated member maps
 
-The desktop GUI opens **Search → Annotation usages (DEX)…** for exact original
-annotation descriptors and **Tools → Retrofit services…** for the service-method
-table. Both run against the loaded project snapshot in background work and page
-results without opening another APK. Service rows show recovered semantic roles
-alongside original annotation descriptors and the parser evidence for each mapping.
+The desktop GUI exposes **Annotation Search** and **Retrofit Services** as native
+bundled plugins under **Plugins**. They use the existing parsed-project queries,
+without opening another APK or requiring Python. Expand an entry for its options
+and examples, then run it. Results retain compact tables, decoded evidence,
+coverage/warnings and method/class owner navigation. Next/Previous fetch native
+query pages without collecting a whole inventory into one retained result.
+The direct `find_annotation_usages` and `find_network_stacks(projection="services")`
+MCP APIs remain available with their existing semantics.
 
 `find_network_stacks` returns three kinds of static evidence:
 

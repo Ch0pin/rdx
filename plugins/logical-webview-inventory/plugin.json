@@ -3,6 +3,46 @@
   "id": "logical-webview-inventory",
   "name": "Logical WebView inventory (preview)",
   "executable": "python3",
-  "args": ["analyzer.py"],
-  "capability": "project.analyze"
+  "args": [
+    "analyzer.py"
+  ],
+  "capability": "project.analyze",
+  "description": "Group WebView loading and JavaScript-evaluation sites with supported client, factory and containing-screen evidence. Default options inspect up to 100 sites; coverage reports any limits or unresolved connections.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "max_sites": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200,
+        "default": 100,
+        "description": "Maximum sink sites to inspect."
+      },
+      "package_prefix": {
+        "type": "string",
+        "default": "",
+        "description": "Optional package or class prefix; an empty string uses the loaded project."
+      },
+      "include_callers": {
+        "type": "boolean",
+        "default": true,
+        "description": "Include supported caller evidence."
+      }
+    },
+    "additionalProperties": false
+  },
+  "examples": [
+    {
+      "label": "Default scan",
+      "arguments": {}
+    },
+    {
+      "label": "Limit the scan to a package \u2014 replace com.example",
+      "arguments": {
+        "package_prefix": "com.example",
+        "max_sites": 100,
+        "include_callers": true
+      }
+    }
+  ]
 }

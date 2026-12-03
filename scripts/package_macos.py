@@ -57,7 +57,7 @@ def package_app(binary_dir, output, helper=None, root=ROOT, radguard_helper=None
     binary_dir = Path(binary_dir).resolve()
     helper = resolve_helper(root, helper)
     radguard_helper = resolve_radguard_helper(root, radguard_helper)
-    binaries = [binary_dir / name for name in ('rdx', 'rdx-source-stats')] + [helper, radguard_helper]
+    binaries = [binary_dir / name for name in ('rdx', 'rdx-source-stats', 'rdx-metadata-plugin')] + [helper, radguard_helper]
     for source in binaries:
         if not source.is_file():
             raise SystemExit(f'Release binary is missing: {source}. Run cargo build --release --bins first.')
@@ -100,7 +100,7 @@ def package_app(binary_dir, output, helper=None, root=ROOT, radguard_helper=None
         plistlib.dump(info, file)
     # Signing CFBundleExecutable can resolve to the enclosing app and inspect
     # nested code. Sign auxiliaries first, including unsigned Intel binaries.
-    for name in ('rdx-source-stats', HELPER, RADGUARD_HELPER, 'rdx'):
+    for name in ('rdx-source-stats', 'rdx-metadata-plugin', HELPER, RADGUARD_HELPER, 'rdx'):
         subprocess.run(['codesign', '--force', '--sign', '-', str(executable_dir / name)], check=True)
     subprocess.run(['codesign', '--force', '--sign', '-', str(output)], check=True)
     subprocess.run(['codesign', '--verify', '--deep', '--strict', str(output)], check=True)

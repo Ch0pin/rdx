@@ -213,7 +213,11 @@ The Rust session index uses a private packed temporary file, a conservative meta
 
 ## Plugins
 
-Load `plugins/source-stats/plugin.json` through **Tools → Plugins**, explicitly enable it, and run it on an open text tab. The example is a native Rust executable built with `cargo build --release --bins`; place `rdx-source-stats` beside the main application binary. Plugins run as local processes with your user privileges; there is no operating-system sandbox or existing JADX plugin compatibility. The decompilation engine itself runs in native Rust.
+Open **Tools → Plugins** to see discovered plugins as collapsed entries. Expand one, read its description and examples, supply any required JSON options, then choose **Run analysis**. There is no enable checkbox. Agents can list and run registered plugins through MCP without opening this window. **Refresh** rescans the installation folder; **Add plugin…** registers a manifest from elsewhere. The source-statistics developer example is under `examples/plugins/source-stats/plugin.json` and is outside the default list. Plugins run as local processes with your user privileges; there is no operating-system sandbox or existing JADX plugin compatibility.
+
+**Annotation Search** and **Retrofit Services** are bundled native plugins in this list. The former accepts an annotation name plus optional element/package filters; the latter accepts an optional package filter. Both provide result tables, **Open owner**, decoded details and **Next/Previous page** controls. Their former dedicated Search/Tools menu entries have been removed.
+
+Completed plugin results offer **Export…** for JSON output. **All results** includes all query pages; **Current query page** is available for paged inventories. Exports retain inputs and coverage, run in the background, and support cancellation.
 
 See [plugin protocol](plugins.md) and [native engine scope](native-engine.md).
 

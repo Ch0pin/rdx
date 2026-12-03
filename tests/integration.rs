@@ -70,7 +70,7 @@ fn source_stats_runs_over_real_transport() {
         );
         return;
     }
-    let plugin = Plugin::load(&root().join("plugins/source-stats/plugin.json")).unwrap();
+    let plugin = Plugin::load(&root().join("examples/plugins/source-stats/plugin.json")).unwrap();
     assert_eq!(plugin.executable, "rdx-source-stats");
     assert!(PathBuf::from(env!("CARGO_BIN_EXE_rdx-source-stats")).is_file());
     let source = "class Hello { // α😀\n}\n";

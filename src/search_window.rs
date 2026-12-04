@@ -92,7 +92,10 @@ impl Default for SearchWindow {
             selected_result: None,
             running: false,
             results: Vec::new(),
-            query: SearchQuery::default(),
+            query: SearchQuery {
+                exclude_compiler_metadata: true,
+                ..SearchQuery::default()
+            },
             status: IDLE_STATUS.into(),
             scanned: 0,
             total: 0,
@@ -199,6 +202,7 @@ impl SearchWindow {
             code: self.query.code,
             resources: self.query.resources,
             comments: self.query.comments,
+            exclude_compiler_metadata: self.query.exclude_compiler_metadata,
             excluded_packages: self.query.excluded_packages.clone(),
             case_sensitive: self.query.case_sensitive,
             regex: self.query.regex,
@@ -215,6 +219,7 @@ impl SearchWindow {
         self.query.code = preferences.code;
         self.query.resources = preferences.resources;
         self.query.comments = preferences.comments;
+        self.query.exclude_compiler_metadata = preferences.exclude_compiler_metadata;
         self.query.excluded_packages = preferences.excluded_packages.clone();
         self.query.case_sensitive = preferences.case_sensitive;
         self.query.regex = preferences.regex;
@@ -476,6 +481,13 @@ impl SearchWindow {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.query.case_sensitive, "Case sensitive");
                 ui.checkbox(&mut self.query.regex, "Regex");
+                ui.checkbox(
+                    &mut self.query.exclude_compiler_metadata,
+                    "Exclude compiler metadata",
+                )
+                .on_hover_text(
+                    "Skip Kotlin Metadata and SourceDebugExtension annotations in source matches.",
+                );
                 ui.menu_button(
                     format!(
                         "Excluded packages ({}) ▾",
@@ -1367,6 +1379,7 @@ mod tests {
             code: false,
             resources: true,
             comments: true,
+            exclude_compiler_metadata: false,
             excluded_packages: vec!["custom.lib.*".into()],
             case_sensitive: true,
             regex: true,
@@ -1383,6 +1396,55 @@ mod tests {
         assert_eq!(window.preferences(), SearchPreferences::default());
         assert_eq!(window.query.text, "transient");
         assert_eq!(window.query.package, "sample");
+    }
+
+    #[test]
+    fn compiler_metadata_checkbox_invalidates_the_current_query() {
+        let ctx = egui::Context::default();
+        let mut window = SearchWindow {
+            visible: true,
+            ..Default::default()
+        };
+        assert!(window.preferences().exclude_compiler_metadata);
+        window.query.text = "needle".into();
+        window.begin();
+        window.results.push(session_hit(0));
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            window.show_contents(ctx, false);
+        });
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text)
+                    if text.galley.job.text == "Exclude compiler metadata" =>
+                {
+                    Some(text.pos + egui::vec2(4.0, text.galley.size().y / 2.0))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let event = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (events, should_cancel) in [
+            (vec![egui::Event::PointerMoved(pos), event(true)], false),
+            (vec![event(false)], true),
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| assert_eq!(window.show_contents(ctx, false).cancel, should_cancel),
+            );
+        }
+        assert!(!window.preferences().exclude_compiler_metadata);
+        assert!(window.results.is_empty());
+        assert!(window.stale_scope);
     }
 
     #[test]

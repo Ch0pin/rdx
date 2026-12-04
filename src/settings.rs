@@ -23,6 +23,7 @@ pub struct SearchPreferences {
     pub code: bool,
     pub resources: bool,
     pub comments: bool,
+    pub exclude_compiler_metadata: bool,
     pub excluded_packages: Vec<String>,
     pub case_sensitive: bool,
     pub regex: bool,
@@ -41,6 +42,7 @@ impl Default for SearchPreferences {
             code: true,
             resources: false,
             comments: false,
+            exclude_compiler_metadata: true,
             excluded_packages: default_excluded_packages(),
             case_sensitive: false,
             regex: false,
@@ -333,6 +335,7 @@ mod tests {
                 code: false,
                 resources: true,
                 comments: true,
+                exclude_compiler_metadata: false,
                 excluded_packages: vec!["custom.library.*".into()],
                 case_sensitive: true,
                 regex: true,
@@ -451,6 +454,7 @@ mod tests {
         )
         .unwrap();
         let loaded = store.0.load().unwrap();
+        assert!(loaded.search.exclude_compiler_metadata);
         assert_eq!(
             loaded.search,
             SearchPreferences {

@@ -13,6 +13,7 @@ use std::{
 };
 
 mod candidates;
+mod compiler_metadata;
 #[cfg(test)]
 mod latency_tests;
 mod streaming;
@@ -49,6 +50,7 @@ pub struct SearchQuery {
     pub code: bool,
     pub resources: bool,
     pub comments: bool,
+    pub exclude_compiler_metadata: bool,
     pub excluded_packages: Vec<String>,
 }
 impl Default for SearchQuery {
@@ -64,6 +66,7 @@ impl Default for SearchQuery {
             code: true,
             resources: false,
             comments: false,
+            exclude_compiler_metadata: false,
             excluded_packages: default_excluded_packages(),
         }
     }
@@ -391,52 +394,53 @@ pub(crate) fn source_resource(
     }
 }
 
+// The end of a Java comment or literal starting at this byte.
+fn protected_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let tail = &bytes[start..];
+    let delimiter = match tail[0] {
+        b'/' if tail.starts_with(b"//") => {
+            return Some((
+                start + tail.iter().position(|&b| b == b'\n').unwrap_or(tail.len()),
+                true,
+            ));
+        }
+        b'/' if tail.starts_with(b"/*") => {
+            return Some((
+                tail[2..]
+                    .windows(2)
+                    .position(|pair| pair == b"*/")
+                    .map_or(bytes.len(), |offset| start + offset + 4),
+                true,
+            ));
+        }
+        b'"' if tail.starts_with(b"\"\"\"") => &tail[..3],
+        b'"' | b'\'' => &tail[..1],
+        _ => return None,
+    };
+    let mut i = start + delimiter.len();
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+        } else if bytes[i..].starts_with(delimiter) {
+            return Some((i + delimiter.len(), false));
+        } else {
+            i += 1;
+        }
+    }
+    Some((bytes.len(), false))
+}
+
 // Java lexical comments; strings, characters and text blocks shield comment markers.
 fn comments(source: &str) -> Vec<(usize, usize)> {
-    let b = source.as_bytes();
+    let bytes = source.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
-    while i < b.len() {
-        if b[i..].starts_with(b"//") {
-            let start = i;
-            i += 2;
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
+    while i < bytes.len() {
+        if let Some((end, comment)) = protected_end(bytes, i) {
+            if comment {
+                out.push((i, end));
             }
-            out.push((start, i));
-        } else if b[i..].starts_with(b"/*") {
-            let start = i;
-            i += 2;
-            while i < b.len() && !b[i..].starts_with(b"*/") {
-                i += 1;
-            }
-            i = (i + 2).min(b.len());
-            out.push((start, i));
-        } else if b[i..].starts_with(b"\"\"\"") {
-            i += 3;
-            while i < b.len() {
-                if b[i] == b'\\' {
-                    i = (i + 2).min(b.len());
-                } else if b[i..].starts_with(b"\"\"\"") {
-                    i += 3;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-        } else if b[i] == b'\"' || b[i] == b'\'' {
-            let quote = b[i];
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\\' {
-                    i = (i + 2).min(b.len());
-                } else if b[i] == quote {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
+            i = end;
         } else {
             i += 1;
         }
@@ -638,7 +642,10 @@ fn matches_after_until(
         }
     }
     let is_resource = matches!(document.target, SearchTarget::Resource(_));
+    let filter_metadata = query.query.exclude_compiler_metadata && !is_resource;
+    let mut lazy_metadata = None;
     if query.query.code && !query.query.regex && !is_resource {
+        let mut alias_metadata = None;
         for (index, range) in crate::resource_search::aliases(&document.links, &query.query.text)
             .filter(|range| {
                 range.start >= source_from && range.start < range.end && range.end <= char_count
@@ -647,6 +654,17 @@ fn matches_after_until(
         {
             if index % 256 == 0 && cancelled() {
                 return Vec::new();
+            }
+            if filter_metadata {
+                let spans = alias_metadata.get_or_insert_with(|| {
+                    let metadata = lazy_metadata
+                        .get_or_insert_with(|| compiler_metadata::ranges(source, cancelled));
+                    compiler_metadata::char_ranges(source, metadata)
+                });
+                let next = spans.partition_point(|span| span.end <= range.start);
+                if spans.get(next).is_some_and(|span| span.start < range.end) {
+                    continue;
+                }
             }
             found.insert((range.start, range.end), "code".into());
             if found.len() > remaining {
@@ -663,13 +681,47 @@ fn matches_after_until(
         let mut lazy_spans = None;
         let all_text = is_resource || (query.query.code && query.query.comments);
         let mut span_index = 0;
+        let mut metadata_index = 0;
         let (mut byte_cursor, mut char_cursor) = (0, 0);
-        for (index, m) in query.matcher.find_iter(source).enumerate() {
+        let mut matches = query.matcher.find_iter(source);
+        let mut restart_at = None;
+        for index in 0usize.. {
             if index % 256 == 0 && cancelled() {
                 return Vec::new();
             }
+            let Some(m) =
+                restart_at.map_or_else(|| matches.next(), |at| query.matcher.find_at(source, at))
+            else {
+                break;
+            };
+            if restart_at.is_some() {
+                let end = m.end();
+                restart_at = Some(if m.is_empty() {
+                    let Some(next) = source[end..].chars().next() else {
+                        break;
+                    };
+                    end + next.len_utf8()
+                } else {
+                    end
+                });
+            }
             if m.is_empty() {
                 continue;
+            }
+            if filter_metadata {
+                let spans = lazy_metadata
+                    .get_or_insert_with(|| compiler_metadata::ranges(source, cancelled));
+                while metadata_index < spans.len() && spans[metadata_index].end <= m.start() {
+                    metadata_index += 1;
+                }
+                if let Some(span) = spans.get(metadata_index)
+                    && span.start < m.end()
+                {
+                    // Skip matches inside the payload and retry code after it
+                    // when a regex consumed both. Keep full-source anchors.
+                    restart_at = Some(span.end);
+                    continue;
+                }
             }
             let spans = lazy_spans.get_or_insert_with(|| {
                 if all_text {
@@ -1660,6 +1712,176 @@ mod tests {
             source_hash: None,
             metadata_complete: true,
         })
+    }
+
+    #[test]
+    fn compiler_metadata_filter_preserves_real_java_matches_and_offsets() {
+        let source = r#"import kotlin.Metadata;
+import kotlin.jvm.internal.SourceDebugExtension;
+@Metadata(d1 = {"é needle \" )", "😀",
+    "needle"}, /* ) */ d2 = {"needle"})
+@SourceDebugExtension(value = {"needle"})
+@kotlin.Metadata(d1 = {"needle"})
+@kotlin.jvm.internal.SourceDebugExtension("needle")
+@demo.Metadata("needle")
+@MetadataSuffix("needle")
+@GET("needle")
+class Target {
+    @JavascriptInterface
+    void run(@Url String uri) { String value = "needle"; }
+}
+"#;
+        let doc = document(source);
+        for (text, regex) in [("needle", false), ("n[ea]+dle", true)] {
+            let query = |exclude_compiler_metadata| {
+                CompiledQuery::new(SearchQuery {
+                    text: text.into(),
+                    regex,
+                    exclude_compiler_metadata,
+                    ..Default::default()
+                })
+                .unwrap()
+            };
+            assert_eq!(matches(doc.clone(), &[], &query(false), 100).len(), 10);
+            let hits = matches(doc.clone(), &[], &query(true), 100);
+            assert_eq!(
+                hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
+                [8, 9, 10, 13],
+            );
+            assert!(hits.iter().all(|hit| {
+                &hit.preview[hit.preview_match.clone()] == "needle"
+                    && doc
+                        .source
+                        .chars()
+                        .skip(hit.start)
+                        .take(hit.end - hit.start)
+                        .collect::<String>()
+                        == "needle"
+            }));
+            assert_eq!(
+                matches(doc.clone(), &[], &query(true), 1)[0].start,
+                hits[0].start,
+            );
+            assert_eq!(
+                matches_after(doc.clone(), &[], &query(true), 1, hits[1].start)[0].start,
+                hits[1].start,
+            );
+        }
+        let query = CompiledQuery::new(SearchQuery {
+            text: "@(?:Metadata|SourceDebugExtension|GET|Url|JavascriptInterface)\\b".into(),
+            regex: true,
+            exclude_compiler_metadata: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let hits = matches(doc.clone(), &[], &query, 100);
+        assert_eq!(
+            hits.iter()
+                .map(|hit| &hit.preview[hit.preview_match.clone()])
+                .collect::<Vec<_>>(),
+            ["@GET", "@JavascriptInterface", "@Url"],
+        );
+        assert_eq!(doc.source, source);
+    }
+
+    #[test]
+    fn compiler_metadata_filter_preserves_lookalikes_and_quoted_text() {
+        let doc = document(
+            r#"import example.Metadata;
+/* import kotlin.jvm.internal.SourceDebugExtension; */
+@Metadata("marker")
+@SourceDebugExtension("marker")
+@kotlin.Metadata.Other("marker")
+@kotlin.Metadata$Other("marker")
+@kotlin.Metadata . Other("marker")
+@kotlin.Metadataé("marker")
+class Target {
+    // @kotlin.Metadata("marker")
+    String example = "@kotlin.Metadata(\"marker\")";
+    String block = """
+        @kotlin.Metadata("marker")
+        """;
+}
+"#,
+        );
+        let query = CompiledQuery::new(SearchQuery {
+            text: "marker".into(),
+            comments: true,
+            exclude_compiler_metadata: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(matches(doc, &[], &query, 100).len(), 9);
+    }
+
+    #[test]
+    fn compiler_metadata_filter_handles_dex_blocks_and_leaves_resources_searchable() {
+        let source = r#".annotation runtime kotlin.Metadata
+    d1 = {"needle", ".end annotation"}
+.end annotation
+    .annotation build Lkotlin/jvm/internal/SourceDebugExtension;
+        value = {"needle", "escaped \" needle"}
+    .end annotation // trailing needle comment
+.annotation runtime example.Metadata
+    value = "needle"
+.end annotation
+.annotation runtime retrofit2.http.GET
+    value = "needle"
+.end annotation
+    const-string v0, "needle"
+"#;
+        let doc = document(source);
+        let query = CompiledQuery::new(SearchQuery {
+            text: "needle".into(),
+            comments: true,
+            exclude_compiler_metadata: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let hits = matches(doc, &[], &query, 100);
+        assert_eq!(
+            hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
+            [6, 8, 11, 13],
+        );
+        let mut resource = document(source);
+        Arc::get_mut(&mut resource).unwrap().target = SearchTarget::Resource(0);
+        assert_eq!(matches(resource, &[], &query, 100).len(), 7);
+    }
+
+    #[test]
+    fn compiler_metadata_filter_skips_crossing_regex_and_numeric_aliases() {
+        let source =
+            "😀 @kotlin.Metadata(value = \"hidden\", id = R.anim.fade) \nR.anim.fade visible";
+        let mut doc = document(source);
+        let label = "resource://7f010066/anim/fade";
+        Arc::get_mut(&mut doc).unwrap().links = source
+            .match_indices("R.anim.fade")
+            .map(|(byte, text)| {
+                let start = source[..byte].chars().count();
+                CodeLink {
+                    start,
+                    end: start + text.len(),
+                    label: label.into(),
+                }
+            })
+            .collect();
+        for (text, regex, expected) in [
+            ("(?s)hidden.*visible|visible|^$", true, "visible"),
+            ("hidden|visible|\\b", true, "visible"),
+            ("0x7f010066", false, "R.anim.fade"),
+        ] {
+            let query = CompiledQuery::new(SearchQuery {
+                text: text.into(),
+                regex,
+                exclude_compiler_metadata: true,
+                ..Default::default()
+            })
+            .unwrap();
+            let hits = matches(doc.clone(), &[], &query, 1);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].line, 2);
+            assert_eq!(&hits[0].preview[hits[0].preview_match.clone()], expected);
+        }
     }
 
     #[test]

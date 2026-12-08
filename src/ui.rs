@@ -577,6 +577,7 @@ pub struct App {
     pending_search_metadata: Vec<(String, String)>,
     interactive_requests: Arc<Mutex<Vec<InteractiveRequest>>>,
     preferences_window: crate::preferences_window::PreferencesWindow,
+    about_window: crate::about_window::AboutWindow,
     settings_store: SettingsStore,
     last_preferences: Settings,
     tx: mpsc::Sender<Event>,
@@ -730,6 +731,7 @@ impl App {
             pending_search_metadata: Vec::new(),
             interactive_requests: Arc::new(Mutex::new(Vec::new())),
             preferences_window: Default::default(),
+            about_window: Default::default(),
             settings_store,
             last_preferences,
             tx,
@@ -2697,7 +2699,7 @@ impl App {
                             self.shared_project = Some(snapshot);
                             self.usage_index = engine.usage_index_handle();
                             self.status = format!(
-                                "{} top-level classes · {} archive files · Decompilation engine: RDX Native DEX (alpha)",
+                                "{} top-level classes · {} archive files",
                                 project.classes.len(),
                                 self.archive.as_ref().map_or(0, |a| a.entries.len())
                             );
@@ -4171,6 +4173,16 @@ impl eframe::App for App {
                     }
                     ui.separator();
                     plain_menu_bar(ui, |ui| {
+                        ui.menu_button("Rdx", |ui| {
+                            if ui.button("About Rdx").clicked() {
+                                self.about_window.visible = true;
+                                ctx.send_viewport_cmd_to(
+                                    crate::about_window::viewport_id(),
+                                    egui::ViewportCommand::Focus,
+                                );
+                                ui.close_menu();
+                            }
+                        });
                         ui.menu_button("File", |ui| {
                             if ui.button("New instance").clicked() {
                                 self.open_new_instance();
@@ -4408,6 +4420,7 @@ impl eframe::App for App {
                     );
                 });
         }
+        self.about_window.show(ctx);
         self.preferences_window.show(
             ctx,
             crate::preferences_window::Controls {
@@ -4448,13 +4461,13 @@ impl eframe::App for App {
                 }
                 ui.label(egui::RichText::new(&self.status).small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new("RDX Native DEX · alpha").small().weak())
-                        .on_hover_text(
-                            self.path
-                                .as_ref()
-                                .map(|path| path.display().to_string())
-                                .unwrap_or_default(),
-                        );
+                    ui.label(
+                        egui::RichText::new(crate::screenshot::gesture_tip())
+                            .small()
+                            .weak(),
+                    );
+                    crate::icons::small(ui, crate::icons::Icon::Tip);
+                    ui.label(egui::RichText::new("Tip:").small().weak());
                 });
             });
             if !self.diagnostics.is_empty() {
@@ -5429,6 +5442,7 @@ mod settings_tests {
             pending_search_metadata: Vec::new(),
             interactive_requests: Arc::new(Mutex::new(Vec::new())),
             preferences_window: Default::default(),
+            about_window: Default::default(),
             settings_store: SettingsStore::new(),
             search_workers: 0,
             last_preferences: Settings::default(),

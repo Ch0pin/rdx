@@ -2,6 +2,8 @@
 
 A native Rust desktop application for APK, XAPK, APKS, and DEX inspection.
 
+**Rdx → About Rdx** opens an independent window with the application icon, contributor credit, build version, and repository link. The status bar shows a screenshot tip: Control+drag on macOS, or Ctrl+right-drag on Windows/Linux.
+
 RDX is alpha software. Unsupported methods remain explicitly labelled DEX disassembly. See [native engine scope](native-engine.md) for reconstruction details.
 
 While a project opens, a persistent indexing banner shows its filename, current loading stage, and elapsed time. Archive files can be browsed as soon as they are available; class navigation, code search, and analysis wait for the project index. The banner remains visible while navigating or auto-hiding the toolbar and clears when loading completes or fails. Stages are reported directly; no estimated percentage is displayed.

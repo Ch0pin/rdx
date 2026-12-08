@@ -13,6 +13,15 @@ use std::path::{Path, PathBuf};
 /// accidental click and ignored.
 pub const MIN_SELECTION_POINTS: f32 = 4.0;
 
+/// Keep the visible tip consistent with primary-button remapping on macOS.
+pub fn gesture_tip() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Use Control+drag for screenshots"
+    } else {
+        "Use Ctrl+right-drag for screenshots"
+    }
+}
+
 /// The gesture modifier: the platform command key (Cmd on macOS, Ctrl elsewhere),
 /// with plain Ctrl also accepted on macOS so the shortcut reads the same everywhere.
 pub fn modifier_held(modifiers: &egui::Modifiers) -> bool {

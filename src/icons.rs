@@ -24,6 +24,7 @@ pub enum Icon {
     Code,
     Plugin,
     Copy,
+    Tip,
 }
 
 /// A compact, font-independent icon drawn in a shared 24-unit coordinate space.
@@ -99,6 +100,13 @@ pub fn paint(ui: &egui::Ui, rect: Rect, icon: Icon) {
     };
 
     match icon {
+        Icon::Tip => {
+            painter.circle_stroke(point(12., 9.), 6.0 * scale, stroke);
+            line((8., 14.), (9., 18.));
+            line((16., 14.), (15., 18.));
+            line((9., 18.), (15., 18.));
+            line((10., 21.), (14., 21.));
+        }
         Icon::Open | Icon::Folder => {
             path(
                 &[

@@ -46,6 +46,19 @@ stops its old service. Standalone/headless services load their own project once.
    `class_name`. Restarting the server changes project identity;
    stale project requests are rejected.
 
+Headless project lifecycle: reuse an already loaded matching project before opening
+another one. `list_instances` and `get_instance_info` report `instance_mode`
+(`gui`, `headless`, or `unknown` for legacy registrations). They also report
+`owned_by_this_connection` and `can_close_project`. When finished, call
+`close_project(instance_id, project_id)` on the same MCP connection that opened
+the headless project. It cancels outstanding work, drains source-search results,
+unregisters the project, and releases its retained state as workers finish
+cooperative cancellation. APKs and exported files remain on disk. GUI windows and
+other connections' projects are preserved. For a Loading/Failed project with no
+assigned identity, omit `project_id`. A closed project's `request_key` can be
+reused to launch a fresh project. Older running executables need a restart to
+provide mode metadata; an unknown mode is never assumed to be headless.
+
 Parameter aliases: every tool advertises the alias names it accepts in its
 schema, and an alias is rewritten to its canonical parameter before validation,
 so the pair never changes meaning. `find_string_references` takes `query` and
@@ -143,11 +156,11 @@ and in-flight reader release their handles, preserving safe cleanup on Windows a
 well as Unix. Retained jobs belong to one project session and are unavailable
 through another project or after service shutdown.
 
-## Currently available (60 tools)
+## Currently available (61 tools)
 
 | Area | Tools |
 | --- | --- |
-| Instances | `list_instances`, `resolve_instance`, `get_health`, `get_instance_info`, `open_apk`, `forget_instance` |
+| Instances | `list_instances`, `resolve_instance`, `get_health`, `get_instance_info`, `open_apk`, `close_project`, `forget_instance` |
 | Classes | `get_all_classes`, `search_classes_by_keyword`, `find_direct_subclasses`, `find_implementations`, `get_class_hierarchy` |
 | Code search | `search_code` (source text or indexed identifiers), `search_method_source`, `start_source_search`, `get_source_search_status`, `get_source_search_results`, `cancel_source_search`, `release_source_search` |
 | Source and metadata | `get_class_source`, `get_method_source`, `get_class_disassembly`, `get_methods_of_class`, `get_fields_of_class`, `export_source`, `export_package_source`, `get_export_status`, `cancel_export`, `resolve_reference`, `search_kotlin_metadata` |

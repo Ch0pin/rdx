@@ -95,7 +95,7 @@ fn stdio_handshake_tools_and_errors_are_machine_readable() {
         );
     }
     let tools = replies[2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 60);
+    assert_eq!(tools.len(), 61);
     let schema = |name: &str| {
         &tools
             .iter()
@@ -671,6 +671,7 @@ fn stdio_handshake_tools_and_errors_are_machine_readable() {
     );
     assert!(tools.iter().any(|t| t["name"] == "get_call_graph"));
     assert!(tools.iter().any(|t| t["name"] == "open_apk"));
+    assert!(tools.iter().any(|t| t["name"] == "close_project"));
     assert!(
         !tools
             .iter()

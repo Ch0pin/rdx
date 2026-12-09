@@ -106,6 +106,9 @@ impl<'a> Scan<'a> {
                 info["reachability"] = json!("reachable");
                 info["last_seen_unix_ms"] = json!(unix_ms());
                 info["owner_pid"] = json!(entry.owner_pid);
+                if info.get("instance_mode").is_none() {
+                    info["instance_mode"] = json!(entry.instance_mode);
+                }
                 info["registered_at_unix_ms"] = json!(entry.registered_at_unix_ms);
                 if resolve {
                     let ready = info["state"] == "Running"
@@ -119,7 +122,7 @@ impl<'a> Scan<'a> {
                     }
                     self.items.push(json!({"instance_id":entry.instance_id,"project_id":info["project_id"],
                         "state":"Running","package_name":info["package_name"],"apk_sha256":info["apk_sha256"],
-                        "apk_path":info["apk_path"],"reachability":"reachable"}));
+                        "apk_path":info["apk_path"],"instance_mode":info["instance_mode"],"reachability":"reachable"}));
                 } else {
                     self.items.push(info);
                 }
@@ -186,6 +189,7 @@ impl<'a> Scan<'a> {
             Relation::Related if self.filtered => "related",
             Relation::Related => "unfiltered",
         }});
+        record["instance_mode"] = json!(entry.instance_mode);
         if self.full_diagnostics {
             record["checked_at_unix_ms"] = json!(unix_ms());
             record["last_seen_unix_ms"] = json!(error.is_none().then(unix_ms));
@@ -415,6 +419,7 @@ mod tests {
             owner_pid: None,
             apk_path: None,
             registered_at_unix_ms: None,
+            instance_mode: InstanceMode::Unknown,
         }
     }
 
@@ -557,7 +562,7 @@ mod tests {
                 assert_eq!(result["diagnostic_counts"]["suppressed_unrelated"], 1);
                 assert_eq!(
                     result["diagnostics"],
-                    json!([{"instance_id":"instance-01","identity":"unknown","status":"instance_unreachable"}])
+                    json!([{"instance_id":"instance-01","identity":"unknown","instance_mode":"unknown","status":"instance_unreachable"}])
                 );
             }
         }

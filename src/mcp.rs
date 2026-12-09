@@ -104,6 +104,15 @@ fn private_write(path: &Path, value: &Value) -> Result<()> {
     file.flush()?;
     Ok(())
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum InstanceMode {
+    Gui,
+    Headless,
+    #[default]
+    Unknown,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Registration {
     instance_id: String,
@@ -115,6 +124,8 @@ struct Registration {
     apk_path: Option<PathBuf>,
     #[serde(default)]
     registered_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    instance_mode: InstanceMode,
 }
 #[derive(Default, Clone)]
 pub struct Status {
@@ -288,6 +299,11 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let registration = directory.join(format!("{instance_id}.json"));
+        let instance_mode = if snapshot.is_some() {
+            InstanceMode::Gui
+        } else {
+            InstanceMode::Headless
+        };
         let entry = Registration {
             instance_id: instance_id.clone(),
             address: listener.local_addr()?,
@@ -295,6 +311,7 @@ impl Server {
             owner_pid: Some(std::process::id()),
             apk_path: Some(path.clone()),
             registered_at_unix_ms: Some(unix_ms()),
+            instance_mode,
         };
         private_write(&registration, &serde_json::to_value(&entry)?)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -425,7 +442,7 @@ impl Server {
                             let s = status.lock().unwrap();
                             return Ok(
                                 json!({"instance_id":entry.instance_id,"project_id":s.project_id,"state":s.state,
-                                "apk_path":path,"load_profile":s.load_profile.name(),"apk_sha256":s.apk_sha256,"package_selection":s.package_selection,"package_name":s.package_name,
+                                "instance_mode":entry.instance_mode,"apk_path":path,"load_profile":s.load_profile.name(),"apk_sha256":s.apk_sha256,"package_selection":s.package_selection,"package_name":s.package_name,
                                 "invoke_index":loaded.as_ref().map(|project|project.analysis_snapshot.invoke_index.status()),
                                 "source_search_jobs":loaded.as_ref().map(|project|project.source_jobs.summaries()),
                                 "literal_index":loaded.as_ref().map(|project| project.literals.status()).unwrap_or_else(|| s.literal_index.clone()),"active_requests":s.active_requests,
@@ -450,7 +467,12 @@ impl Server {
                         validate(name, args)?;
                         // Job controls cannot be starved by eight long-running work requests.
                         if source_jobs::is_control(name) {
-                            let data = project_request(project, name, args, &cancel)?;
+                            let result = project_request(project, name, args, &cancel);
+                            if stop.load(Ordering::Relaxed) {
+                                cancel_project_work(project, entry.instance_mode);
+                                bail!("CANCELLED");
+                            }
+                            let data = result?;
                             return Ok(
                                 json!({"identity":{"instance_id":entry.instance_id,"project_id":project.project_id,"apk_path":project.path,
                                 "apk_sha256":project.hash,"package_selection":project.package_selection},"data":data}),
@@ -482,7 +504,14 @@ impl Server {
                             slots,
                             status: status.clone(),
                         };
-                        let data = project_request(project, name, args, &cancel)?;
+                        let result = project_request(project, name, args, &cancel);
+                        // A request admitted just before close may have started
+                        // a background job after the initial cancellation pass.
+                        if stop.load(Ordering::Relaxed) {
+                            cancel_project_work(project, entry.instance_mode);
+                            bail!("CANCELLED");
+                        }
+                        let data = result?;
                         ensure!(
                             !stop.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed),
                             "CANCELLED"
@@ -525,9 +554,7 @@ impl Server {
                 request.cancel.store(true, Ordering::Relaxed);
             }
             if let Some(project) = loaded {
-                project.literals.cancel();
-                project.exports.cancel_all();
-                project.source_jobs.cancel_all();
+                cancel_project_work(&project, entry.instance_mode);
             }
         });
         Ok(Self {
@@ -566,6 +593,15 @@ impl Drop for Server {
         let _ = fs::remove_file(&self.registration);
     }
 }
+fn cancel_project_work(project: &LoadedProject, mode: InstanceMode) {
+    project.literals.cancel();
+    project.exports.cancel_all();
+    project.source_jobs.cancel_all();
+    if mode == InstanceMode::Headless {
+        project.plugins.cancel_all();
+    }
+}
+
 fn poll_requests(requests: &Mutex<Vec<RequestWatch>>) {
     requests.lock().unwrap().retain(|request| {
         if request.done.load(Ordering::Relaxed) {
@@ -1964,7 +2000,7 @@ fn tools_list() -> Value {
         ),
         (
             "list_instances",
-            "Discover GUI instances. Bare APK names use filename substring; full paths use canonical identity. Legacy basename registrations require apk_sha256 with a full-path query. Includes connection diagnostics. Discovery scans fixed batches of 16 registrations. First exhaust next_offset within a batch, then use next_registration_offset with offset=0. Diagnostics distinguish unreachable registrations; total counts matches in the current batch. selection.reachable_exact_match_count counts ready exact-filter matches in the inspected batch. selection.recommended_pin identifies a sole such match and is provisional when discovery is incomplete; selected and exact_match_unique retain their strict coverage requirements.",
+            "Discover GUI and headless projects; instance_mode distinguishes gui/headless/unknown. owned_by_this_connection and can_close_project identify this gateway's headless projects. Reuse an existing matching project before opening another. Bare APK names use filename substring; full paths use canonical identity. Legacy basename registrations require apk_sha256 with a full-path query. Includes connection diagnostics. Discovery scans fixed batches of 16 registrations. First exhaust next_offset within a batch, then use next_registration_offset with offset=0. Diagnostics distinguish unreachable registrations; total counts matches in the current batch. selection.reachable_exact_match_count counts ready exact-filter matches in the inspected batch. selection.recommended_pin identifies a sole such match and is provisional when discovery is incomplete; selected and exact_match_unique retain their strict coverage requirements.",
             vec![],
             false,
         ),
@@ -1982,8 +2018,14 @@ fn tools_list() -> Value {
         ),
         (
             "open_apk",
-            "Open a local APK, XAPK, or APKS in a new RDX GUI instance, or headless=true in this gateway until its connection closes. Poll get_instance_info for readiness and pin the returned project_id. Required request_key identifies one launch within this gateway connection: reuse it to retry the same canonical path; use a new unique key for another window.",
+            "Open a local APK, XAPK, or APKS in a new RDX GUI instance, or headless=true in this gateway until close_project or connection shutdown. Poll get_instance_info for readiness and pin the returned project_id. Required request_key identifies one launch within this gateway connection: reuse it to retry the same canonical path; use a new unique key for another window.",
             vec!["path", "request_key"],
+            false,
+        ),
+        (
+            "close_project",
+            "Close one headless project opened by this MCP connection. Cancels its requests and background analyses, releases retained results and unregisters it; source APK/export files remain. Supply the pinned project_id for a ready project; omit only while Loading/Failed without an assigned project_id. Refuses GUI windows and projects owned by other connections. Call after finishing with a headless project. Its request_key may then be reused for a fresh launch.",
+            vec!["instance_id"],
             false,
         ),
         (
@@ -2214,9 +2256,10 @@ fn tools_list() -> Value {
         if name=="find_implementations" {
             properties.insert("declares_method".into(),json!({"type":"string","minLength":1,"description":"Exact own declaration selector with method name, parameter and return descriptors, e.g. draw(Landroid/graphics/Canvas;)V. Includes matching bridge declarations and excludes inherited-only methods."}));
         }
+        if name=="close_project" { properties.insert("project_id".into(),json!({"type":"string","minLength":1,"description":"Pinned project_id from get_instance_info. Required whenever the project has an assigned identity."})); }
         if name=="open_apk" {
             properties.insert("load_profile".into(),json!({"type":"string","enum":["standard","large"],"default":"standard","description":"Headless only. Explicit bounded loader profile; standard is the default. large uses the existing higher limits for this project only. Profile changes require a new request_key, including after failure. The effective profile is returned in launch and instance info."}));
-            properties.insert("headless".into(),json!({"type":"boolean","default":false,"description":"Host the project in this MCP gateway without a GUI. Closing the gateway stops this service and cancels work. Poll get_instance_info for Running and project_id."}));
+            properties.insert("headless".into(),json!({"type":"boolean","default":false,"description":"Host the project in this MCP gateway without a GUI. Use close_project when finished. Closing the gateway also stops this service and cancels work. Poll get_instance_info for Running and project_id."}));
             properties.insert("request_key".into(),json!({"type":"string","minLength":1,"description":"Unique launch key within this gateway connection, e.g. review-temu-1. Reuse for retries of the same canonical path; a new key opens another window. Reusing it for a different path, launch mode or load_profile is rejected; use a new key for an explicit larger-profile retry."}));
         }
         if ["get_method_source","search_method_source","get_call_graph","find_field_references","export_source"].contains(&name) {
@@ -2881,6 +2924,7 @@ impl Drop for OpenedInstance {
             // here rather than relying on listener threads running after main exits.
             server.stop.store(true, Ordering::Relaxed);
             server.cancel_request();
+            server.plugins.cancel_all();
             server.source_jobs.shutdown_and_drain();
         }
     }
@@ -2972,12 +3016,67 @@ fn open_apk_request(
     Ok(json!({"instance_id":id,"state":"launching","apk_path":path}))
 }
 
+/// Only the owning gateway can release an explicitly opened headless project.
+fn close_project_request(
+    args: &Value,
+    opened: &mut std::collections::HashMap<String, OpenedInstance>,
+) -> Result<Value> {
+    let id = required(args, "instance_id")?;
+    let key = opened.iter().find(|(_, value)| value.id == id)
+        .map(|(key, _)| key.clone())
+        .context("PROJECT_NOT_OWNED: close_project can only close headless projects opened by this MCP connection; GUI and other connections' projects are preserved")?;
+    let instance = &opened[&key];
+    let server = instance
+        .server
+        .as_ref()
+        .context("GUI_PROJECT: close_project cannot close a GUI window")?;
+    let status = server.status();
+    ensure!(
+        if status.project_id.is_empty() {
+            args.get("project_id").is_none()
+        } else {
+            args["project_id"].as_str() == Some(status.project_id.as_str())
+        },
+        "PROJECT_CHANGED: supply the current project_id from get_instance_info before closing"
+    );
+    let instance = opened.remove(&key).expect("owned project checked above");
+    drop(instance);
+    Ok(
+        json!({"instance_id":id,"project_id":status.project_id,"instance_mode":"headless",
+        "closed":true,"cancellation_requested":true,
+        "scope":"This connection's headless project; in-flight workers finish cooperative cancellation. APKs and exported files are preserved."}),
+    )
+}
+
+fn describe_ownership(
+    info: &mut Value,
+    opened: &std::collections::HashMap<String, OpenedInstance>,
+) {
+    let owned = info["instance_id"]
+        .as_str()
+        .and_then(|id| opened.values().find(|instance| instance.id == id));
+    if let Some(instance) = owned {
+        info["instance_mode"] = json!(if instance.server.is_some() {
+            "headless"
+        } else {
+            "gui"
+        });
+    } else if info.get("instance_mode").is_none() {
+        info["instance_mode"] = json!("unknown");
+    }
+    info["owned_by_this_connection"] = json!(owned.is_some());
+    info["can_close_project"] = json!(owned.is_some_and(|instance| instance.server.is_some()));
+}
+
 fn gateway_call(
     name: &str,
     args: &Value,
     opened: &mut std::collections::HashMap<String, OpenedInstance>,
 ) -> Result<Value> {
     validate(name, args)?;
+    if name == "close_project" {
+        return close_project_request(args, opened);
+    }
     if name == "forget_instance" {
         return forget_instance_in(&registry()?, required(args, "instance_id")?);
     }
@@ -2987,6 +3086,11 @@ fn gateway_call(
     if name == "list_instances" || name == "get_health" {
         let (entries, registry_complete) = registration_snapshot(&registry()?)?;
         let mut result = discover_snapshot(&entries, args, registry_complete)?;
+        if let Some(items) = result["items"].as_array_mut() {
+            for info in items {
+                describe_ownership(info, opened);
+            }
+        }
         if name == "get_health" {
             result["gateway"] = build_identity();
             result["transport"] = json!("connected");
@@ -3002,7 +3106,11 @@ fn gateway_call(
         .iter()
         .find(|r| r.instance_id == id)
         .context("INSTANCE_NOT_FOUND")?;
-    remote(entry, name, args)
+    let mut result = remote(entry, name, args)?;
+    if name == "get_instance_info" {
+        describe_ownership(&mut result, opened);
+    }
+    Ok(result)
 }
 #[path = "mcp_gateway.rs"]
 mod gateway;
@@ -3014,6 +3122,159 @@ pub fn run_stdio() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn headless_close_is_owned_pinned_and_preserves_other_projects() {
+        let dir = TestDir::new();
+        let (first, record, args) = start(&dir, "hello.apk");
+        let weak_jobs = Arc::downgrade(&first.source_jobs);
+        let (second, second_record, _) = start(&dir, "hello.apk");
+        let snapshot = ProjectSnapshot::open(&fixture("hello.apk")).unwrap();
+        let gui = Server::start_shared_in(snapshot, dir.0.clone(), random_id().unwrap()).unwrap();
+        let (gui_record, _) = wait_shared(&gui);
+        assert_eq!(
+            remote(&record, "get_instance_info", &json!({})).unwrap()["instance_mode"],
+            "headless"
+        );
+        assert_eq!(
+            remote(&gui_record, "get_instance_info", &json!({})).unwrap()["instance_mode"],
+            "gui"
+        );
+        let mut opened = std::collections::HashMap::from([
+            (
+                "first".into(),
+                OpenedInstance {
+                    path: fixture("hello.apk"),
+                    id: first.instance_id.clone(),
+                    server: Some(first),
+                    load_profile: LoadLimits::Standard,
+                },
+            ),
+            (
+                "second".into(),
+                OpenedInstance {
+                    path: fixture("hello.apk"),
+                    id: second.instance_id.clone(),
+                    server: Some(second),
+                    load_profile: LoadLimits::Standard,
+                },
+            ),
+            (
+                "gui".into(),
+                OpenedInstance {
+                    path: fixture("hello.apk"),
+                    id: gui.instance_id.clone(),
+                    server: None,
+                    load_profile: LoadLimits::Standard,
+                },
+            ),
+        ]);
+        let mut info = remote(&record, "get_instance_info", &json!({})).unwrap();
+        describe_ownership(&mut info, &opened);
+        assert_eq!(info["can_close_project"], true);
+        assert_eq!(info["owned_by_this_connection"], true);
+        assert!(
+            close_project_request(&args, &mut Default::default())
+                .unwrap_err()
+                .to_string()
+                .contains("PROJECT_NOT_OWNED")
+        );
+        assert!(
+            close_project_request(&json!({"instance_id":gui.instance_id}), &mut opened)
+                .unwrap_err()
+                .to_string()
+                .contains("GUI_PROJECT")
+        );
+        for invalid in [
+            json!({"instance_id":record.instance_id}),
+            json!({"instance_id":record.instance_id,"project_id":"wrong"}),
+        ] {
+            assert!(
+                close_project_request(&invalid, &mut opened)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("PROJECT_CHANGED")
+            );
+        }
+        assert_eq!(opened.len(), 3);
+        // A retained background result must be released together with its project.
+        let mut search = args.clone();
+        search["query"] = json!("answer");
+        let job = remote(&record, "start_source_search", &search).unwrap();
+        assert!(job["data"]["job_id"].is_string());
+        let reply = close_project_request(&args, &mut opened).unwrap();
+        assert_eq!(reply["closed"], true);
+        assert!(!dir.0.join(format!("{}.json", record.instance_id)).exists());
+        assert!(!opened.contains_key("first"));
+        assert!(fixture("hello.apk").is_file());
+        assert_eq!(
+            remote(&second_record, "get_instance_info", &json!({})).unwrap()["state"],
+            "Running"
+        );
+        assert_eq!(
+            remote(&gui_record, "get_instance_info", &json!({})).unwrap()["state"],
+            "Running"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while weak_jobs.upgrade().is_some() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            weak_jobs.upgrade().is_none(),
+            "closed project still retains its job controller"
+        );
+        assert!(
+            close_project_request(&args, &mut opened)
+                .unwrap_err()
+                .to_string()
+                .contains("PROJECT_NOT_OWNED")
+        );
+        let reopened = open_apk_request(
+            &json!({"path":fixture("hello.apk"),"request_key":"first","headless":true}),
+            &mut opened,
+            dir.0.clone(),
+        )
+        .unwrap();
+        assert_ne!(reopened["instance_id"], record.instance_id);
+    }
+
+    #[test]
+    fn headless_close_supports_failed_loads_and_legacy_modes_are_unknown() {
+        let dir = TestDir::new();
+        let path = dir.0.join("invalid.apk");
+        fs::write(&path, b"invalid").unwrap();
+        let server = Server::start_in(path.clone(), dir.0.clone(), random_id().unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.status().state == "Loading" && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(server.status().state, "Failed");
+        let id = server.instance_id.clone();
+        let mut opened = std::collections::HashMap::from([(
+            "failed".into(),
+            OpenedInstance {
+                path,
+                id: id.clone(),
+                server: Some(server),
+                load_profile: LoadLimits::Standard,
+            },
+        )]);
+        assert_eq!(
+            close_project_request(&json!({"instance_id":id}), &mut opened).unwrap()["closed"],
+            true
+        );
+        let legacy: Registration = serde_json::from_value(
+            json!({"instance_id":"legacy","address":"127.0.0.1:1234","token":"test"}),
+        )
+        .unwrap();
+        assert!(legacy.instance_mode == InstanceMode::Unknown);
+        let mut info = json!({"instance_id":"legacy"});
+        describe_ownership(&mut info, &opened);
+        assert_eq!(info["instance_mode"], "unknown");
+        assert_eq!(info["can_close_project"], false);
+        validate("close_project", &json!({"instance_id":"id"})).unwrap();
+        assert!(validate("close_project", &json!({})).is_err());
+    }
+
     #[test]
     fn missing_fqcn_suggests_loaded_exact_simple_names_without_selecting() {
         let project = Project {

@@ -71,6 +71,7 @@ fn discovery_preserves_live_results_and_reports_gui_disconnect_separately() {
         owner_pid: None,
         apk_path: None,
         registered_at_unix_ms: None,
+        instance_mode: InstanceMode::Unknown,
     };
     let closed = Registration {
         instance_id: "closed".into(),
@@ -79,6 +80,7 @@ fn discovery_preserves_live_results_and_reports_gui_disconnect_separately() {
         owner_pid: None,
         apk_path: None,
         registered_at_unix_ms: None,
+        instance_mode: InstanceMode::Unknown,
     };
     let peer = thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -566,6 +568,7 @@ fn discovery_registration_batches_are_stable_across_record_pagination() {
             owner_pid: None,
             apk_path: None,
             registered_at_unix_ms: None,
+            instance_mode: InstanceMode::Unknown,
         })
         .collect();
     let peer = thread::spawn(move || {
@@ -1232,6 +1235,7 @@ fn forget_instance_checks_reachability_and_preserves_other_records() {
         owner_pid: None,
         apk_path: None,
         registered_at_unix_ms: None,
+        instance_mode: InstanceMode::Unknown,
     };
     fs::write(&path, serde_json::to_vec(&entry).unwrap()).unwrap();
     let reply_id = id.clone();

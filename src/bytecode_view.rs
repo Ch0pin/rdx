@@ -125,7 +125,7 @@ fn tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
                 .shrink(ui.spacing().button_padding.x)
                 .x_range(),
             response.rect.bottom() - 2.0,
-            egui::Stroke::new(2.0, accent),
+            egui::Stroke::new(2.0_f32, accent),
         );
     }
     response

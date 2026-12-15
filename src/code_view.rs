@@ -359,25 +359,29 @@ impl CodeDocument {
         project: &rdx::project_snapshot::ProjectSnapshot,
         name: &str,
         hash: &str,
-        font: FontId,
-    ) -> bool {
-        let Some(class) = project.engine().dex_class(name) else {
-            return false;
-        };
-        let action = self.bytecode.show(
+    ) {
+        if let Some(position) = self.bytecode.tabs(
             ui,
             crate::bytecode_view::Input {
                 project,
-                class,
                 name,
                 hash,
                 source: &self.source,
                 links: &self.links,
                 position: self.navigation_position,
-                font,
             },
-        );
-        match action {
+        ) {
+            let _ = self.jump_to(position);
+        }
+    }
+
+    pub fn show_bytecode(
+        &mut self,
+        ui: &mut egui::Ui,
+        class: &rdx::native_dex::DexClass,
+        font: FontId,
+    ) -> bool {
+        match self.bytecode.show(ui, class, font) {
             crate::bytecode_view::Action::Java(position) => {
                 if let Some(position) = position {
                     let _ = self.jump_to(position);

@@ -161,7 +161,7 @@ reflection or classes loaded dynamically.
 
 Use the toolbar arrows or **Navigate → Back / Forward** (**Alt+Left / Alt+Right**) to revisit reference jumps, including manifest references. A new reference jump clears forward history.
 
-Class tabs open in **Java**. Select **Bytecode** below the editor to see the original Dalvik
+Class tabs open in **Java**. Select **Bytecode** in the status bar beside the screenshot tip to see the original Dalvik
 opcode, Smali, and binary bytes side by side. Offsets are hexadecimal 16-bit
 code units from the start of each method. Binary is in DEX byte order.
 The method picker distinguishes overloads. Click a row and switch back to Java,

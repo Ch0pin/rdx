@@ -69,54 +69,59 @@ impl State {
         false
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, input: Input<'_>) -> Action {
-        let mut active = self.view.is_some();
-        let mut target = None;
-        // Reserve the bottom of this class pane before either scroll area
-        // allocates its viewport. Keep the subtab strip outside the document.
-        let strip = egui::TopBottomPanel::bottom(ui.id().with("class-subtabs"))
-            .exact_height(ui.spacing().interact_size.y + 8.0)
-            .frame(egui::Frame::new().inner_margin(4))
-            .show_separator_line(true)
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(!active, "Java").clicked() {
-                        target = self
-                            .view
-                            .as_ref()
-                            .and_then(|v| v.ready.as_ref()?.as_ref().ok()?.java_target);
-                        self.select_java();
-                        active = false;
-                    }
-                    if ui
-                        .selectable_label(active, "Bytecode")
-                        .on_hover_text("Original Dalvik opcodes, Smali and binary")
-                        .clicked()
-                        && !active
-                    {
-                        let declarations = anchors(input.source, input.links, &self.spans);
-                        self.view = Some(Box::new(View::start(
-                            ui.ctx().clone(),
-                            &input,
-                            declarations,
-                        )));
-                    }
-                })
-            });
-        let mut clip = ui.clip_rect();
-        clip.max.y = clip.max.y.min(strip.response.rect.top());
-        ui.shrink_clip_rect(clip);
+    /// The status row lays out controls from right to left, starting at the tip.
+    pub fn tabs(&mut self, ui: &mut egui::Ui, input: Input<'_>) -> Option<usize> {
+        let active = self.view.is_some();
+        if tab(ui, "Bytecode", active)
+            .on_hover_text("Original Dalvik opcodes, Smali and binary")
+            .clicked()
+            && !active
+        {
+            let declarations = anchors(input.source, input.links, &self.spans);
+            self.view = Some(Box::new(View::start(
+                ui.ctx().clone(),
+                &input,
+                declarations,
+            )));
+        }
+        if tab(ui, "Java", !active).clicked() && active {
+            let target = self
+                .view
+                .as_ref()
+                .and_then(|v| v.ready.as_ref()?.as_ref().ok()?.java_target);
+            self.select_java();
+            return target;
+        }
+        None
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, class: &DexClass, font: FontId) -> Action {
         if let Some(view) = &mut self.view {
-            let result = view.show(ui, input.class, input.font);
+            let result = view.show(ui, class, font);
             if let Some(target) = result {
                 self.select_java();
                 return Action::Java(Some(target));
             }
             Action::Bytecode
         } else {
-            Action::Java(target)
+            Action::Java(None)
         }
     }
+}
+
+fn tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let accent = ui.visuals().selection.stroke.color;
+    let text = egui::RichText::new(label).small();
+    let text = if active { text.color(accent) } else { text };
+    let response = ui.add(egui::Button::new(text).frame(false));
+    if active {
+        ui.painter().hline(
+            response.rect.shrink(5.0).x_range(),
+            response.rect.bottom() - 1.0,
+            egui::Stroke::new(1.5, accent),
+        );
+    }
+    response
 }
 
 pub enum Action {
@@ -126,13 +131,11 @@ pub enum Action {
 
 pub struct Input<'a> {
     pub project: &'a ProjectSnapshot,
-    pub class: &'a DexClass,
     pub name: &'a str,
     pub hash: &'a str,
     pub source: &'a str,
     pub links: &'a [CodeLink],
     pub position: usize,
-    pub font: FontId,
 }
 
 // Exact linked declaration spans distinguish overloads. A native DEX fallback
@@ -599,12 +602,15 @@ mod tests {
                 ..Default::default()
             };
             ctx.run(input, |ctx| {
+                egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+                    crate::ui::status_row(ui, &"Long status ".repeat(100), false, false, |ui| {
+                        doc.show_class_tabs(ui, &project, name, &code.source_hash);
+                    });
+                });
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    if !doc.show_class_tabs(
+                    if !doc.show_bytecode(
                         ui,
-                        &project,
-                        name,
-                        &code.source_hash,
+                        project.engine().dex_class(name).unwrap(),
                         FontId::monospace(14.),
                     ) {
                         doc.show(ui, crate::code_view::CodeTheme::Ocean, 14.0);
@@ -640,6 +646,10 @@ mod tests {
         assert!(doc.bytecode.view.is_none());
         let tabs = locate(&initial, "Bytecode").unwrap();
         assert!(tabs.y > 520., "subtabs should sit below the editor");
+        let java = locate(&initial, "Java").unwrap();
+        let tip = locate(&initial, crate::screenshot::gesture_tip()).unwrap();
+        assert!(java.x < tabs.x && tabs.x < tip.x);
+        assert!((tabs.y - tip.y).abs() <= 2.0, "tabs and tip share one row");
         assert!(doc.document_body_rect().unwrap().bottom() < tabs.y);
         click(&mut doc, tabs);
         let deadline = Instant::now() + Duration::from_secs(5);

@@ -4053,6 +4053,40 @@ fn draw_tree(
     }
 }
 
+/// Keep the current status, class view controls and screenshot tip on one row.
+pub(crate) fn status_row(
+    ui: &mut egui::Ui,
+    status: &str,
+    busy: bool,
+    asset_busy: bool,
+    class_tabs: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        if busy || asset_busy {
+            ui.spinner();
+        }
+        if asset_busy {
+            ui.label(egui::RichText::new("Reading asset…").small());
+        }
+        // Give the controls priority over long paths and diagnostic messages.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.available_width() >= 460.0 {
+                ui.label(
+                    egui::RichText::new(crate::screenshot::gesture_tip())
+                        .small()
+                        .weak(),
+                );
+                crate::icons::small(ui, crate::icons::Icon::Tip);
+                ui.label(egui::RichText::new("Tip:").small().weak());
+            }
+            class_tabs(ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(status).small()).truncate());
+            });
+        });
+    });
+}
+
 /// Scope desktop menu styling to the labels; popup menus and toolbar controls
 /// keep their usual visuals. A shared scope also preserves menu-to-menu hovering.
 fn plain_menu_bar(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -4455,25 +4489,25 @@ impl eframe::App for App {
         }
         self.indexing_banner(ctx);
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if self.busy && !self.loading_project {
-                    ui.spinner();
-                }
-                if self.asset_busy {
-                    ui.spinner();
-                    ui.label(egui::RichText::new("Reading asset…").small());
-                }
-                ui.label(egui::RichText::new(&self.status).small());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(crate::screenshot::gesture_tip())
-                            .small()
-                            .weak(),
-                    );
-                    crate::icons::small(ui, crate::icons::Icon::Tip);
-                    ui.label(egui::RichText::new("Tip:").small().weak());
-                });
-            });
+            status_row(
+                ui,
+                &self.status,
+                self.busy && !self.loading_project,
+                self.asset_busy,
+                |ui| {
+                    if let Some(tab) = self.tabs.get_mut(self.selected)
+                        && !tab.loading_navigation
+                        && let Target::Class(name) = &tab.target
+                        && let Some(project) = &self.shared_project
+                        && let Some(hash) = &tab.source_hash
+                        && project.engine().dex_class(name).is_some()
+                        && let Content::Text(document) = &mut tab.content
+                    {
+                        ui.separator();
+                        document.show_class_tabs(ui, project, name, hash);
+                    }
+                },
+            );
             if !self.diagnostics.is_empty() {
                 egui::CollapsingHeader::new(format!("Diagnostics ({})", self.diagnostics.len()))
                     .show(ui, |ui| {
@@ -4672,20 +4706,16 @@ impl eframe::App for App {
                             }
                             if let Target::Class(name) = &tab.target
                                 && let Some(project) = &self.shared_project
-                                && let Some(hash) = &tab.source_hash
-                                && !name.starts_with("dex://")
-                                && !name.starts_with(rdx::resource_table::PREFIX)
+                                && let Some(class) = project.engine().dex_class(name)
                             {
                                 let area =
                                     ui.available_rect_before_wrap().intersect(ui.clip_rect());
-                                if document.show_class_tabs(
+                                if document.show_bytecode(
                                     ui,
-                                    project,
-                                    name,
-                                    hash,
+                                    class,
                                     self.code_font.font_id(self.font_size),
                                 ) {
-                                    document_area = Some(area.intersect(ui.clip_rect()));
+                                    document_area = Some(area);
                                     return;
                                 }
                             }

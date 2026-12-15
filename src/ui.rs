@@ -4685,7 +4685,7 @@ impl eframe::App for App {
                                     hash,
                                     self.code_font.font_id(self.font_size),
                                 ) {
-                                    document_area = Some(area);
+                                    document_area = Some(area.intersect(ui.clip_rect()));
                                     return;
                                 }
                             }

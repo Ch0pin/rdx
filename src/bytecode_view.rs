@@ -72,29 +72,40 @@ impl State {
     pub fn show(&mut self, ui: &mut egui::Ui, input: Input<'_>) -> Action {
         let mut active = self.view.is_some();
         let mut target = None;
-        ui.horizontal(|ui| {
-            if ui.selectable_label(!active, "Java").clicked() {
-                target = self
-                    .view
-                    .as_ref()
-                    .and_then(|v| v.ready.as_ref()?.as_ref().ok()?.java_target);
-                self.select_java();
-                active = false;
-            }
-            if ui
-                .selectable_label(active, "Bytecode")
-                .on_hover_text("Original Dalvik opcodes, Smali and binary")
-                .clicked()
-                && !active
-            {
-                let declarations = anchors(input.source, input.links, &self.spans);
-                self.view = Some(Box::new(View::start(
-                    ui.ctx().clone(),
-                    &input,
-                    declarations,
-                )));
-            }
-        });
+        // Reserve the bottom of this class pane before either scroll area
+        // allocates its viewport. Keep the subtab strip outside the document.
+        let strip = egui::TopBottomPanel::bottom(ui.id().with("class-subtabs"))
+            .exact_height(ui.spacing().interact_size.y + 8.0)
+            .frame(egui::Frame::new().inner_margin(4))
+            .show_separator_line(true)
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(!active, "Java").clicked() {
+                        target = self
+                            .view
+                            .as_ref()
+                            .and_then(|v| v.ready.as_ref()?.as_ref().ok()?.java_target);
+                        self.select_java();
+                        active = false;
+                    }
+                    if ui
+                        .selectable_label(active, "Bytecode")
+                        .on_hover_text("Original Dalvik opcodes, Smali and binary")
+                        .clicked()
+                        && !active
+                    {
+                        let declarations = anchors(input.source, input.links, &self.spans);
+                        self.view = Some(Box::new(View::start(
+                            ui.ctx().clone(),
+                            &input,
+                            declarations,
+                        )));
+                    }
+                })
+            });
+        let mut clip = ui.clip_rect();
+        clip.max.y = clip.max.y.min(strip.response.rect.top());
+        ui.shrink_clip_rect(clip);
         if let Some(view) = &mut self.view {
             let result = view.show(ui, input.class, input.font);
             if let Some(target) = result {
@@ -589,13 +600,15 @@ mod tests {
             };
             ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    doc.show_class_tabs(
+                    if !doc.show_class_tabs(
                         ui,
                         &project,
                         name,
                         &code.source_hash,
                         FontId::monospace(14.),
-                    );
+                    ) {
+                        doc.show(ui, crate::code_view::CodeTheme::Ocean, 14.0);
+                    }
                 });
             })
         };
@@ -625,7 +638,10 @@ mod tests {
         };
         let initial = frame(&mut doc, vec![]);
         assert!(doc.bytecode.view.is_none());
-        click(&mut doc, locate(&initial, "Bytecode").unwrap());
+        let tabs = locate(&initial, "Bytecode").unwrap();
+        assert!(tabs.y > 520., "subtabs should sit below the editor");
+        assert!(doc.document_body_rect().unwrap().bottom() < tabs.y);
+        click(&mut doc, tabs);
         let deadline = Instant::now() + Duration::from_secs(5);
         let shown = loop {
             let out = frame(&mut doc, vec![]);
@@ -637,6 +653,7 @@ mod tests {
         };
         assert!(locate(&shown, "Opcode").is_some());
         assert!(locate(&shown, "Binary · DEX byte order").is_some());
+        assert_eq!(locate(&shown, "Bytecode").unwrap(), tabs);
         let view = doc.bytecode.view.as_ref().unwrap();
         let ready = view.ready.as_ref().unwrap().as_ref().unwrap();
         let index = ready.listing.method_at(ready.selected.unwrap()).unwrap();
@@ -645,6 +662,7 @@ mod tests {
         doc.open_find();
         let out = frame(&mut doc, vec![]);
         assert!(locate(&out, "Find in Smali").is_some());
+        assert_eq!(locate(&out, "Bytecode").unwrap(), tabs);
         click(&mut doc, locate(&out, "Java").unwrap());
         assert!(doc.bytecode.view.is_none());
         assert_eq!(doc.navigation_position(), target);

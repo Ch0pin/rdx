@@ -161,7 +161,21 @@ reflection or classes loaded dynamically.
 
 Use the toolbar arrows or **Navigate → Back / Forward** (**Alt+Left / Alt+Right**) to revisit reference jumps, including manifest references. A new reference jump clears forward history.
 
-Source tabs show the alpha native engine label. Links are enabled only where native metadata provides a target; unavailable symbol operations remain disabled or report an explicit unsupported operation. Full JADX navigation, usage-analysis, and Java reconstruction parity are still porting work.
+Class tabs open in **Java**. Select **Bytecode** to see the original Dalvik
+opcode, Smali, and binary bytes side by side. Offsets are hexadecimal 16-bit
+code units from the start of each method. Binary is in DEX byte order.
+The method picker distinguishes overloads. Click a row and switch back to Java,
+or double-click it, to visit its method declaration when a matching declaration
+is available. Instruction offsets do not imply an exact Java line.
+
+Drag the divider before Binary to resize Smali. Use **Cmd/Ctrl+F** to find
+text in Smali, right-click a row to copy it, or use **Copy class Smali** to
+copy assembly text without the other columns. **Copy method** copies the
+selected method for use inside a class. Unavailable instructions are marked
+as raw data and disable copying the affected method and whole class as Smali.
+The listing omits source debug programs. Assembling Smali may reorder DEX pools
+and change the resulting file bytes. The view is generated on demand, with a
+limit of 16 MiB of Smali or 500,000 rows per class, and released when leaving it.
 
 The code viewer displays the complete loaded text without a byte or line cutoff. **Copy source** includes the full loaded document. Source documents are shared with interactive cache hits. Above a 128 MiB source-heap target, inactive views use private anonymous file-backed text. Tabs, pins, bookmarks, selection and navigation remain available; the operating system pages text back on demand. The active source and view metadata can exceed this target. A failed disk write preserves the original text and records a diagnostic. Disposable rendered layouts have a separate 64 MiB target. These targets are not a total application memory ceiling.
 

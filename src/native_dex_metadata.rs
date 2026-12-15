@@ -94,6 +94,88 @@ struct Values<'a, 'b> {
     handles: Option<usize>,
 }
 
+/// DEX 038+ auxiliary pools are needed only when displaying dynamic instructions.
+/// Decode them on demand, leaving project loading and retained budgets untouched.
+pub(crate) struct DynamicSymbols {
+    pub handles: Vec<(u16, u16)>,
+    pub sites: Vec<Vec<DexValue>>,
+}
+
+pub(crate) fn dynamic_symbols(bytes: &[u8], symbols: &super::DexSymbols) -> Result<DynamicSymbols> {
+    let reader = Reader { bytes };
+    let map = reader.u32(52)? as usize;
+    let count = reader.u32(map)? as usize;
+    ensure!(count <= MAX_ITEMS, "Invalid map size");
+    reader.range(map + 4, count * 12)?;
+    let mut handles = Vec::new();
+    let mut sites = Vec::new();
+    let mut budget = super::budget(8 * 1024 * 1024);
+    let tables = ValueTables {
+        types: &symbols.types,
+        strings: symbols.strings.len(),
+        protos: symbols.protos.len(),
+        fields: symbols.fields.len(),
+        methods: symbols.methods.len(),
+    };
+    let mut site_table = None;
+    for i in 0..count {
+        let p = map + 4 + i * 12;
+        let kind = reader.u16(p)?;
+        if !matches!(kind, 7 | 8) {
+            continue;
+        }
+        let size = reader.u32(p + 4)? as usize;
+        let offset = reader.u32(p + 8)? as usize;
+        ensure!(
+            size > 0 && size <= 65536 && offset >= 112 && offset.is_multiple_of(4),
+            "Invalid dynamic pool"
+        );
+        if kind == 8 {
+            ensure!(handles.is_empty(), "Duplicate handle table");
+            reader.range(offset, size * 8)?;
+            for n in 0..size {
+                let at = offset + n * 8;
+                let kind = reader.u16(at)?;
+                let member = reader.u16(at + 4)?;
+                ensure!(
+                    kind <= 8
+                        && reader.u16(at + 2)? == 0
+                        && reader.u16(at + 6)? == 0
+                        && usize::from(member)
+                            < if kind <= 3 {
+                                tables.fields
+                            } else {
+                                tables.methods
+                            },
+                    "Invalid dynamic method handle"
+                );
+                handles.push((kind, member));
+            }
+        } else {
+            ensure!(site_table.is_none(), "Duplicate call site table");
+            reader.range(offset, size * 4)?;
+            site_table = Some((offset, size));
+        }
+    }
+    // Both ID tables can precede data_off. Only their encoded arrays must
+    // live in the data section. Resolve handles after visiting the whole map.
+    if let Some((offset, size)) = site_table {
+        let mut values = Values {
+            reader: &reader,
+            tables: &tables,
+            budget: &mut budget,
+            remaining: MAX_ITEMS,
+            handles: Some(handles.len()),
+        };
+        for n in 0..size {
+            let mut cursor =
+                reader.data_offset(reader.u32(offset + n * 4)?, reader.u32(108)? as usize)?;
+            sites.push(values.array(&mut cursor, 0)?);
+        }
+    }
+    Ok(DynamicSymbols { handles, sites })
+}
+
 impl Values<'_, '_> {
     fn count(&mut self, cursor: &mut usize, width: usize) -> Result<usize> {
         let count = self.reader.uleb(cursor)? as usize;

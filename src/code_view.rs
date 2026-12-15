@@ -243,6 +243,7 @@ struct FileFind {
 }
 
 pub struct CodeDocument {
+    pub(crate) bytecode: crate::bytecode_view::State,
     link_tooltip: link_tooltip::LinkTooltip,
     selection_key: Option<(usize, usize, Option<Range<usize>>)>,
     selection_occurrences: Vec<Range<usize>>,
@@ -308,6 +309,7 @@ impl CodeDocument {
         let end = text.len();
         let metadata_fold = MetadataFolds::detect(&text, syntax);
         let mut document = Self {
+            bytecode: Default::default(),
             link_tooltip: link_tooltip::LinkTooltip::default(),
             selection_key: None,
             selection_occurrences: Vec::new(),
@@ -351,7 +353,45 @@ impl CodeDocument {
         document.set_shared_links(links);
         document
     }
+    pub fn show_class_tabs(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &rdx::project_snapshot::ProjectSnapshot,
+        name: &str,
+        hash: &str,
+        font: FontId,
+    ) -> bool {
+        let Some(class) = project.engine().dex_class(name) else {
+            return false;
+        };
+        let action = self.bytecode.show(
+            ui,
+            crate::bytecode_view::Input {
+                project,
+                class,
+                name,
+                hash,
+                source: &self.source,
+                links: &self.links,
+                position: self.navigation_position,
+                font,
+            },
+        );
+        match action {
+            crate::bytecode_view::Action::Java(position) => {
+                if let Some(position) = position {
+                    let _ = self.jump_to(position);
+                }
+                false
+            }
+            crate::bytecode_view::Action::Bytecode => true,
+        }
+    }
+
     pub fn open_find(&mut self) {
+        if self.bytecode.open_find() {
+            return;
+        }
         self.find.open = true;
         self.find.focus = true;
         if self.find.current.is_some() {
@@ -642,6 +682,7 @@ impl CodeDocument {
             .chars()
             .nth(position)
             .ok_or_else(|| "Declaration position is outside the source".to_owned())?;
+        self.bytecode.select_java();
         self.original_search_match = None;
         self.navigation_position = position;
         self.jump = Some(position);
@@ -660,6 +701,7 @@ impl CodeDocument {
     }
     /// Keep an original-DEX search match exact but folded until the user expands it.
     pub fn jump_to_search_range(&mut self, start: usize, end: usize) -> Result<bool, String> {
+        self.bytecode.select_java();
         if start >= end || end > self.source.chars().count() {
             return Err("Search match is outside the source".into());
         }
@@ -836,6 +878,7 @@ impl CodeDocument {
     /// Source and navigation state survive eviction of rendered glyphs.
     pub fn source_bytes(&self) -> usize {
         self.source.heap_bytes()
+            + self.bytecode.retained_bytes()
             + self.syntax.capacity()
             + self.find.query.capacity()
             + self.selection_occurrences.capacity() * std::mem::size_of::<Range<usize>>()

@@ -504,7 +504,7 @@ pub(crate) fn invoke_text(words: &[u16], pc: usize, target: &str) -> String {
     )
 }
 
-fn operands(op: u8, w: &[u16], pc: usize) -> String {
+pub(crate) fn operands(op: u8, w: &[u16], pc: usize) -> String {
     let a = w[0] >> 8;
     let lo = a & 15;
     let hi = a >> 4;
@@ -569,7 +569,7 @@ fn operands(op: u8, w: &[u16], pc: usize) -> String {
         _ => format!("v{a}"),
     }
 }
-fn mnemonic(op: u8, word: u16) -> &'static str {
+pub(crate) fn mnemonic(op: u8, word: u16) -> &'static str {
     match op {
         0x00 => match word >> 8 {
             1 => ".packed-switch-payload",

@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 #[path = "native_dex_metadata.rs"]
 mod metadata;
+pub(crate) use metadata::{DynamicSymbols, dynamic_symbols};
 
 const MAX_ITEMS: usize = 1_000_000;
 const MAX_BYTES: usize = 768 * 1024 * 1024;

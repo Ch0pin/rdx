@@ -494,6 +494,7 @@ impl Tab {
                 Arc::unwrap_or_clone(code.source),
                 Arc::unwrap_or_clone(code.links),
             );
+            document.bytecode.declarations(&code.definitions);
             self.source_hash = Some(code.source_hash);
             self.loading_navigation = false;
             self.note = (!relocated).then(|| "Source updated. Navigation is ready; the previous search match could not be uniquely relocated.".into());
@@ -503,6 +504,7 @@ impl Tab {
             return Err("Navigation response has inconsistent source identity.".into());
         }
         // Attach links in place: never replace the matched text, selection or scroll position.
+        document.bytecode.declarations(&code.definitions);
         document.set_shared_links(code.links);
         self.note = None;
         self.loading_navigation = false;
@@ -1189,6 +1191,7 @@ impl App {
                 if let Some(position) = position {
                     document.jump_to(position)?;
                 }
+                document.bytecode.declarations(&code.definitions);
                 document.set_shared_links(code.links);
             }
             tab.loading_navigation = false;
@@ -1202,6 +1205,7 @@ impl App {
             code.links.clone(),
             if resource { "xml" } else { "java" },
         );
+        document.bytecode.declarations(&code.definitions);
         document.set_shared_links(code.links);
         if let Some(position) = position {
             document.jump_to(position)?;
@@ -4666,6 +4670,25 @@ impl eframe::App for App {
                                     return;
                                 }
                             }
+                            if let Target::Class(name) = &tab.target
+                                && let Some(project) = &self.shared_project
+                                && let Some(hash) = &tab.source_hash
+                                && !name.starts_with("dex://")
+                                && !name.starts_with(rdx::resource_table::PREFIX)
+                            {
+                                let area =
+                                    ui.available_rect_before_wrap().intersect(ui.clip_rect());
+                                if document.show_class_tabs(
+                                    ui,
+                                    project,
+                                    name,
+                                    hash,
+                                    self.code_font.font_id(self.font_size),
+                                ) {
+                                    document_area = Some(area);
+                                    return;
+                                }
+                            }
                             document.set_word_wrap(self.word_wrap);
                             document.set_code_font(self.code_font);
                             document.set_usages_enabled(
@@ -4809,6 +4832,14 @@ impl eframe::App for App {
         }
         if let Some((class, position, hash)) = jump {
             self.navigate(class, position, hash, ctx);
+        }
+        // Keep only the active class's on-demand bytecode buffer.
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if index != self.selected
+                && let Content::Text(doc) = &mut tab.content
+            {
+                doc.bytecode.select_java();
+            }
         }
         self.trim_tab_layouts(64 * 1024 * 1024);
         self.trim_tab_sources(128 * 1024 * 1024);

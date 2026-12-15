@@ -1,4 +1,5 @@
 mod about_window;
+mod bytecode_view;
 mod call_graph_window;
 mod cli_export;
 mod code_fonts;

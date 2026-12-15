@@ -22,3 +22,9 @@ retired with the worker; runtime tests use the committed DEX bytes directly.
 
 These fixtures validate basic loading/reconstruction and error recovery, not
 real-world APK compatibility, decompilation correctness, or performance claims.
+
+`bytecode.dex` was assembled from `bytecode.smali` with Apktool 2.9.3's
+SmaliBuilder at API 35. The additional round-trip test assembles the fixture,
+renders every class, reassembles that output, and checks the new listing.
+Set `RDX_SMALI_JAR` to an Apktool jar and run
+`cargo test --test bytecode -- --include-ignored` with a JDK installed.

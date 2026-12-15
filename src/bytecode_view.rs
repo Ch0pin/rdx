@@ -111,14 +111,21 @@ impl State {
 
 fn tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let accent = ui.visuals().selection.stroke.color;
-    let text = egui::RichText::new(label).small();
-    let text = if active { text.color(accent) } else { text };
-    let response = ui.add(egui::Button::new(text).frame(false));
+    let text = egui::RichText::new(label).text_style(egui::TextStyle::Button);
+    let text = if active {
+        text.strong().color(accent)
+    } else {
+        text
+    };
+    let response = ui.add(egui::Button::new(text).stroke(egui::Stroke::NONE));
     if active {
         ui.painter().hline(
-            response.rect.shrink(5.0).x_range(),
-            response.rect.bottom() - 1.0,
-            egui::Stroke::new(1.5, accent),
+            response
+                .rect
+                .shrink(ui.spacing().button_padding.x)
+                .x_range(),
+            response.rect.bottom() - 2.0,
+            egui::Stroke::new(2.0, accent),
         );
     }
     response
@@ -592,6 +599,7 @@ mod tests {
             .start;
         doc.jump_to(target).unwrap();
         let ctx = egui::Context::default();
+        crate::ui_style::install(&ctx);
         let frame = |doc: &mut crate::code_view::CodeDocument, events| {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(

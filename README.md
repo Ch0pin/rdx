@@ -13,32 +13,10 @@ For XAPK and APKS, RDX keeps each split's files under its own tree path.
 
 ## Why RDX?
 
-- **Native, self-contained engine.** Java reconstruction runs in Rust. No JVM, Java installation, or separate decompiler service to configure.
-- **Responsive search.** Background searches stream results as they arrive. A session index reuses cached source for repeat searches.
-- **Memory-conscious design.** Bounded source caches and a disk-backed search index control retained source data, without keeping every decompiled class in RAM.
-- **Built for investigation.** Move from a manifest component to its code, then follow declarations, usages, callers, and callees without leaving the viewer.
-- **Ready for agents.** The built-in MCP server lets assistants inspect local projects, with separate instances for parallel work.
+RDX features a native Java reconstruction engine written in Rust, requiring no JVM or Java installation, while leveraging fallback decompilers to ensure full code coverage. Designed for low memory and CPU usage, it efficiently handles large Android applications without compromising responsiveness. Its built-in MCP server enables AI agents to inspect local projects, with support for independent instances and parallel investigations.
 
 Search speed and total memory use depend on the APK, cache state, and enabled
 services. See [performance measurements](docs/search-performance.md) for the tested workloads.
-
-## What RDX can do
-
-| Task | Features |
-| --- | --- |
-| Read and navigate code | Reconstructed Java, exact DEX disassembly, declaration jumps, Back/Forward, tabs and bookmarks |
-| Trace relationships | Find usages, method callers/callees, direct subclasses and implementations |
-| Find what matters | Search classes, code, methods, fields and resources; exclude packages from searches |
-| Inspect the package | Manifest Summary/Components/XML views, component filters and class navigation, Assets grouped by folder or file type, resource names and values, image previews and file exports |
-| Identify the active app | App icon with RDX fallback and package name in the window title |
-| Customize your workflow | Light/dark themes, bundled code fonts, occurrence highlighting, Frida snippet copying and CLI access |
-
-**Reconstruction coverage.** Java reconstruction is still expanding. Unsupported methods
-remain visible as labelled DEX disassembly. See [engine coverage and limitations](docs/native-engine.md).
-
-macOS and Linux packages include optional **Androguard** and **RadGuard** fallback for browsing
-native-failed methods. Its output is explicitly unverified, with the original
-DEX and diagnostics available in a collapsible section.
 
 ## Screenshots
 

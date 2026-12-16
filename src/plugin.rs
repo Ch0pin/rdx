@@ -240,7 +240,55 @@ mod tests {
         ] {
             assert!(web.validate_arguments(&args).is_err(), "{args}");
         }
-        for plugin in [&web, &guard] {
+        let sinks = Plugin::load(&root.join("plugins/webview-sink-tracker/plugin.json")).unwrap();
+        sinks.validate_arguments(&json!({})).unwrap();
+        assert_eq!(sinks.metadata()["defaults"]["caller_depth"], 2);
+        assert_eq!(sinks.metadata()["options_required"], false);
+        for args in [
+            json!({"max_sites":201}),
+            json!({"caller_depth":5}),
+            json!({"caller_depth":-1}),
+            json!({"only_tainted":"true"}),
+            json!({"unknown_flag":true}),
+        ] {
+            assert!(sinks.validate_arguments(&args).is_err(), "{args}");
+        }
+        let intents =
+            Plugin::load(&root.join("plugins/intent-redirection-tracker/plugin.json")).unwrap();
+        intents.validate_arguments(&json!({})).unwrap();
+        assert_eq!(intents.metadata()["defaults"]["max_sites"], 120);
+        assert_eq!(intents.metadata()["defaults"]["trace_depth"], 2);
+        assert_eq!(intents.metadata()["options_required"], false);
+        for args in [
+            json!({"max_sites":201}),
+            json!({"max_sites":0}),
+            json!({"trace_depth":5}),
+            json!({"trace_depth":-1}),
+            json!({"only_confirmed_sinks":"true"}),
+            json!({"unknown_flag":true}),
+        ] {
+            assert!(intents.validate_arguments(&args).is_err(), "{args}");
+        }
+        let discovered = discover(&root.join("plugins"));
+        assert!(discovered.complete);
+        assert!(
+            discovered.messages.is_empty(),
+            "unexpected discovery messages: {:?}",
+            discovered.messages
+        );
+        assert!(
+            discovered
+                .plugins
+                .iter()
+                .any(|p| p.id == "webview-sink-tracker")
+        );
+        assert!(
+            discovered
+                .plugins
+                .iter()
+                .any(|p| p.id == "intent-redirection-tracker")
+        );
+        for plugin in [&web, &guard, &sinks, &intents] {
             for example in &plugin.examples {
                 plugin.validate_arguments(&example.arguments).unwrap();
             }

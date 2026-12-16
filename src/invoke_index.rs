@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
@@ -162,8 +162,21 @@ fn sort_shards(directory: &Path, shards: usize) -> Result<()> {
         })
     })
 }
-fn write_record(
-    writers: &mut [BufWriter<File>],
+const SHARD_FLUSH_BYTES: usize = 65536;
+
+fn flush_shard(directory: &Path, shard: usize, buffer: &mut Vec<u8>) -> std::io::Result<u64> {
+    let path = directory.join(shard.to_string());
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    if !buffer.is_empty() {
+        file.write_all(buffer)?;
+        buffer.clear();
+    }
+    Ok(file.metadata()?.len())
+}
+
+fn buffer_record(
+    directory: &Path,
+    buffers: &mut [Vec<u8>],
     shard: usize,
     hash: u64,
     ci: usize,
@@ -175,18 +188,17 @@ fn write_record(
     record[8..12].copy_from_slice(&u32::try_from(ci)?.to_le_bytes());
     record[12..16].copy_from_slice(&u32::try_from(mi)?.to_le_bytes());
     record[16..20].copy_from_slice(&u32::try_from(pc)?.to_le_bytes());
-    writers[shard].write_all(&record)?;
+    let buf = &mut buffers[shard];
+    buf.extend_from_slice(&record);
+    if buf.len() >= SHARD_FLUSH_BYTES {
+        flush_shard(directory, shard, buf)?;
+    }
     Ok(())
 }
 impl Index {
     fn build(catalog: &Catalog<'_>, progress: &Cache) -> Result<Self> {
         let directory = Directory::new()?;
-        let mut writers = (0..SHARDS * 3)
-            .map(|i| {
-                File::create(directory.0.join(i.to_string()))
-                    .map(|f| BufWriter::with_capacity(65536, f))
-            })
-            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut buffers: Vec<Vec<u8>> = (0..SHARDS * 3).map(|_| Vec::new()).collect();
         let mut names = Vec::new();
         let mut targets = HashMap::new();
         let mut raw = HashSet::new();
@@ -209,27 +221,33 @@ impl Index {
                     let caller = fingerprint(&site.caller);
                     for (base, hash) in [(0, caller), (SHARDS, callee)] {
                         let shard = base + hash as usize % SHARDS;
-                        write_record(&mut writers, shard, hash, ci, mi, site.pc)?;
+                        buffer_record(&directory.0, &mut buffers, shard, hash, ci, mi, site.pc)?;
                     }
                     progress.sites.fetch_add(1, Ordering::Relaxed);
                 }
                 for allocation in allocations {
                     let hash = fingerprint(&allocation.class);
                     let shard = 2 * SHARDS + hash as usize % SHARDS;
-                    write_record(&mut writers, shard, hash, ci, mi, allocation.pc)?;
+                    buffer_record(
+                        &directory.0,
+                        &mut buffers,
+                        shard,
+                        hash,
+                        ci,
+                        mi,
+                        allocation.pc,
+                    )?;
                     progress.allocations.fetch_add(1, Ordering::Relaxed);
                 }
             }
             progress.scanned.store(ci + 1, Ordering::Relaxed);
         }
-        for writer in &mut writers {
-            writer.flush()?;
-        }
-        let lengths = writers
-            .iter()
-            .map(|w| w.get_ref().metadata().map(|m| m.len()))
+        let lengths = buffers
+            .iter_mut()
+            .enumerate()
+            .map(|(shard, buf)| flush_shard(&directory.0, shard, buf))
             .collect::<std::io::Result<Vec<_>>>()?;
-        drop(writers);
+        drop(buffers);
         check_cancel(catalog.cancel)?;
         sort_shards(&directory.0, SHARDS * 3)?;
         check_cancel(catalog.cancel)?;

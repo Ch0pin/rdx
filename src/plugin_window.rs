@@ -165,17 +165,71 @@ impl ResultsWindow {
                     for (index,item) in items.iter().enumerate() {
                         if columns.is_some() && self.selected_row!=Some(index){continue;}
                         ui.push_id(item["group_id"].as_str().unwrap_or("item"),|ui| {
-                            egui::Frame::group(ui.style()).show(ui,|ui| {
+                            let human=&item["human"];
+                            let highlight_red=matches!(
+                                human["highlight"].as_str().or_else(||item["highlight"].as_str()),
+                                Some("red"|"danger")
+                            );
+                            let dark=ui.visuals().dark_mode;
+                            let red_title=if dark {
+                                egui::Color32::from_rgb(255,105,105)
+                            } else {
+                                egui::Color32::from_rgb(185,28,28)
+                            };
+                            let mut frame=egui::Frame::group(ui.style());
+                            if highlight_red {
+                                frame=frame
+                                    .fill(if dark {
+                                        egui::Color32::from_rgba_unmultiplied(170,32,32,36)
+                                    } else {
+                                        egui::Color32::from_rgb(255,241,242)
+                                    })
+                                    .stroke(egui::Stroke::new(
+                                        1.5,
+                                        if dark {
+                                            egui::Color32::from_rgb(220,68,68)
+                                        } else {
+                                            egui::Color32::from_rgb(205,42,42)
+                                        },
+                                    ));
+                            }
+                            frame.show(ui,|ui| {
                                 ui.set_width(ui.available_width());
-                                let human=&item["human"];
-                                ui.label(egui::RichText::new(format!("{}. {}",page["query_page"]["offset"].as_u64().unwrap_or(0)+page["offset"].as_u64().unwrap_or(0)+index as u64+1,
-                                    human["title"].as_str().or_else(||item["label"].as_str()).unwrap_or("Analysis item")))
-                                    .strong().color(ui.visuals().hyperlink_color));
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(egui::RichText::new(format!("{}. {}",page["query_page"]["offset"].as_u64().unwrap_or(0)+page["offset"].as_u64().unwrap_or(0)+index as u64+1,
+                                        human["title"].as_str().or_else(||item["label"].as_str()).unwrap_or("Analysis item")))
+                                        .strong().color(if highlight_red {red_title} else {ui.visuals().hyperlink_color}));
+                                    if let Some(badge)=human["badge"].as_str().filter(|b|!b.is_empty()) {
+                                        let badge_fill=if highlight_red {
+                                            egui::Color32::from_rgb(198,40,40)
+                                        } else {
+                                            ui.visuals().selection.bg_fill
+                                        };
+                                        egui::Frame::new()
+                                            .fill(badge_fill)
+                                            .corner_radius(egui::CornerRadius::same(4))
+                                            .inner_margin(egui::Margin::symmetric(6,1))
+                                            .show(ui,|ui| {
+                                                ui.label(egui::RichText::new(badge).small().strong().color(egui::Color32::WHITE));
+                                            });
+                                    }
+                                });
                                 if let Some(explanation)=human["explanation"].as_str().or_else(||item["description"].as_str()) {ui.label(explanation);}
                                 ui.add_space(5.0);
                                 if let Some(facts)=human["observations"].as_array().or_else(||item["facts"].as_array()) {
                                     for fact in facts {
-                                        ui.horizontal_wrapped(|ui| {ui.strong(fact["label"].as_str().unwrap_or(""));ui.label(fact["value"].as_str().unwrap_or(""));});
+                                        let fact_red=matches!(fact["highlight"].as_str(),Some("red"|"danger"));
+                                        ui.horizontal_wrapped(|ui| {
+                                            let label_text=fact["label"].as_str().unwrap_or("");
+                                            let value_text=fact["value"].as_str().unwrap_or("");
+                                            if fact_red {
+                                                ui.label(egui::RichText::new(label_text).strong().color(red_title));
+                                                ui.label(egui::RichText::new(value_text).strong().color(red_title));
+                                            } else {
+                                                ui.strong(label_text);
+                                                ui.label(value_text);
+                                            }
+                                        });
                                     }
                                 }
                                 ui.collapsing("Show code locations",|ui| {
@@ -277,6 +331,67 @@ mod tests {
         assert!(labels.contains("demo.Screen.create()"), "{labels}");
         assert!(!labels.contains("call_result"), "{labels}");
         assert!(!labels.contains("unresolved"), "{labels}");
+    }
+
+    #[test]
+    fn red_highlighted_cards_render_red_stroke_and_badge() {
+        let ctx = egui::Context::default();
+        let mut window = ResultsWindow {
+            visible: true,
+            ..Default::default()
+        };
+        let page = serde_json::json!({
+            "status":"complete",
+            "offset":0,
+            "result":{
+                "title":"Intent redirection tracker",
+                "items":[{
+                    "group_id":"exp-1",
+                    "human":{
+                        "title":"[REDIRECTION] ProxyActivity.onCreate()",
+                        "highlight":"red",
+                        "badge":"EXPORTED",
+                        "explanation":"Embedded Intent flows to startActivity().",
+                        "observations":[
+                            {"label":"External exposure:","value":"Exported activity com.example.ProxyActivity","highlight":"red"}
+                        ]
+                    }
+                }]
+            }
+        });
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            window.contents(ctx, &page);
+        });
+        fn collect(shape: &egui::epaint::Shape, labels: &mut String, has_red_rect: &mut bool) {
+            match shape {
+                egui::epaint::Shape::Text(t) => labels.push_str(t.galley.text()),
+                egui::epaint::Shape::Rect(r) => {
+                    if r.stroke.color.r() >= 180 && r.stroke.color.g() <= 90 {
+                        *has_red_rect = true;
+                    }
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, labels, has_red_rect);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut labels = String::new();
+        let mut has_red_rect = false;
+        for s in output.shapes {
+            collect(&s.shape, &mut labels, &mut has_red_rect);
+        }
+        assert!(labels.contains("EXPORTED"), "{labels}");
+        assert!(
+            labels.contains("Exported activity com.example.ProxyActivity"),
+            "{labels}"
+        );
+        assert!(
+            has_red_rect,
+            "Expected red-stroked card frame for exported finding"
+        );
     }
 
     #[test]

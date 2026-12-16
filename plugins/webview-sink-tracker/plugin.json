@@ -1,0 +1,67 @@
+{
+  "protocol": 2,
+  "id": "webview-sink-tracker",
+  "name": "WebView sink tracker",
+  "executable": "python3",
+  "args": [
+    "analyzer.py"
+  ],
+  "capability": "project.analyze",
+  "description": "Track Android input sources (Intent extras, URI query parameters, deep links, Fragment arguments, WebMessage, Clipboard) flowing into WebView sinks (loadUrl, postUrl, loadData, loadDataWithBaseURL, evaluateJavascript, postWebMessage, addJavascriptInterface), including bounded caller and helper chains.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "max_sites": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200,
+        "default": 100,
+        "description": "Maximum WebView sink sites to inspect."
+      },
+      "caller_depth": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 4,
+        "default": 2,
+        "description": "Maximum caller hops to trace when a sink argument comes from a method parameter."
+      },
+      "package_prefix": {
+        "type": "string",
+        "default": "",
+        "description": "Optional package or class prefix; an empty string scans the loaded project."
+      },
+      "only_tainted": {
+        "type": "boolean",
+        "default": false,
+        "description": "When true, report only sink sites traced to a recognized input source."
+      },
+      "include_js_interfaces": {
+        "type": "boolean",
+        "default": true,
+        "description": "Include addJavascriptInterface bridge registrations."
+      }
+    },
+    "additionalProperties": false
+  },
+  "examples": [
+    {
+      "label": "Default scan (all WebView sinks, up to 2 caller hops)",
+      "arguments": {}
+    },
+    {
+      "label": "Tainted flows only (external inputs to WebView sinks)",
+      "arguments": {
+        "only_tainted": true,
+        "caller_depth": 3
+      }
+    },
+    {
+      "label": "Limit to a package — replace com.example",
+      "arguments": {
+        "package_prefix": "com.example",
+        "max_sites": 100,
+        "caller_depth": 2
+      }
+    }
+  ]
+}

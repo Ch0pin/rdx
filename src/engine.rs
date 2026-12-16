@@ -1432,9 +1432,9 @@ impl NativeEngine {
         crate::call_graph::query_cached(&self.native, method, args, cancel, &self.invoke_index)
     }
 
-    /// Graph for the GUI window. `lambda_creators` adds inferred edges from the
-    /// methods that allocate a callback class to its instance methods; it applies
-    /// to Callers graphs alone.
+    /// Graph for the GUI window starting at a source offset. `lambda_creators` adds
+    /// inferred edges from the methods that allocate a callback class to its instance
+    /// methods; it applies to Callers graphs alone.
     #[allow(clippy::too_many_arguments)]
     pub fn call_graph_at(
         &mut self,
@@ -1451,11 +1451,27 @@ impl NativeEngine {
             "Lambda creators apply to Callers graphs"
         );
         let target = self.resolve_method_xref_target(class, offset, hash, false)?;
+        self.call_graph_for_method(&target.id, depth, direction, lambda_creators, cancel)
+    }
+
+    /// Graph for the GUI window starting directly from a canonical method ID.
+    pub fn call_graph_for_method(
+        &self,
+        method_id: &str,
+        depth: usize,
+        direction: crate::call_graph::Direction,
+        lambda_creators: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<crate::call_graph::CallGraph> {
+        anyhow::ensure!(
+            !lambda_creators || direction == crate::call_graph::Direction::Callers,
+            "Lambda creators apply to Callers graphs"
+        );
         match direction {
             // Callee graphs scan only the bodies they reach, which is cheap.
             crate::call_graph::Direction::Callees => crate::call_graph::build_direction(
                 &self.native,
-                &target.id,
+                method_id,
                 depth,
                 direction.as_str(),
                 cancel,
@@ -1465,7 +1481,7 @@ impl NativeEngine {
             crate::call_graph::Direction::Callers | crate::call_graph::Direction::Both => {
                 crate::call_graph::graph_cached(
                     &self.native,
-                    &target.id,
+                    method_id,
                     depth,
                     direction,
                     lambda_creators,

@@ -25,6 +25,7 @@ pub enum Icon {
     Plugin,
     Copy,
     Tip,
+    Memory,
 }
 
 /// A compact, font-independent icon drawn in a shared 24-unit coordinate space.
@@ -106,6 +107,14 @@ pub fn paint(ui: &egui::Ui, rect: Rect, icon: Icon) {
             line((16., 14.), (15., 18.));
             line((9., 18.), (15., 18.));
             line((10., 21.), (14., 21.));
+        }
+        Icon::Memory => {
+            box_at(2.5, 6.5, 19., 9.5);
+            box_at(5.5, 9., 4.5, 4.5);
+            box_at(14., 9., 4.5, 4.5);
+            for x in [6., 10., 14., 18.] {
+                line((x, 16.), (x, 19.5));
+            }
         }
         Icon::Open | Icon::Folder => {
             path(

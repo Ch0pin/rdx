@@ -489,6 +489,16 @@ print(json.dumps(dict(protocol=2,id=r['id'],result={'items':[{'value':1},{'value
             .to_string()
             .contains("PLUGIN_QUERY_TOO_LARGE")
         );
+        // Manifest component lookup and navigation deep-link inventory are read-only and allowed.
+        for tool in ["get_manifest_components", "list_nav_deeplinks"] {
+            if let Err(err) = crate::mcp::plugin_query(&snapshot, tool, &json!({}), &cancel) {
+                let msg = err.to_string();
+                assert!(
+                    !msg.contains("PLUGIN_QUERY_DENIED") && !msg.contains("Unknown tool"),
+                    "{tool} should be dispatched for plugins, got: {msg}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -698,6 +708,47 @@ print(json.dumps(dict(protocol=2,id=r['id'],result=result)),flush=True)
         assert_eq!(help["sinks"].as_array().unwrap().len(), 2);
         assert_eq!(help["human"]["title"], "demo.Screen.help");
         assert_eq!(page["result"]["coverage"]["sink_scan_complete"], true);
+    }
+    #[test]
+    fn bundled_sink_plugins_query_manifest_and_nav_without_error() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let apk = root.join("tests/fixtures/preview.apk");
+        let snapshot = ProjectSnapshot::open(&apk).unwrap();
+        let hash = snapshot.apk_sha256().to_owned();
+        let cancel = AtomicBool::new(false);
+        let manifest = crate::mcp::plugin_query(
+            &snapshot,
+            "get_manifest_components",
+            &json!({"exported_only": true, "fields": "component_type,name,target,exported_state,enabled,permission,intent_filters", "limit": 500}),
+            &cancel,
+        )
+        .unwrap();
+        assert!(manifest["items"].is_array(), "{manifest}");
+        let nav = crate::mcp::plugin_query(
+            &snapshot,
+            "list_nav_deeplinks",
+            &json!({"limit": 500}),
+            &cancel,
+        )
+        .unwrap();
+        assert!(nav["items"].is_array(), "{nav}");
+        let controller = Controller::with_plugin_directory(root.join("plugins"));
+        for plugin_id in ["intent-redirection-tracker", "webview-sink-tracker"] {
+            let job = controller
+                .start(snapshot.clone(), plugin_id, json!({}))
+                .unwrap();
+            let id = job["analysis_id"].as_str().unwrap();
+            let status = done(&controller, id, &hash);
+            assert_eq!(status["status"], "complete", "{plugin_id}: {status}");
+            let page = controller.get(id, &hash, 0, 50, false).unwrap();
+            let cov = &page["result"]["coverage"];
+            assert!(
+                cov["diagnostics"].as_array().is_some_and(|d| d.is_empty()),
+                "{plugin_id} unexpected diagnostics: {cov}"
+            );
+            assert!(cov["exported_components_indexed"].is_u64(), "{cov}");
+            assert!(cov["nav_deeplinks_indexed"].is_u64(), "{cov}");
+        }
     }
     #[test]
     fn project_plugin_rejects_wrong_protocol() {

@@ -1,0 +1,62 @@
+{
+  "protocol": 2,
+  "id": "intent-redirection-tracker",
+  "name": "Intent redirection tracker",
+  "executable": "python3",
+  "args": [
+    "analyzer.py"
+  ],
+  "capability": "project.analyze",
+  "description": "Find where embedded Intent Parcelable extras (getParcelableExtra, Bundle.getParcelable, IntentCompat/BundleCompat) and parsed Intent URIs (Intent.parseUri, Intent.getIntent) are fetched and trace them into startActivity, startService, sendBroadcast, setResult, PendingIntent, ActivityResultLauncher, and TaskStackBuilder sinks.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "max_sites": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200,
+        "default": 120,
+        "description": "Maximum Intent-fetch sites (getParcelableExtra / Bundle.getParcelable / Intent.parseUri) to inspect."
+      },
+      "trace_depth": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 4,
+        "default": 2,
+        "description": "Maximum interprocedural hops to trace fetched Intents to sinks (callees/returns) and parseUri inputs to callers."
+      },
+      "package_prefix": {
+        "type": "string",
+        "default": "",
+        "description": "Optional package or class prefix; an empty string scans the loaded project."
+      },
+      "only_confirmed_sinks": {
+        "type": "boolean",
+        "default": false,
+        "description": "When true, report only fetched Intents connected to a startActivity / IPC sink."
+      }
+    },
+    "additionalProperties": false
+  },
+  "examples": [
+    {
+      "label": "Default scan (all embedded Intent & parseUri fetches + sinks)",
+      "arguments": {}
+    },
+    {
+      "label": "Confirmed sink flows only (fetch -> startActivity/IPC sink)",
+      "arguments": {
+        "only_confirmed_sinks": true,
+        "trace_depth": 3
+      }
+    },
+    {
+      "label": "Limit to a package — replace com.example",
+      "arguments": {
+        "package_prefix": "com.example",
+        "max_sites": 120,
+        "trace_depth": 2
+      }
+    }
+  ]
+}

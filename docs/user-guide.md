@@ -108,11 +108,13 @@ The default engine is native. `--engine jadx` and `--engine auto` are no longer 
 
 The desktop has project navigation on the left, source and asset tabs in the center, and status/error information below. **File → Open…** opens a project; **File → Reload** refreshes it. Cmd+O / Ctrl+O and drag-and-drop are supported. The project tree groups classes, manifest, assets, resources, libraries, DEX bytecode, signatures/metadata, split APKs, and container files.
 
-**View → Preferences…** opens an independent window that can move outside the main RDX window. Its tabs group Appearance, Decompilation, Search & Scanning, and General settings. General contains menu/tab autohide; Appearance contains interface theme (System, Light, Dark), code theme (Atom One Light, Quiet Light, Solarized light; Ocean, Eighties, Solarized dark, One Dark, Dracula), and font size (10–28 px). Code themes are grouped into Light and Dark; all palettes are bundled for offline use. Changes save automatically across sessions. Settings live at `~/Library/Application Support/rdx/settings.json` on macOS, `%APPDATA%/rdx/settings.json` on Windows, or `$XDG_CONFIG_HOME/rdx/settings.json` (default `~/.config/rdx/settings.json`) on Linux.
+**View → Preferences…** opens an independent window that can move outside the main RDX window. Its tabs group Appearance, Decompilation, Search & Scanning, and General settings. General contains menu/tab autohide; Appearance contains interface theme (System, Light, Dark), code theme (Light: Solarized light, Atom One Light, Quiet Light, Paper Light, Parchment, Frost Light, Rose Dawn, Meadow Light; Dark: Ocean dark, Eighties dark, Solarized dark, One Dark, Dracula, Midnight, Obsidian, Nordic Night, Espresso Dark, Forest Night), and font size (10–28 px). Code themes are grouped into Light and Dark; all palettes are bundled for offline use. Changes save automatically across sessions. Settings live at `~/Library/Application Support/rdx/settings.json` on macOS, `%APPDATA%/rdx/settings.json` on Windows, or `$XDG_CONFIG_HOME/rdx/settings.json` (default `~/.config/rdx/settings.json`) on Linux.
 
 **View → Preferences… → Appearance → Code font** offers default monospace, JetBrains Mono,
-Fira Code and Source Code Pro. Fonts are bundled with Unicode fallbacks; the
-choice saves automatically. Click a word in the source viewer to highlight its other exact occurrences.
+Fira Code, Source Code Pro, IBM Plex Mono, Cascadia Mono, Hack, Intel One Mono, Geist Mono,
+Roboto Mono, Inconsolata, Victor Mono, Space Mono, and DM Mono. Fonts are bundled with
+Unicode fallbacks; the choice saves automatically. Click a word in the source viewer to
+highlight its other exact occurrences.
 Find results and navigation highlights remain separate.
 
 **Region screenshot.** Hold `Ctrl` (or `Cmd` on macOS), press the right

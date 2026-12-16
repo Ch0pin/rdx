@@ -1007,7 +1007,7 @@ impl SemanticReport {
         }
         json!({"enabled":true,"kinds":Self::KINDS,"complete":self.skipped == 0,"methods_expanded":self.expanded,
             "methods_skipped":self.skipped,"skipped_samples":self.samples,"sample_limit":ScanFailures::SAMPLE_LIMIT,"method_budget":Self::METHOD_LIMIT,
-            "semantics":"Opt-in labelled edges that no DEX invoke states directly, produced for every traversed method of a caller query and never replacing declared calls. lambda_creation: a new-instance of a callback class (synthetic, anonymous $N, Lambda-named, or extending a Kotlin lambda/continuation base) links the allocating method to each concrete instance method of that class; the allocation is exact, the callback relationship is inferred. possible_interface_dispatch and possible_virtual_dispatch: invoke-interface or invoke-virtual sites whose raw target names the traversed member on an interface or unloaded supertype of its class, or on a loaded superclass whose declaration the traversed method overrides under runtime access rules (a final or foreign-package package-private declaration ends the superclass walk; a private or static one excludes only the classes resolving to it). Not covered: invoke-custom (indy) lambdas, named listener classes without those markers, reflection, LiveData/Flow/RxJava value delivery, dependency-injection factories, Intent, Handler or executor delivery. complete=false when the method budget or an ancestry budget skipped a method; skipped_samples lists them."})
+            "semantics":"Opt-in labelled edges that no DEX invoke states directly, produced for every traversed method of a caller query and never replacing declared calls. lambda_creation: a new-instance of a callback class (synthetic, anonymous $N, Lambda-named, extending a Kotlin lambda/continuation base, or implementing FlowCollector/Kotlin Function*/SuspendFunction/Continuation) links the allocating method to each concrete instance method of that class; the allocation is exact, the callback relationship is inferred. possible_interface_dispatch and possible_virtual_dispatch: invoke-interface or invoke-virtual sites whose raw target names the traversed member on an interface or unloaded supertype of its class, or on a loaded superclass whose declaration the traversed method overrides under runtime access rules (a final or foreign-package package-private declaration ends the superclass walk; a private or static one excludes only the classes resolving to it). Not covered: invoke-custom (indy) lambdas, named listener classes without those markers, reflection, LiveData/RxJava value delivery, dependency-injection factories, Intent, Handler or executor delivery. complete=false when the method budget or an ancestry budget skipped a method; skipped_samples lists them."})
     }
 }
 
@@ -1019,9 +1019,31 @@ const LAMBDA_BASES: [&str; 5] = [
     "kotlin.coroutines.jvm.internal.BaseContinuationImpl",
 ];
 
+fn callback_interface_marker(interface_name: &str) -> Option<&'static str> {
+    if interface_name == "kotlinx.coroutines.flow.FlowCollector" {
+        return Some("kotlin_flow_collector");
+    }
+    if interface_name == "kotlin.jvm.internal.FunctionBase"
+        || interface_name
+            .strip_prefix("kotlin.jvm.functions.Function")
+            .is_some_and(|suffix| {
+                suffix == "N" || (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+            })
+    {
+        return Some("kotlin_function_interface");
+    }
+    if matches!(
+        interface_name,
+        "kotlin.coroutines.jvm.internal.SuspendFunction" | "kotlin.coroutines.Continuation"
+    ) {
+        return Some("kotlin_continuation_interface");
+    }
+    None
+}
+
 /// Classes whose instance methods run as callbacks after construction rather
 /// than through a direct invoke from application code, with the marker matched.
-fn callback_class(class: &DexClass) -> Option<&'static str> {
+fn callback_class(catalog: &Catalog<'_>, class: &DexClass) -> Option<&'static str> {
     if class.access_flags & 0x1000 != 0 {
         return Some("synthetic_class");
     }
@@ -1036,12 +1058,33 @@ fn callback_class(class: &DexClass) -> Option<&'static str> {
     if simple.contains("Lambda") {
         return Some("lambda_named_class");
     }
-    let parent = class
-        .superclass
-        .as_deref()
-        .map(crate::native_engine::disassembly::type_name);
-    if parent.is_some_and(|parent| LAMBDA_BASES.contains(&parent.as_str())) {
-        return Some("kotlin_lambda_base");
+    // Never classify an Android manifest component as a callback carrier.
+    if component(name.clone(), |n| catalog.parent(n)).is_some() {
+        return None;
+    }
+    // Walk loaded superclasses (bounded) so R8-minified intermediate bases like
+    // `f0b extends iq9 (SuspendLambda)` still match Kotlin lambda/Flow/coroutine markers.
+    let mut current = Some(class);
+    let mut seen = HashSet::from([name]);
+    for _ in 0..8 {
+        let Some(cls) = current else { break };
+        for iface in &cls.interfaces {
+            let iface_name = crate::native_engine::disassembly::type_name(iface);
+            if let Some(marker) = callback_interface_marker(&iface_name) {
+                return Some(marker);
+            }
+        }
+        let Some(parent_desc) = cls.superclass.as_deref() else {
+            break;
+        };
+        let parent_name = crate::native_engine::disassembly::type_name(parent_desc);
+        if LAMBDA_BASES.contains(&parent_name.as_str()) {
+            return Some("kotlin_lambda_base");
+        }
+        if parent_name == "java.lang.Object" || !seen.insert(parent_name.clone()) {
+            break;
+        }
+        current = catalog.class(&parent_name);
     }
     None
 }
@@ -1105,7 +1148,7 @@ fn semantic_into(
     if let Some((owner_name, class)) =
         owner(method).and_then(|name| Some((name, catalog.class(name)?)))
         && let Some(position) = catalog.method_position(method)
-        && let Some(marker) = callback_class(class)
+        && let Some(marker) = callback_class(catalog, class)
     {
         let member = &method[owner_name.len() + 1..];
         let declared = &class.methods[position];
@@ -1175,7 +1218,11 @@ fn collect(
         }
         if options.semantic_edges {
             for edge in semantic_into(catalog, &current, options, lookup, cancel, report)? {
-                if visited.insert(edge.from.clone()) {
+                if visited.insert(edge.from.clone())
+                    && options
+                        .visit_limit
+                        .is_none_or(|limit| visited.len() <= limit)
+                {
                     queue.push_back((edge.from.clone(), depth + 1));
                 }
                 if seen_edges.insert(edge.key()) {
@@ -3525,5 +3572,133 @@ mod tests {
         );
         assert_eq!(unlimited["semantic_edges"]["complete"], true);
         assert_eq!(unlimited["semantic_edges"]["methods_expanded"], 1);
+    }
+
+    #[test]
+    fn r8_minified_flow_collector_and_kotlin_function_callbacks_trace_through_lambda_creators() {
+        // Mirrors R8-minified Kotlin Flow collection:
+        // Fragment.start -> allocates f0b (extends minified SuspendLambda `iq9`, implements Function2)
+        // -> f0b.invokeSuspend allocates b0b (implements FlowCollector) -> b0b.emit calls Sink.loadUrl.
+        let mut fragment = class("app.WebPageFragment", None, vec![("start", vec![], vec![])]);
+        allocate(&mut fragment, 0, "f0b");
+
+        let mut iq9 = class("iq9", None, vec![]);
+        iq9.interfaces = vec![
+            "Lkotlin/jvm/internal/FunctionBase;".into(),
+            "Lkotlin/coroutines/jvm/internal/SuspendFunction;".into(),
+        ];
+
+        let mut f0b = class("f0b", Some("iq9"), vec![("invokeSuspend", vec![], vec![])]);
+        f0b.interfaces = vec!["Lkotlin/jvm/functions/Function2;".into()];
+        f0b.methods[0].access_flags = 1;
+        allocate(&mut f0b, 0, "b0b");
+
+        let mut b0b = class(
+            "b0b",
+            None,
+            vec![("emit", vec![], vec!["app.Sink.loadUrl()V"])],
+        );
+        b0b.interfaces = vec!["Lkotlinx/coroutines/flow/FlowCollector;".into()];
+        b0b.methods[0].access_flags = 1;
+
+        let sink = class("app.Sink", None, vec![("loadUrl", vec![], vec![])]);
+
+        // Class extending minified SuspendLambda (`iq9`) with no direct interfaces still matches via superclass walk.
+        let mut g0b = class("g0b", Some("iq9"), vec![("invokeSuspend", vec![], vec![])]);
+        g0b.methods[0].access_flags = 1;
+        let mut g_creator = class("app.Host", None, vec![("launch", vec![], vec![])]);
+        allocate(&mut g_creator, 0, "g0b");
+
+        // An Activity implementing Function0 must NOT be misclassified as a callback carrier.
+        let mut act = class(
+            "app.MainActivity",
+            Some("android.app.Activity"),
+            vec![("invoke", vec![], vec![])],
+        );
+        act.interfaces = vec!["Lkotlin/jvm/functions/Function0;".into()];
+        act.methods[0].access_flags = 1;
+        let mut caller = class("app.Launcher", None, vec![("open", vec![], vec![])]);
+        allocate(&mut caller, 0, "app.MainActivity");
+
+        let classes = vec![fragment, iq9, f0b, b0b, sink, g0b, g_creator, act, caller];
+        let cancel = AtomicBool::new(false);
+        let cache = Cache::default();
+
+        let creators = graph_cached_catalog(
+            Catalog::new(&classes, &cancel).unwrap(),
+            "b0b.emit()V",
+            5,
+            Direction::Callers,
+            true,
+            &cancel,
+            &cache,
+        )
+        .unwrap();
+        let names: Vec<_> = creators.nodes.iter().map(|n| n.method.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "b0b.emit()V",
+                "f0b.invokeSuspend()V",
+                "app.WebPageFragment.start()V"
+            ]
+        );
+        assert_eq!(creators.edges.len(), 2);
+        assert!(creators.edges.iter().all(Edge::inferred_only));
+
+        // Both oracle and disk-indexed semantic_edges paths agree and record the exact markers.
+        let args = json!({"direction":"callers","projection":"call_sites","depth":5,"semantic_edges":true});
+        let oracle = run(&classes, "b0b.emit()V", args.clone());
+        let mut indexed = query_cached_catalog(
+            Catalog::new(&classes, &cancel).unwrap(),
+            "b0b.emit()V",
+            &args,
+            &cancel,
+            &cache,
+        )
+        .unwrap();
+        indexed.as_object_mut().unwrap().remove("invoke_index");
+        indexed
+            .as_object_mut()
+            .unwrap()
+            .remove("invoke_index_cached");
+        assert_eq!(oracle, indexed);
+        let markers: BTreeSet<&str> = oracle["call_sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["callback_class_marker"].as_str())
+            .collect();
+        assert_eq!(
+            markers,
+            BTreeSet::from(["kotlin_flow_collector", "kotlin_function_interface"])
+        );
+
+        // Multi-hop superclass walk (`g0b -> iq9 -> FunctionBase/SuspendFunction`) matches without direct interfaces.
+        let g_graph = graph_cached_catalog(
+            Catalog::new(&classes, &cancel).unwrap(),
+            "g0b.invokeSuspend()V",
+            2,
+            Direction::Callers,
+            true,
+            &cancel,
+            &cache,
+        )
+        .unwrap();
+        let g_names: Vec<_> = g_graph.nodes.iter().map(|n| n.method.as_str()).collect();
+        assert_eq!(g_names, vec!["g0b.invokeSuspend()V", "app.Host.launch()V"]);
+
+        // Android Activity is excluded from callback_class even when implementing Function0.
+        let act_graph = graph_cached_catalog(
+            Catalog::new(&classes, &cancel).unwrap(),
+            "app.MainActivity.invoke()V",
+            2,
+            Direction::Callers,
+            true,
+            &cancel,
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(act_graph.nodes.len(), 1);
     }
 }

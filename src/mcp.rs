@@ -816,30 +816,8 @@ fn project_request(
         return Ok(result);
     }
     if name == "get_manifest_components" {
-        let xml = engine
-            .read_resource_with_metadata("AndroidManifest.xml")?
-            .source;
-        let records =
-            crate::manifest_summary::query_resolved(&xml, args, engine.resource_table(), true)
-                .map_err(anyhow::Error::msg)?;
-        let mut result = feedback::component_page(records, args)?;
-        ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
+        let result = manifest_components(&mut engine, args, cancel)?;
         check_project_file(project)?;
-        result["format"] = json!("records");
-        result["offset_unit"] = json!("matching component records");
-        let resolved = crate::manifest_summary::resolved_xml(&xml, engine.resource_table())
-            .map_err(anyhow::Error::msg)?
-            .0;
-        result["coverage"] =
-            crate::manifest_summary::component_coverage(&resolved).map_err(anyhow::Error::msg)?;
-        feedback::route_hints(&mut result, &resolved, args, true, cancel)?;
-        result["coverage"]["excludes_non_exported"] = json!(false);
-        result["coverage"]["filters"] = component_filters(args);
-        result["coverage"]["matching_components"] = result["total"].clone();
-        result["coverage"]["page_complete"] = json!(result["next_offset"].is_null());
-        result["analysis"] = json!(
-            "Decoded manifest declarations; exported state and intent filters describe configuration, not runtime authorization or callback reachability."
-        );
         Ok(result)
     } else if name == "get_manifest_summary" {
         let xml = engine
@@ -1646,6 +1624,7 @@ fn dispatch_resolved(
         "search_kotlin_metadata" => discovery::metadata(engine,project,args,cancel),
         "export_package_source" => discovery::export_package(engine,project,args,cancel),
         "search_resource_xml" | "list_nav_deeplinks" | "find_layout_references" => xml_discovery::search(engine,project,name,args,cancel),
+        "get_manifest_components" => manifest_components(engine, args, cancel),
         "find_webview_chooser_flows" => chooser::search(engine,project,args,cancel),
         "get_class_source" => review::class_source(engine,args,cancel),
         "get_class_disassembly"=> {
@@ -1696,6 +1675,37 @@ fn dispatch_resolved(
         _=>bail!("Unknown tool: {name}"),
     }
 }
+fn manifest_components(
+    engine: &mut NativeEngine,
+    args: &Value,
+    cancel: &AtomicBool,
+) -> Result<Value> {
+    let xml = engine
+        .read_resource_with_metadata("AndroidManifest.xml")?
+        .source;
+    let records =
+        crate::manifest_summary::query_resolved(&xml, args, engine.resource_table(), true)
+            .map_err(anyhow::Error::msg)?;
+    let mut result = feedback::component_page(records, args)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
+    result["format"] = json!("records");
+    result["offset_unit"] = json!("matching component records");
+    let resolved = crate::manifest_summary::resolved_xml(&xml, engine.resource_table())
+        .map_err(anyhow::Error::msg)?
+        .0;
+    result["coverage"] =
+        crate::manifest_summary::component_coverage(&resolved).map_err(anyhow::Error::msg)?;
+    feedback::route_hints(&mut result, &resolved, args, true, cancel)?;
+    result["coverage"]["excludes_non_exported"] = json!(false);
+    result["coverage"]["filters"] = component_filters(args);
+    result["coverage"]["matching_components"] = result["total"].clone();
+    result["coverage"]["page_complete"] = json!(result["next_offset"].is_null());
+    result["analysis"] = json!(
+        "Decoded manifest declarations; exported state and intent filters describe configuration, not runtime authorization or callback reachability."
+    );
+    Ok(result)
+}
+
 fn metadata(
     class: &crate::native_dex::DexClass,
     _owner: &str,
@@ -5370,6 +5380,8 @@ pub(crate) fn plugin_query(
                 | "get_guard_summary"
                 | "find_annotation_usages"
                 | "find_network_stacks"
+                | "get_manifest_components"
+                | "list_nav_deeplinks"
         ),
         "PLUGIN_QUERY_DENIED: unsupported read-only tool {name}"
     );
@@ -5401,6 +5413,7 @@ pub(crate) fn plugin_query(
             args["limit"] = json!(40);
         }
     }
+    let args = feedback::aliases(name, &args)?;
     validate(name, &args)?;
     let mut engine = snapshot.engine.clone();
     let result = dispatch(&mut engine, &snapshot.project, name, &args, cancel)?;

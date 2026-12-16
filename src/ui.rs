@@ -57,7 +57,8 @@ enum Event {
     Dialog(u64, u64, DialogResult),
     CallGraph(
         u64,
-        NativeEngine,
+        u64,
+        Option<NativeEngine>,
         Result<
             (
                 rdx::call_graph::CallGraph,
@@ -566,6 +567,7 @@ pub struct App {
     source_cancel: Option<Arc<AtomicBool>>,
     usages: UsagesWindow,
     call_graph: crate::call_graph_window::CallGraphWindow,
+    call_graph_id: u64,
     usages_cancel: Option<Arc<AtomicBool>>,
     usage_index: Option<rdx::usage_index::UsageIndexHandle>,
     usages_id: u64,
@@ -644,6 +646,8 @@ pub struct App {
     screenshot: crate::screenshot::RegionCapture,
     /// Pairs a remapped Ctrl/Cmd+primary press with its release (see `raw_input_hook`).
     screenshot_remapped_primary: bool,
+    memory_bytes: Option<u64>,
+    memory_sampled_at: std::time::Instant,
 }
 
 impl App {
@@ -722,6 +726,7 @@ impl App {
             source_cancel: None,
             usages,
             call_graph: crate::call_graph_window::CallGraphWindow::default(),
+            call_graph_id: 0,
             usages_cancel: None,
             usage_index: None,
             usages_id: 0,
@@ -798,6 +803,8 @@ impl App {
             diagnostics: settings_error.into_iter().collect(),
             screenshot: crate::screenshot::RegionCapture::Idle,
             screenshot_remapped_primary: false,
+            memory_bytes: process_memory_bytes(),
+            memory_sampled_at: std::time::Instant::now(),
         }
     }
     fn start_mcp(&mut self) {
@@ -938,6 +945,7 @@ impl App {
             cancel.store(true, Ordering::Relaxed);
         }
         self.call_graph = crate::call_graph_window::CallGraphWindow::default();
+        self.call_graph_id = self.call_graph_id.wrapping_add(1);
         self.generation += 1;
         self.search_continuation = None;
         self.application_icon = None;
@@ -1222,20 +1230,23 @@ impl App {
             note: None,
         })
     }
-    fn build_call_graph(
-        &mut self,
-        class: String,
-        offset: usize,
-        hash: String,
-        ctx: &egui::Context,
-    ) {
+    fn build_call_graph(&mut self, origin: crate::call_graph_window::Origin, ctx: &egui::Context) {
         self.call_graph.visible = true;
-        let Some(mut engine) = self.engine.take() else {
+        if let Some(cancel) = self.call_graph.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let (mut worker_engine, return_engine) = if let Some(snapshot) = &self.shared_project {
+            (snapshot.engine().clone(), false)
+        } else if let Some(engine) = self.engine.take() {
+            self.busy = true;
+            (engine, true)
+        } else {
             self.call_graph.status = "Wait for the current engine operation, then retry.".into();
             return;
         };
-        self.busy = true;
-        self.call_graph.origin = Some((class.clone(), offset, hash.clone()));
+        self.call_graph_id = self.call_graph_id.wrapping_add(1);
+        let id = self.call_graph_id;
+        self.call_graph.origin = Some(origin.clone());
         self.call_graph.set_graph(None, None);
         self.call_graph.status = "Building call graph…".into();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1249,19 +1260,28 @@ impl App {
             self.call_graph.lambda_creators_requested(),
         );
         thread::spawn(move || {
-            let result = engine
-                .call_graph_at(
-                    &class,
+            let graph = match &origin {
+                crate::call_graph_window::Origin::Location {
+                    class,
                     offset,
-                    &hash,
+                    hash,
+                } => worker_engine.call_graph_at(
+                    class,
+                    *offset,
+                    hash,
                     depth,
                     direction,
                     lambda_creators,
                     &cancel,
-                )
+                ),
+                crate::call_graph_window::Origin::Method(method_id) => worker_engine
+                    .call_graph_for_method(method_id, depth, direction, lambda_creators, &cancel),
+            };
+            let result = graph
                 .map_err(|e| format!("{e:#}"))
-                .map(|graph| (graph, engine.component_exposure().ok()));
-            let _ = tx.send(Event::CallGraph(generation, engine, result));
+                .map(|graph| (graph, worker_engine.component_exposure().ok()));
+            let returned = return_engine.then_some(worker_engine);
+            let _ = tx.send(Event::CallGraph(generation, id, returned, result));
             ctx.request_repaint();
             ctx.request_repaint_of(crate::call_graph_window::CallGraphWindow::viewport_id());
         });
@@ -3022,9 +3042,16 @@ impl App {
                         Err(error) => self.error(format!("Export failed: {error}")),
                     }
                 }
-                Event::CallGraph(generation, engine, result) if generation == self.generation => {
-                    self.engine = Some(engine);
-                    self.busy = false;
+                Event::CallGraph(generation, id, engine, result)
+                    if generation == self.generation =>
+                {
+                    if let Some(engine) = engine {
+                        self.engine = Some(engine);
+                        self.busy = false;
+                    }
+                    if id != self.call_graph_id {
+                        continue;
+                    }
                     self.call_graph.cancel = None;
                     match result {
                         Ok((graph, exposure)) => {
@@ -4053,12 +4080,90 @@ fn draw_tree(
     }
 }
 
-/// Keep the current status, class view controls and screenshot tip on one row.
+const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
+const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn process_memory_bytes() -> Option<u64> {
+    let pid = std::process::id() as i32;
+    let mut usage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let res = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V2,
+            (&mut usage as *mut libc::rusage_info_v2).cast(),
+        )
+    };
+    if res == 0 && usage.ri_phys_footprint > 0 {
+        return Some(usage.ri_phys_footprint);
+    }
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as i32;
+    let result = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&mut info as *mut libc::proc_taskinfo).cast(),
+            size,
+        )
+    };
+    (result == size).then_some(info.pti_resident_size)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_memory_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    let resident_pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    resident_pages.checked_mul(page_size)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn process_memory_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut counters: ProcessMemoryCounters = unsafe { std::mem::zeroed() };
+    counters.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    (ok != 0).then_some(counters.working_set_size as u64)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+pub(crate) fn process_memory_bytes() -> Option<u64> {
+    None
+}
+
+pub(crate) fn format_memory_usage(bytes: u64) -> String {
+    format!("usage: {:.2} GB", bytes as f64 / BYTES_PER_GB)
+}
+
+/// Keep the current status, class view controls, memory usage and screenshot tip on one row.
 pub(crate) fn status_row(
     ui: &mut egui::Ui,
     status: &str,
     busy: bool,
     asset_busy: bool,
+    memory_bytes: Option<u64>,
     class_tabs: impl FnOnce(&mut egui::Ui),
 ) {
     ui.horizontal(|ui| {
@@ -4070,7 +4175,8 @@ pub(crate) fn status_row(
         }
         // Give the controls priority over long paths and diagnostic messages.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.available_width() >= 460.0 {
+            let show_tip = ui.available_width() >= 560.0;
+            if show_tip {
                 ui.label(
                     egui::RichText::new(crate::screenshot::gesture_tip())
                         .small()
@@ -4078,6 +4184,26 @@ pub(crate) fn status_row(
                 );
                 crate::icons::small(ui, crate::icons::Icon::Tip);
                 ui.label(egui::RichText::new("Tip:").small().weak());
+            }
+            if let Some(bytes) = memory_bytes
+                && ui.available_width() >= 280.0
+            {
+                if show_tip {
+                    ui.separator();
+                }
+                let gb = bytes as f64 / BYTES_PER_GB;
+                let mb = bytes as f64 / BYTES_PER_MB;
+                let tooltip = format!("RDX memory usage: {gb:.2} GB ({mb:.0} MB)");
+                ui.label(
+                    egui::RichText::new(format_memory_usage(bytes))
+                        .small()
+                        .weak(),
+                )
+                .on_hover_text(&tooltip);
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
+                crate::icons::paint(ui, rect, crate::icons::Icon::Memory);
+                response.on_hover_text(tooltip);
             }
             class_tabs(ui);
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -4120,6 +4246,13 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.render_recovery.update(ctx);
+        if self.memory_sampled_at.elapsed() >= std::time::Duration::from_secs(1) {
+            self.memory_bytes = process_memory_bytes();
+            self.memory_sampled_at = std::time::Instant::now();
+        }
+        if ctx.input(|i| i.focused) {
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        }
         self.events(ctx);
         if self.mcp_auto_start && self.project.is_some() && !self.loading_project {
             self.mcp_auto_start = false;
@@ -4494,6 +4627,7 @@ impl eframe::App for App {
                 &self.status,
                 self.busy && !self.loading_project,
                 self.asset_busy,
+                self.memory_bytes,
                 |ui| {
                     if let Some(tab) = self.tabs.get_mut(self.selected)
                         && !tab.loading_navigation
@@ -4852,7 +4986,14 @@ impl eframe::App for App {
             self.open_manifest_summary(index, ctx);
         }
         if let Some((class, offset, hash)) = graph_request {
-            self.build_call_graph(class, offset, hash, ctx);
+            self.build_call_graph(
+                crate::call_graph_window::Origin::Location {
+                    class,
+                    offset,
+                    hash,
+                },
+                ctx,
+            );
         }
         if let Some((class, offset, hash, mode)) = usage_request {
             self.find_usages(class, offset, hash, mode, ctx);
@@ -4904,12 +5045,16 @@ impl eframe::App for App {
             self.open_search_hit(hit, ctx);
             self.status = location;
         }
-        let (method, rebuild) = self.call_graph.show(ctx);
-        if let Some(method) = method {
+        let graph_actions = self.call_graph.show(ctx);
+        if let Some(method) = graph_actions.open_method {
             self.navigate_graph_method(method, ctx);
         }
-        if rebuild && let Some((class, offset, hash)) = self.call_graph.origin.clone() {
-            self.build_call_graph(class, offset, hash, ctx);
+        if let Some(method) = graph_actions.reroot_method {
+            self.build_call_graph(crate::call_graph_window::Origin::Method(method), ctx);
+        } else if graph_actions.rebuild
+            && let Some(origin) = self.call_graph.origin.clone()
+        {
+            self.build_call_graph(origin, ctx);
         }
         self.persist_preferences(ctx);
         if let Some(target) = export {
@@ -5492,6 +5637,7 @@ mod settings_tests {
             source_cancel: None,
             usages: UsagesWindow::default(),
             call_graph: crate::call_graph_window::CallGraphWindow::default(),
+            call_graph_id: 0,
             usages_cancel: None,
             usage_index: None,
             usages_id: 0,
@@ -5564,6 +5710,8 @@ mod settings_tests {
             diagnostics: Vec::new(),
             screenshot: crate::screenshot::RegionCapture::Idle,
             screenshot_remapped_primary: false,
+            memory_bytes: None,
+            memory_sampled_at: std::time::Instant::now(),
         }
     }
 
@@ -8173,5 +8321,14 @@ mod settings_tests {
                 "late hit stole focus after analysis navigation"
             );
         }
+    }
+
+    #[test]
+    fn memory_usage_formats_in_gb_and_reads_current_process() {
+        assert_eq!(format_memory_usage(0), "usage: 0.00 GB");
+        assert_eq!(format_memory_usage(512 * 1024 * 1024), "usage: 0.50 GB");
+        assert_eq!(format_memory_usage(1536 * 1024 * 1024), "usage: 1.50 GB");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(process_memory_bytes().is_some_and(|bytes| bytes > 0));
     }
 }

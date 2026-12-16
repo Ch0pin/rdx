@@ -611,9 +611,16 @@ mod tests {
             };
             ctx.run(input, |ctx| {
                 egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-                    crate::ui::status_row(ui, &"Long status ".repeat(100), false, false, |ui| {
-                        doc.show_class_tabs(ui, &project, name, &code.source_hash);
-                    });
+                    crate::ui::status_row(
+                        ui,
+                        &"Long status ".repeat(100),
+                        false,
+                        false,
+                        Some(512 * 1024 * 1024),
+                        |ui| {
+                            doc.show_class_tabs(ui, &project, name, &code.source_hash);
+                        },
+                    );
                 });
                 egui::CentralPanel::default().show(ctx, |ui| {
                     if !doc.show_bytecode(
@@ -655,9 +662,13 @@ mod tests {
         let tabs = locate(&initial, "Bytecode").unwrap();
         assert!(tabs.y > 520., "subtabs should sit below the editor");
         let java = locate(&initial, "Java").unwrap();
+        let memory = locate(&initial, "usage: 0.50 GB").unwrap();
         let tip = locate(&initial, crate::screenshot::gesture_tip()).unwrap();
-        assert!(java.x < tabs.x && tabs.x < tip.x);
-        assert!((tabs.y - tip.y).abs() <= 2.0, "tabs and tip share one row");
+        assert!(java.x < tabs.x && tabs.x < memory.x && memory.x < tip.x);
+        assert!(
+            (tabs.y - memory.y).abs() <= 2.0 && (tabs.y - tip.y).abs() <= 2.0,
+            "tabs, memory usage, and tip share one row"
+        );
         assert!(doc.document_body_rect().unwrap().bottom() < tabs.y);
         click(&mut doc, tabs);
         let deadline = Instant::now() + Duration::from_secs(5);

@@ -89,19 +89,39 @@ pub enum CodeTheme {
     SolarizedLight,
     AtomOneLight,
     QuietLight,
+    PaperLight,
+    Parchment,
+    FrostLight,
+    RoseDawn,
+    MeadowLight,
     OneDark,
     Dracula,
+    Midnight,
+    Obsidian,
+    NordicNight,
+    EspressoDark,
+    ForestNight,
 }
 impl CodeTheme {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 18] = [
         Self::Ocean,
         Self::Eighties,
         Self::SolarizedDark,
         Self::SolarizedLight,
         Self::AtomOneLight,
         Self::QuietLight,
+        Self::PaperLight,
+        Self::Parchment,
+        Self::FrostLight,
+        Self::RoseDawn,
+        Self::MeadowLight,
         Self::OneDark,
         Self::Dracula,
+        Self::Midnight,
+        Self::Obsidian,
+        Self::NordicNight,
+        Self::EspressoDark,
+        Self::ForestNight,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -111,14 +131,31 @@ impl CodeTheme {
             Self::SolarizedLight => "Solarized light",
             Self::AtomOneLight => "Atom One Light",
             Self::QuietLight => "Quiet Light",
+            Self::PaperLight => "Paper Light",
+            Self::Parchment => "Parchment",
+            Self::FrostLight => "Frost Light",
+            Self::RoseDawn => "Rose Dawn",
+            Self::MeadowLight => "Meadow Light",
             Self::OneDark => "One Dark",
             Self::Dracula => "Dracula",
+            Self::Midnight => "Midnight",
+            Self::Obsidian => "Obsidian",
+            Self::NordicNight => "Nordic Night",
+            Self::EspressoDark => "Espresso Dark",
+            Self::ForestNight => "Forest Night",
         }
     }
     pub fn is_light(self) -> bool {
         matches!(
             self,
-            Self::SolarizedLight | Self::AtomOneLight | Self::QuietLight
+            Self::SolarizedLight
+                | Self::AtomOneLight
+                | Self::QuietLight
+                | Self::PaperLight
+                | Self::Parchment
+                | Self::FrostLight
+                | Self::RoseDawn
+                | Self::MeadowLight
         )
     }
     pub fn preference_key(self) -> &'static str {
@@ -129,8 +166,18 @@ impl CodeTheme {
             Self::SolarizedLight => "solarized_light",
             Self::AtomOneLight => "atom-one-light",
             Self::QuietLight => "quiet-light",
+            Self::PaperLight => "paper-light",
+            Self::Parchment => "parchment",
+            Self::FrostLight => "frost-light",
+            Self::RoseDawn => "rose-dawn",
+            Self::MeadowLight => "meadow-light",
             Self::OneDark => "one-dark",
             Self::Dracula => "dracula",
+            Self::Midnight => "midnight",
+            Self::Obsidian => "obsidian",
+            Self::NordicNight => "nordic-night",
+            Self::EspressoDark => "espresso-dark",
+            Self::ForestNight => "forest-night",
         }
     }
     pub fn from_preference(key: &str) -> Option<Self> {
@@ -146,8 +193,18 @@ impl CodeTheme {
             Self::SolarizedLight => "Solarized (light)",
             Self::AtomOneLight => "Atom One Light",
             Self::QuietLight => "Quiet Light",
+            Self::PaperLight => "Paper Light",
+            Self::Parchment => "Parchment",
+            Self::FrostLight => "Frost Light",
+            Self::RoseDawn => "Rose Dawn",
+            Self::MeadowLight => "Meadow Light",
             Self::OneDark => "One Dark",
             Self::Dracula => "Dracula",
+            Self::Midnight => "Midnight",
+            Self::Obsidian => "Obsidian",
+            Self::NordicNight => "Nordic Night",
+            Self::EspressoDark => "Espresso Dark",
+            Self::ForestNight => "Forest Night",
         }
     }
 }
@@ -3850,19 +3907,55 @@ mod tests {
             };
             0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
         }
+        let mut seen_prefs = std::collections::HashSet::new();
+        let mut seen_labels = std::collections::HashSet::new();
+        let mut seen_keys = std::collections::HashSet::new();
         for theme in CodeTheme::ALL {
+            assert!(
+                seen_prefs.insert(theme.preference_key()),
+                "duplicate preference key: {}",
+                theme.preference_key()
+            );
+            assert!(
+                seen_labels.insert(theme.label()),
+                "duplicate theme label: {}",
+                theme.label()
+            );
+            assert!(
+                seen_keys.insert(theme.key()),
+                "duplicate theme key: {}",
+                theme.key()
+            );
             assert_eq!(
                 CodeTheme::from_preference(theme.preference_key()),
                 Some(theme)
             );
             assert!(super::themes().themes.contains_key(theme.key()));
         }
+        assert_eq!(
+            CodeTheme::ALL.into_iter().filter(|t| t.is_light()).count(),
+            8
+        );
+        assert_eq!(
+            CodeTheme::ALL.into_iter().filter(|t| !t.is_light()).count(),
+            10
+        );
         assert_eq!(CodeTheme::from_preference("missing"), None);
         for theme in [
             CodeTheme::AtomOneLight,
             CodeTheme::QuietLight,
+            CodeTheme::PaperLight,
+            CodeTheme::Parchment,
+            CodeTheme::FrostLight,
+            CodeTheme::RoseDawn,
+            CodeTheme::MeadowLight,
             CodeTheme::OneDark,
             CodeTheme::Dracula,
+            CodeTheme::Midnight,
+            CodeTheme::Obsidian,
+            CodeTheme::NordicNight,
+            CodeTheme::EspressoDark,
+            CodeTheme::ForestNight,
         ] {
             let palette = &super::themes().themes[theme.key()];
             let bg = luminance(palette.settings.background.unwrap());

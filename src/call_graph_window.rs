@@ -26,14 +26,34 @@ const ARC_RISE: f32 = 80.0;
 const SIDE_BOW: f32 = 56.0;
 /// Dash length of an inferred edge in unscaled units; the gap is six tenths of it.
 const DASH: f32 = 9.0;
-const LAMBDA_CREATORS_HINT: &str = "Callers graphs only. A method of a synthetic, anonymous or Lambda-named callback class, or of a class extending a Kotlin lambda or continuation base, gains an edge from every method that allocates that class, and the walk continues from those creators. A Runnable handed to a thread, executor or handler shows the method that built it this way. Dashed edges mark these links: the allocation is exact, the callback relationship is inferred. Invoke-custom lambdas, reflection and framework delivery stay out.";
+const LAMBDA_CREATORS_HINT: &str = "Callers graphs only. A method of a synthetic, anonymous or Lambda-named callback class, or of a class extending a Kotlin lambda/continuation base or implementing FlowCollector/Kotlin Function*/SuspendFunction/Continuation (including R8-minified classes), gains an edge from every method that allocates that class, and the walk continues from those creators. A Runnable or Flow collector handed to a thread, executor, handler or SharedFlow shows the method that built it this way. Dashed edges mark these links: the allocation is exact, the callback relationship is inferred. Invoke-custom lambdas, reflection and framework delivery stay out.";
+
+/// Where the current call graph was started from, so Rebuild / Direction / Lambda creators
+/// can rerun from either a source offset or a direct method ID (e.g. node context menu).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Location {
+        class: String,
+        offset: usize,
+        hash: String,
+    },
+    Method(String),
+}
+
+/// User actions emitted by one frame of the Call Graph window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Actions {
+    pub open_method: Option<String>,
+    pub rebuild: bool,
+    pub reroot_method: Option<String>,
+}
 
 pub struct CallGraphWindow {
     pub visible: bool,
     pub graph: Option<CallGraph>,
     pub exposure: Option<ExposureMap>,
     pub status: String,
-    pub origin: Option<(String, usize, String)>,
+    pub origin: Option<Origin>,
     pub cancel: Option<Arc<AtomicBool>>,
     pub depth: usize,
     /// Direction requested for the next build; a change rebuilds the graph at once.
@@ -44,6 +64,9 @@ pub struct CallGraphWindow {
     zoom: f32,
     /// Displacement of each node from its column/row slot, in unscaled units.
     offsets: Vec<Vec2>,
+    /// Scroll the canvas to center the target node on the next frame (set on new graphs
+    /// and when the user clicks "Center on target").
+    center_target: bool,
 }
 impl Default for CallGraphWindow {
     fn default() -> Self {
@@ -59,6 +82,7 @@ impl Default for CallGraphWindow {
             lambda_creators: false,
             zoom: 0.8,
             offsets: Vec::new(),
+            center_target: false,
         }
     }
 }
@@ -130,6 +154,28 @@ impl Reach {
             (Self::Undeclared, _) => visuals.weak_text_color(),
         }
     }
+}
+/// Distinct accent color for the root/target method of the call graph (never overlaps `Reach`).
+fn target_color(visuals: &egui::Visuals) -> Color32 {
+    if visuals.dark_mode {
+        Color32::from_rgb(192, 148, 255)
+    } else {
+        Color32::from_rgb(124, 58, 237)
+    }
+}
+/// Draw an outer highlight ring around the target method sphere so it stands out at a glance,
+/// even when component exposure tints the sphere's own rim.
+fn target_ring(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32, zoom: f32) {
+    let ring_radius = radius + 4.0 * zoom;
+    let width = (2.8 * zoom).clamp(1.6, 3.2);
+    let segments = 64;
+    let points: Vec<Pos2> = (0..segments)
+        .map(|i| {
+            let angle = i as f32 / segments as f32 * std::f32::consts::TAU;
+            center + Vec2::new(angle.cos(), angle.sin()) * ring_radius
+        })
+        .collect();
+    painter.add(egui::Shape::closed_line(points, Stroke::new(width, color)));
 }
 /// Reach of a component node with the manifest lines behind it; plain methods have none.
 fn reach(exposure: Option<&ExposureMap>, node: &Node) -> Option<(Reach, String)> {
@@ -289,15 +335,16 @@ impl CallGraphWindow {
     /// Replaces the graph and its manifest context, dropping any manual node placement.
     pub fn set_graph(&mut self, graph: Option<CallGraph>, exposure: Option<ExposureMap>) {
         self.offsets = vec![Vec2::ZERO; graph.as_ref().map_or(0, |g| g.nodes.len())];
+        self.center_target = graph.as_ref().is_some_and(|g| !g.nodes.is_empty());
         self.graph = graph;
         self.exposure = exposure;
     }
-    pub fn show(&mut self, ctx: &egui::Context) -> (Option<String>, bool) {
+    pub fn show(&mut self, ctx: &egui::Context) -> Actions {
         if !self.visible {
             if let Some(cancel) = &self.cancel {
                 cancel.store(true, Ordering::Relaxed);
             }
-            return (None, false);
+            return Actions::default();
         }
         ctx.show_viewport_immediate(
             Self::viewport_id(),
@@ -308,17 +355,16 @@ impl CallGraphWindow {
             |ctx, _| self.show_contents(ctx),
         )
     }
-    fn show_contents(&mut self, ctx: &egui::Context) -> (Option<String>, bool) {
+    fn show_contents(&mut self, ctx: &egui::Context) -> Actions {
         if ctx.input(|input| input.viewport().close_requested()) {
             self.visible = false;
             if let Some(cancel) = &self.cancel {
                 cancel.store(true, Ordering::Relaxed);
             }
             ctx.request_repaint_of(egui::ViewportId::ROOT);
-            return (None, false);
+            return Actions::default();
         }
-        let mut selected = None;
-        let mut rebuild = false;
+        let mut actions = Actions::default();
         let mut fit = false;
         let Self {
             graph,
@@ -330,6 +376,7 @@ impl CallGraphWindow {
             lambda_creators,
             cancel,
             status,
+            center_target,
             ..
         } = self;
         if let Some(graph) = graph
@@ -348,7 +395,7 @@ impl CallGraphWindow {
                             .on_hover_text(option.description())
                             .changed()
                         {
-                            rebuild = true;
+                            actions.rebuild = true;
                         }
                     }
                 });
@@ -360,7 +407,7 @@ impl CallGraphWindow {
                             .on_hover_text(LAMBDA_CREATORS_HINT)
                             .changed()
                         {
-                            rebuild = true;
+                            actions.rebuild = true;
                         }
                     },
                 );
@@ -373,6 +420,13 @@ impl CallGraphWindow {
                 fit = ui
                     .add_enabled(graph.is_some(), egui::Button::new("Fit graph"))
                     .clicked();
+                if ui
+                    .add_enabled(graph.is_some(), egui::Button::new("Center on target"))
+                    .on_hover_text("Scroll the canvas to center the highlighted target method")
+                    .clicked()
+                {
+                    *center_target = true;
+                }
                 let moved = offsets.iter().any(|offset| *offset != Vec2::ZERO);
                 if ui
                     .add_enabled(moved, egui::Button::new("Reset layout"))
@@ -385,7 +439,7 @@ impl CallGraphWindow {
                     .add_enabled(cancel.is_none(), egui::Button::new("Rebuild"))
                     .clicked()
                 {
-                    rebuild = true;
+                    actions.rebuild = true;
                 }
                 if let Some(cancel) = cancel {
                     ui.spinner();
@@ -408,6 +462,9 @@ impl CallGraphWindow {
                     ui.colored_label(reach.color(ui.visuals()), reach.label())
                         .on_hover_text(reach.description());
                 }
+                ui.separator();
+                ui.colored_label(target_color(ui.visuals()), "Target method")
+                    .on_hover_text("The method this call graph was built around.");
             });
             ui.label(status.as_str());
             let Some(graph) = graph else { return };
@@ -426,7 +483,7 @@ impl CallGraphWindow {
                     ui.label("Calls through these declarations may dispatch to this override. They are not proven runtime callers.");
                     for target in &graph.dispatch_targets {
                         if ui.link(target).clicked() {
-                            selected = Some(target.clone());
+                            actions.open_method = Some(target.clone());
                         }
                     }
                     if graph.dispatch_targets_truncated {
@@ -461,7 +518,7 @@ impl CallGraphWindow {
                 Direction::Callees => "highlighted edges lead to components",
                 Direction::Both => "highlighted edges connect components",
             };
-            ui.label(format!("All discovered calls shown · {highlight} · drag a node to move it · drag the canvas to pan"));
+            ui.label(format!("All discovered calls shown · {highlight} · drag a node to move it · right-click a node for actions"));
             // Callers sit left of the root and callees right of it, so every arrow reads
             // left to right.
             let columns = graph.columns();
@@ -485,13 +542,22 @@ impl CallGraphWindow {
             let extent = positions
                 .iter()
                 .fold(Vec2::new(COLUMN, ROW), |extent, p| extent.max(*p + CARD));
+            let available = ui.available_size();
             if fit {
-                let available = ui.available_size();
                 *zoom = (available.x / extent.x)
                     .min(available.y / extent.y)
                     .clamp(0.01, 2.0);
             }
-            egui::ScrollArea::both().show(ui, |ui| {
+            let mut scroll = egui::ScrollArea::both();
+            if *center_target && !positions.is_empty() {
+                let z = *zoom;
+                let target_center = (positions[0] + Vec2::new(CARD.x * 0.5, SPHERE_DROP)) * z;
+                let max_scroll = (extent * z - available).max(Vec2::ZERO);
+                let scroll_pos = (target_center - available * 0.5).clamp(Vec2::ZERO, max_scroll);
+                scroll = scroll.scroll_offset(scroll_pos);
+                *center_target = false;
+            }
+            scroll.show(ui, |ui| {
                 let z = *zoom;
                 let dark = ui.visuals().dark_mode;
                 let (area, _) = ui.allocate_exact_size(extent * z, Sense::hover());
@@ -519,11 +585,13 @@ impl CallGraphWindow {
                         z,
                     );
                 }
+                let target_accent = target_color(ui.visuals());
                 for (i, node) in graph.nodes.iter().enumerate() {
                     let rect = rects[i];
                     if !ui.clip_rect().intersects(rect) {
                         continue;
                     }
+                    let is_target = i == 0;
                     let center = centers[i];
                     let tint = reaches[i]
                         .as_ref()
@@ -532,10 +600,22 @@ impl CallGraphWindow {
                         tint
                     } else if let Some(reach) = Reach::from_mask(node_mask[i]) {
                         reach.color(ui.visuals())
+                    } else if is_target {
+                        target_accent
                     } else {
                         ui.visuals().weak_text_color()
                     };
+                    if is_target {
+                        ui.painter().circle_filled(
+                            center,
+                            (RADIUS + 7.5) * z,
+                            target_accent.gamma_multiply(if dark { 0.20 } else { 0.14 }),
+                        );
+                    }
                     sphere(ui.painter(), center, RADIUS * z, rim, dark);
+                    if is_target {
+                        target_ring(ui.painter(), center, RADIUS * z, target_accent, z);
+                    }
                     let before = node.method.split('(').next().unwrap_or(&node.method);
                     let (owner, method) = before.rsplit_once('.').unwrap_or(("", before));
                     let short_owner = owner.rsplit('.').next().unwrap_or(owner);
@@ -563,9 +643,16 @@ impl CallGraphWindow {
                         egui::Align2::CENTER_CENTER,
                         abbreviate(short_owner, 32),
                         egui::FontId::proportional(11.0 * z),
-                        tint,
+                        if is_target && reaches[i].is_none() {
+                            target_accent
+                        } else {
+                            tint
+                        },
                     );
                     let mut hover = node.method.clone();
+                    if is_target {
+                        hover.push_str("\nTarget method");
+                    }
                     if let Some((reach, detail)) = &reaches[i] {
                         hover.push_str(&format!("\n{}\nManifest: {detail}", reach.label()));
                     } else {
@@ -589,8 +676,31 @@ impl CallGraphWindow {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                     }
                     if response.clicked() && node.available {
-                        selected = Some(node.method.clone());
+                        actions.open_method = Some(node.method.clone());
                     }
+                    response.context_menu(|ui| {
+                        if ui
+                            .add_enabled(node.available, egui::Button::new("Open in editor"))
+                            .clicked()
+                        {
+                            actions.open_method = Some(node.method.clone());
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(
+                                cancel.is_none(),
+                                egui::Button::new("Build call graph from here"),
+                            )
+                            .clicked()
+                        {
+                            actions.reroot_method = Some(node.method.clone());
+                            ui.close_menu();
+                        }
+                        if ui.button("Copy method signature").clicked() {
+                            ui.ctx().copy_text(node.method.clone());
+                            ui.close_menu();
+                        }
+                    });
                 }
             });
         });
@@ -599,13 +709,13 @@ impl CallGraphWindow {
         {
             cancel.store(true, Ordering::Relaxed);
         }
-        if selected.is_some() || rebuild {
+        if actions.open_method.is_some() || actions.rebuild || actions.reroot_method.is_some() {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
-        if selected.is_some() {
+        if actions.open_method.is_some() {
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
         }
-        (selected, rebuild)
+        actions
     }
 }
 
@@ -688,11 +798,7 @@ mod tests {
             })
             .unwrap_or_else(|| panic!("text {text:?} rendered"))
     }
-    fn click(
-        ctx: &egui::Context,
-        window: &mut CallGraphWindow,
-        pos: Pos2,
-    ) -> (Option<String>, bool) {
+    fn click(ctx: &egui::Context, window: &mut CallGraphWindow, pos: Pos2) -> Actions {
         let button = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -709,7 +815,7 @@ mod tests {
                 window.show_contents(ctx);
             },
         );
-        let mut result = (None, false);
+        let mut result = Actions::default();
         let _ = ctx.run(frame(vec![button(false)]), |ctx| {
             result = window.show_contents(ctx);
         });
@@ -746,7 +852,7 @@ mod tests {
             .events
             .push(egui::ViewportEvent::Close);
         let _ = ctx.run(input, |ctx| {
-            assert_eq!(window.show_contents(ctx), (None, false));
+            assert_eq!(window.show_contents(ctx), Actions::default());
         });
         assert!(!window.visible);
         assert!(cancel.load(Ordering::Relaxed));
@@ -897,15 +1003,15 @@ mod tests {
             egui::Shape::Text(shape) if shape.galley.text().starts_with("Incoming static calls")
         )));
         // Choosing another direction asks for a rebuild, except while a build is running.
-        let (selected, rebuild) = click(&ctx, &mut window, text_rect(&output, "Callees").center());
-        assert_eq!((selected, rebuild), (None, true));
+        let actions = click(&ctx, &mut window, text_rect(&output, "Callees").center());
+        assert_eq!((actions.open_method, actions.rebuild), (None, true));
         assert_eq!(window.direction, Direction::Callees);
         window.cancel = Some(Arc::new(AtomicBool::new(false)));
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             window.show_contents(ctx);
         });
-        let (_, rebuild) = click(&ctx, &mut window, text_rect(&output, "Both").center());
-        assert!(!rebuild);
+        let actions = click(&ctx, &mut window, text_rect(&output, "Both").center());
+        assert!(!actions.rebuild);
         assert_eq!(window.direction, Direction::Callees);
     }
     #[test]
@@ -1099,12 +1205,12 @@ mod tests {
             egui::Shape::Text(shape) if shape.galley.text().starts_with("Dashed edges")
         )));
         // The checkbox records the choice and asks for a rebuild.
-        let (selected, rebuild) = click(
+        let actions = click(
             &ctx,
             &mut window,
             text_rect(&output, "Lambda creators").center(),
         );
-        assert_eq!((selected, rebuild), (None, true));
+        assert_eq!((actions.open_method, actions.rebuild), (None, true));
         assert!(window.lambda_creators);
         assert!(window.lambda_creators_requested());
         // Other directions build declared calls alone and keep the box disabled.
@@ -1113,12 +1219,12 @@ mod tests {
         let output = ctx.run(input(), |ctx| {
             window.show_contents(ctx);
         });
-        let (_, rebuild) = click(
+        let actions = click(
             &ctx,
             &mut window,
             text_rect(&output, "Lambda creators").center(),
         );
-        assert!(!rebuild);
+        assert!(!actions.rebuild);
         assert!(window.lambda_creators);
         // A running build disables it as well.
         window.direction = Direction::Callers;
@@ -1126,12 +1232,12 @@ mod tests {
         let output = ctx.run(input(), |ctx| {
             window.show_contents(ctx);
         });
-        let (_, rebuild) = click(
+        let actions = click(
             &ctx,
             &mut window,
             text_rect(&output, "Lambda creators").center(),
         );
-        assert!(!rebuild);
+        assert!(!actions.rebuild);
         assert!(window.lambda_creators);
     }
     #[test]
@@ -1180,14 +1286,14 @@ mod tests {
             pressed: false,
             modifiers: egui::Modifiers::default(),
         };
-        let (selected, _) = {
-            let mut result = (None, false);
+        let actions = {
+            let mut result = Actions::default();
             let _ = ctx.run(frame(vec![release]), |ctx| {
                 result = window.show_contents(ctx);
             });
             result
         };
-        assert_eq!(selected, None, "a drag is not a click");
+        assert_eq!(actions.open_method, None, "a drag is not a click");
         let moved = window.offsets[0];
         assert!(moved.x > 0.0 && moved.y > 0.0, "root node moved: {moved:?}");
         assert_eq!(window.offsets[1], Vec2::ZERO);
@@ -1224,5 +1330,192 @@ mod tests {
         assert!(window.offsets.iter().all(|offset| *offset == Vec2::ZERO));
         window.set_graph(None, None);
         assert!(window.offsets.is_empty());
+    }
+    #[test]
+    fn target_method_is_highlighted_with_a_distinct_ring_in_both_themes() {
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            let accent = target_color(&ctx.style().visuals);
+            for reach in Reach::ALL {
+                assert_ne!(
+                    accent,
+                    reach.color(&ctx.style().visuals),
+                    "target highlight must not overlap component reach color {reach:?}"
+                );
+            }
+            let graph = CallGraph {
+                nodes: vec![
+                    Node {
+                        method: "app.WebViewManager.initWebView()V".into(),
+                        depth: 0,
+                        component: None,
+                        available: true,
+                    },
+                    Node {
+                        method: "app.WebViewManager.onResume()V".into(),
+                        depth: 1,
+                        component: None,
+                        available: true,
+                    },
+                ],
+                edges: vec![Edge {
+                    from: 1,
+                    to: 0,
+                    sites: 1,
+                    inferred: 0,
+                }],
+                truncated: false,
+                dispatch_targets: vec![],
+                dispatch_targets_truncated: false,
+                direction: Direction::Callers,
+            };
+            let mut window = CallGraphWindow {
+                visible: true,
+                ..Default::default()
+            };
+            window.set_graph(Some(graph), None);
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                window.show_contents(ctx);
+            });
+            let centers = spheres(&output);
+            assert_eq!(centers.len(), 2);
+            let target_center = centers[1];
+            let rings: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Path(path)
+                        if path.closed
+                            && path.points.len() == 64
+                            && path.stroke.color == egui::epaint::ColorMode::Solid(accent) =>
+                    {
+                        Some(path)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rings.len(), 1, "only the target node gets the target ring");
+            let avg = rings[0]
+                .points
+                .iter()
+                .fold(Vec2::ZERO, |sum, p| sum + p.to_vec2())
+                / rings[0].points.len() as f32;
+            assert!(
+                (avg.to_pos2() - target_center).length() < 1.0,
+                "target ring must center on the target node"
+            );
+            let target_rims = output
+                .shapes
+                .iter()
+                .filter(|clipped| {
+                    matches!(
+                        &clipped.shape,
+                        egui::Shape::Circle(circle)
+                            if circle.radius > 40.0
+                                && circle.stroke.width > 0.0
+                                && circle.stroke.color == accent
+                    )
+                })
+                .count();
+            assert_eq!(target_rims, 1);
+            assert!(output.shapes.iter().any(|clipped| matches!(
+                &clipped.shape,
+                egui::Shape::Text(shape) if shape.galley.text() == "Target method"
+            )));
+        }
+    }
+
+    #[test]
+    fn wide_callers_graph_auto_centers_on_target_and_context_menu_reroots() {
+        // 8-hop callers chain exceeds the 800px viewport width; root sits in the rightmost column.
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        for depth in 0..8 {
+            nodes.push(Node {
+                method: format!("app.Chain.m{depth}()V"),
+                depth,
+                component: None,
+                available: true,
+            });
+            if depth > 0 {
+                edges.push(Edge {
+                    from: depth,
+                    to: depth - 1,
+                    sites: 1,
+                    inferred: 0,
+                });
+            }
+        }
+        let graph = CallGraph {
+            nodes,
+            edges,
+            truncated: false,
+            dispatch_targets: vec![],
+            dispatch_targets_truncated: false,
+            direction: Direction::Callers,
+        };
+        let ctx = egui::Context::default();
+        let mut window = CallGraphWindow {
+            visible: true,
+            ..Default::default()
+        };
+        window.set_graph(Some(graph), None);
+        assert!(window.center_target);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0));
+        let frame = |window: &mut CallGraphWindow, events| {
+            let mut actions = Actions::default();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| actions = window.show_contents(ctx),
+            );
+            (actions, output)
+        };
+        let (_, output) = frame(&mut window, vec![]);
+        assert!(!window.center_target);
+        // Target method `m0` must be visible inside the viewport after auto-centering.
+        let m0_rect = text_rect(&output, "m0");
+        assert!(
+            screen.contains(m0_rect.center()),
+            "target node should be scrolled into view: {m0_rect:?}"
+        );
+        // Right-clicking visible neighbor `m1` opens the context menu and lets us re-root on it.
+        let m1_pos = text_rect(&output, "m1").center();
+        let rbutton = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = frame(
+            &mut window,
+            vec![egui::Event::PointerMoved(m1_pos), rbutton(m1_pos, true)],
+        );
+        let _ = frame(&mut window, vec![rbutton(m1_pos, false)]);
+        let (_, menu_out) = frame(&mut window, vec![]);
+        let reroot_pos = text_rect(&menu_out, "Build call graph from here").center();
+        let lbutton = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = frame(
+            &mut window,
+            vec![
+                egui::Event::PointerMoved(reroot_pos),
+                lbutton(reroot_pos, true),
+            ],
+        );
+        let (actions, _) = frame(&mut window, vec![lbutton(reroot_pos, false)]);
+        assert_eq!(actions.reroot_method.as_deref(), Some("app.Chain.m1()V"));
     }
 }

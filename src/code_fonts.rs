@@ -8,14 +8,34 @@ pub enum CodeFont {
     JetBrainsMono,
     FiraCode,
     SourceCodePro,
+    IbmPlexMono,
+    CascadiaMono,
+    Hack,
+    IntelOneMono,
+    GeistMono,
+    RobotoMono,
+    Inconsolata,
+    VictorMono,
+    SpaceMono,
+    DmMono,
 }
 
 impl CodeFont {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 14] = [
         Self::Default,
         Self::JetBrainsMono,
         Self::FiraCode,
         Self::SourceCodePro,
+        Self::IbmPlexMono,
+        Self::CascadiaMono,
+        Self::Hack,
+        Self::IntelOneMono,
+        Self::GeistMono,
+        Self::RobotoMono,
+        Self::Inconsolata,
+        Self::VictorMono,
+        Self::SpaceMono,
+        Self::DmMono,
     ];
 
     pub fn label(self) -> &'static str {
@@ -24,6 +44,16 @@ impl CodeFont {
             Self::JetBrainsMono => "JetBrains Mono",
             Self::FiraCode => "Fira Code",
             Self::SourceCodePro => "Source Code Pro",
+            Self::IbmPlexMono => "IBM Plex Mono",
+            Self::CascadiaMono => "Cascadia Mono",
+            Self::Hack => "Hack",
+            Self::IntelOneMono => "Intel One Mono",
+            Self::GeistMono => "Geist Mono",
+            Self::RobotoMono => "Roboto Mono",
+            Self::Inconsolata => "Inconsolata",
+            Self::VictorMono => "Victor Mono",
+            Self::SpaceMono => "Space Mono",
+            Self::DmMono => "DM Mono",
         }
     }
 
@@ -33,6 +63,16 @@ impl CodeFont {
             Self::JetBrainsMono => "jetbrains-mono",
             Self::FiraCode => "fira-code",
             Self::SourceCodePro => "source-code-pro",
+            Self::IbmPlexMono => "ibm-plex-mono",
+            Self::CascadiaMono => "cascadia-mono",
+            Self::Hack => "hack",
+            Self::IntelOneMono => "intel-one-mono",
+            Self::GeistMono => "geist-mono",
+            Self::RobotoMono => "roboto-mono",
+            Self::Inconsolata => "inconsolata",
+            Self::VictorMono => "victor-mono",
+            Self::SpaceMono => "space-mono",
+            Self::DmMono => "dm-mono",
         }
     }
 
@@ -57,7 +97,7 @@ impl CodeFont {
 fn definitions() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let fallback = fonts.families[&FontFamily::Monospace].clone();
-    let bundled: [(CodeFont, &'static [u8]); 3] = [
+    let bundled: [(CodeFont, &'static [u8]); 13] = [
         (
             CodeFont::JetBrainsMono,
             include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
@@ -69,6 +109,46 @@ fn definitions() -> FontDefinitions {
         (
             CodeFont::SourceCodePro,
             include_bytes!("../assets/fonts/SourceCodePro-Regular.ttf"),
+        ),
+        (
+            CodeFont::IbmPlexMono,
+            include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"),
+        ),
+        (
+            CodeFont::CascadiaMono,
+            include_bytes!("../assets/fonts/CascadiaMono-Regular.ttf"),
+        ),
+        (
+            CodeFont::Hack,
+            include_bytes!("../assets/fonts/Hack-Regular.ttf"),
+        ),
+        (
+            CodeFont::IntelOneMono,
+            include_bytes!("../assets/fonts/IntelOneMono-Regular.ttf"),
+        ),
+        (
+            CodeFont::GeistMono,
+            include_bytes!("../assets/fonts/GeistMono-Regular.ttf"),
+        ),
+        (
+            CodeFont::RobotoMono,
+            include_bytes!("../assets/fonts/RobotoMono-Regular.ttf"),
+        ),
+        (
+            CodeFont::Inconsolata,
+            include_bytes!("../assets/fonts/Inconsolata-Regular.ttf"),
+        ),
+        (
+            CodeFont::VictorMono,
+            include_bytes!("../assets/fonts/VictorMono-Regular.ttf"),
+        ),
+        (
+            CodeFont::SpaceMono,
+            include_bytes!("../assets/fonts/SpaceMono-Regular.ttf"),
+        ),
+        (
+            CodeFont::DmMono,
+            include_bytes!("../assets/fonts/DMMono-Regular.ttf"),
         ),
     ];
     for (font, bytes) in bundled {
@@ -94,9 +174,14 @@ mod tests {
 
     #[test]
     fn preferences_round_trip_and_unknown_values_are_rejected() {
+        let mut seen_prefs = std::collections::HashSet::new();
+        let mut seen_labels = std::collections::HashSet::new();
         for font in CodeFont::ALL {
+            assert!(seen_prefs.insert(font.preference_key()));
+            assert!(seen_labels.insert(font.label()));
             assert_eq!(CodeFont::from_preference(font.preference_key()), Some(font));
         }
+        assert_eq!(CodeFont::ALL.len(), 14);
         assert_eq!(CodeFont::from_preference("missing-font"), None);
         assert_eq!(CodeFont::default(), CodeFont::Default);
     }

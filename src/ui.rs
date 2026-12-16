@@ -4122,6 +4122,7 @@ pub(crate) fn process_memory_bytes() -> Option<u64> {
 #[cfg(target_os = "windows")]
 pub(crate) fn process_memory_bytes() -> Option<u64> {
     #[repr(C)]
+    #[allow(dead_code)]
     struct ProcessMemoryCounters {
         cb: u32,
         page_fault_count: u32,
@@ -4134,6 +4135,7 @@ pub(crate) fn process_memory_bytes() -> Option<u64> {
         pagefile_usage: usize,
         peak_pagefile_usage: usize,
     }
+    #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcess() -> *mut core::ffi::c_void;
         fn K32GetProcessMemoryInfo(
@@ -4145,7 +4147,11 @@ pub(crate) fn process_memory_bytes() -> Option<u64> {
     let mut counters: ProcessMemoryCounters = unsafe { std::mem::zeroed() };
     counters.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
     let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-    (ok != 0).then_some(counters.working_set_size as u64)
+    if ok != 0 {
+        u64::try_from(counters.working_set_size).ok()
+    } else {
+        None
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

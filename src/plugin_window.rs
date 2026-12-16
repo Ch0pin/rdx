@@ -185,7 +185,7 @@ impl ResultsWindow {
                                         egui::Color32::from_rgb(255,241,242)
                                     })
                                     .stroke(egui::Stroke::new(
-                                        1.5,
+                                        1.5_f32,
                                         if dark {
                                             egui::Color32::from_rgb(220,68,68)
                                         } else {

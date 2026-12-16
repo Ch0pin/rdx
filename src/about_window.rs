@@ -1,6 +1,7 @@
 //! Application identity in an independent About window.
 use eframe::egui;
 
+const BUILD_LABEL: &str = "Build 1.1.4 (dev)";
 const REPOSITORY: &str = "https://github.com/Ch0pin/rdx";
 
 pub fn viewport_id() -> egui::ViewportId {
@@ -61,7 +62,7 @@ impl AboutWindow {
                         ui.add_space(6.0);
                         ui.label("By Dimitrios Valsamaras and Contributors");
                         ui.add_space(4.0);
-                        ui.weak(format!("Build {}", env!("CARGO_PKG_VERSION")));
+                        ui.weak(BUILD_LABEL);
                         ui.add_space(12.0);
                         ui.hyperlink_to(REPOSITORY, REPOSITORY);
                     });
@@ -91,7 +92,7 @@ mod tests {
             })
             .collect();
         assert!(texts.contains(&"By Dimitrios Valsamaras and Contributors"));
-        assert!(texts.contains(&format!("Build {}", env!("CARGO_PKG_VERSION")).as_str()));
+        assert!(texts.contains(&BUILD_LABEL));
         assert!(texts.contains(&REPOSITORY));
         let _ = ctx.run(
             egui::RawInput {

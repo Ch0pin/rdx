@@ -6,17 +6,8 @@
 <p align="center"><strong>Explore Android apps. Follow the code. Understand what happens.</strong></p>
 <p align="center">Native Rust APK/XAPK/APKS/DEX decompiler · macOS, Windows & Linux · Built-in MCP server</p>
 
-RDX is a desktop tool for Android reverse engineering and code review. Open an APK, XAPK, or APKS,
-read reconstructed Java, follow method calls, and inspect its manifest and resources
-in one place. Use the GUI yourself or connect an AI assistant through MCP.
-For XAPK and APKS, RDX keeps each split's files under its own tree path.
-
-## Why RDX?
-
-RDX features a native Java reconstruction engine written in Rust, requiring no JVM or Java installation, while leveraging fallback decompilers to ensure full code coverage. Designed for low memory and CPU usage, it efficiently handles large Android applications without compromising responsiveness. Its built-in MCP server enables AI agents to inspect local projects, with support for independent instances and parallel investigations.
-
-Search speed and total memory use depend on the APK, cache state, and enabled
-services. See [performance measurements](docs/search-performance.md) for the tested workloads.
+**RDX** is a rust decompiler for Android reverse engineering and code review, built for security researchers. Open APK, XAPK, or APKS files, explore the decompiled Java code, navigate declarations, usages, callers, and callees, and inspect manifests and resources in one interface.
+At its core, RDX uses a native Java decompilation engine written in Rust, so it needs no JVM or Java installation, with fallback decompilers for code the engine can't handle. It is designed to keep memory and CPU usage low and stay responsive on large Android apps. RDX is agent-ready out of the box. Its built-in MCP server gives AI assistants programmatic access to local projects and supports separate instances for parallel investigations. Search performance and resource usage depend on app size, cache state, and enabled services. See the [performance measurements](docs/search-performance.md) for benchmarks.
 
 ## Screenshots
 

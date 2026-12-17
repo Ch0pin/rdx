@@ -547,8 +547,8 @@ fn decode_binary_snapshot_meta(data: &[u8]) -> Result<SnapshotMeta> {
         );
         let raw_bits = read_exact(&mut pos, filter_words * 8)?;
         let mut bits = Vec::with_capacity(filter_words);
-        for chunk in raw_bits.chunks_exact(8) {
-            bits.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+        for &chunk in raw_bits.as_chunks::<8>().0 {
+            bits.push(u64::from_le_bytes(chunk));
         }
         entries.push(SnapshotEntry {
             key,

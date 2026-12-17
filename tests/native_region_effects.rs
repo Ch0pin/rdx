@@ -47,31 +47,30 @@ fn shared_effect_is_emitted_once_in_each_mutually_exclusive_arm() {
     ]);
     let code = native_java::render_method("sample.Test", &c, &c.methods[0]).unwrap();
     assert!(!code.source.contains("while"), "{}", code.source);
-    let (first, second) = code
+    let (first, rest) = code
         .source
         .split_once("} else {")
         .expect("mutually exclusive arms");
-    assert_eq!(
-        first.matches("sample.Effects.effect(").count(),
-        1,
+    let (second, tail) = rest.split_once('}').expect("closing else arm");
+    assert!(
+        first.contains("= 2;") && second.contains("= 1;")
+            || first.contains("= 1;") && second.contains("= 2;"),
         "{}",
         code.source
     );
     assert_eq!(
-        second.matches("sample.Effects.effect(").count(),
+        tail.matches("sample.Effects.effect(").count(),
         1,
         "{}",
         code.source
     );
-    assert!(code.source.contains("effect(1)"), "{}", code.source);
-    assert!(code.source.contains("effect(2)"), "{}", code.source);
     assert_eq!(code.source.matches("return;").count(), 1);
     assert_eq!(
         code.links
             .iter()
             .filter(|l| l.label == "sample.Effects.effect(I)V")
             .count(),
-        2
+        1
     );
 }
 #[test]

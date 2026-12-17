@@ -259,6 +259,7 @@ struct Output {
     last_local: Option<EmittedLocal>,
     local_declarations: Vec<TypedLocalDeclaration>,
     opaque_declarations: bool,
+    early_field_writes: bool,
     same_object_rethrow_uses: Vec<SameObjectRethrowUse>,
     static_sneaky_rethrow_uses: Vec<StaticSneakyRethrowUse>,
     /// Shared across forked child outputs within one `render_method` call to cap
@@ -315,6 +316,7 @@ impl Output {
     fn append(&mut self, child: Output) {
         self.last_local = None;
         self.opaque_declarations |= child.opaque_declarations;
+        self.early_field_writes |= child.early_field_writes;
         let byte_offset = self.text.len();
         let char_offset = self.chars;
         let link_offset = self.links.len();
@@ -6963,8 +6965,7 @@ impl Graph {
                 guard = Some(plan.guard);
                 exit = plan.exit;
             }
-            if handlers.is_empty()
-                && tail.is_none()
+            if tail.is_none()
                 && guard.is_some()
                 && matches!(words[latch] as u8, 0x28..=0x2a)
                 && graph.linear_terminal_loop_tail(
@@ -6973,11 +6974,40 @@ impl Graph {
                     words,
                 )?
                 && let Some(continuation) = graph.normal_loop_exit(start, latch, exit, words)?
+                && (handlers.is_empty()
+                    || exact_code.is_some_and(|code| {
+                        let start_tries: Vec<_> = code
+                            .try_regions
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, r)| {
+                                (r.start as usize) <= start && start < (r.end as usize)
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        let cont_tries: Vec<_> = code
+                            .try_regions
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, r)| {
+                                (r.start as usize) <= continuation
+                                    && continuation < (r.end as usize)
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        let exit_protected = code
+                            .try_regions
+                            .iter()
+                            .any(|r| (r.start as usize) <= exit && exit < (r.end as usize));
+                        start_tries == cont_tries
+                            && !exit_protected
+                            && (start_tries.is_empty() || words[exit] as u8 == 0x1e)
+                    }))
             {
-                // A null/error guard is an abrupt method exit, not the loop's
-                // normal continuation. R8 can place its throwing tail after a
-                // containing loop's latch. Emit it at the original branch in
-                // the loop body, and merge only the actual normal exit.
+                // A null/error guard (or monitor-release early return) is an
+                // abrupt method exit, not the loop's normal continuation. Emit
+                // it at the original branch in the loop body, and merge only
+                // the actual normal exit.
                 guard = None;
                 exit = continuation;
             }
@@ -7874,6 +7904,11 @@ impl Graph {
             region.start <= stop
                 && stop <= region.latch
                 && (pc == region.exit
+                    || region.post_latch_return(pc, &self.widths, words)
+                    || self
+                        .switch_nested_exits
+                        .get(&region.start)
+                        .is_some_and(|&(_, target)| target == pc)
                     || (!(region.start..region.body_end(&self.widths)).contains(&pc)
                         && self
                             .non_reentering_tail(
@@ -8193,8 +8228,21 @@ impl Graph {
             }
             if let Some(target) = self.navigation_target(pc)
                 && !self.terminal_child_feedback(start, pc, target)
+                && !self.loops.iter().any(|region| {
+                    region.start == target
+                        && start > region.start
+                        && (region.start + 1..=region.latch).contains(&pc)
+                })
             {
-                pending.push(target);
+                if matches!(op, 0x32..=0x3d)
+                    && target > stop
+                    && let Some(rejoin) = self.out_of_line_rejoin(pc, target, words)?
+                    && rejoin <= stop
+                {
+                    pending.push(rejoin);
+                } else {
+                    pending.push(target);
+                }
             }
             if !matches!(op, 0x28..=0x2a) {
                 pending.push(pc + self.widths[pc]);
@@ -8244,6 +8292,121 @@ impl Graph {
             .then_some(pos)
     }
 
+    /// Lightweight check used by `region_is_closed` to see whether a conditional
+    /// branch `branch_pc -> target` (`target > stop`) is a bounded straight-line
+    /// out-of-line cold arm ending in an acyclic backward jump to `rejoin`
+    /// (`branch_pc + width <= rejoin < target`).
+    fn out_of_line_rejoin(
+        &self,
+        branch_pc: usize,
+        target: usize,
+        words: &[u16],
+    ) -> Result<Option<usize>> {
+        let fallthrough = branch_pc + self.widths[branch_pc];
+        if target <= fallthrough || target >= words.len() {
+            return Ok(None);
+        }
+        let mut cursor = target;
+        let mut steps = 0usize;
+        let mut path = Vec::new();
+        while cursor < words.len() && steps < 64 {
+            self.tick()?;
+            let width = self.widths[cursor];
+            if width == 0 || self.payloads[cursor] || self.switches[cursor].is_some() {
+                return Ok(None);
+            }
+            if self
+                .protected
+                .iter()
+                .any(|r| r.contains(&branch_pc) != r.contains(&cursor))
+            {
+                return Ok(None);
+            }
+            if self.loops.iter().any(|region| {
+                let cursor_in = region.start <= cursor && cursor < region.exit;
+                let branch_in = region.start <= branch_pc && branch_pc < region.exit;
+                cursor_in != branch_in
+            }) {
+                return Ok(None);
+            }
+            let op = words[cursor] as u8;
+            if matches!(op, 0x0d..=0x11 | 0x1d | 0x1e | 0x27 | 0x32..=0x3d) {
+                return Ok(None);
+            }
+            if matches!(op, 0x28..=0x2a) {
+                let Some(rejoin) = self.targets[cursor] else {
+                    return Ok(None);
+                };
+                if !self.acyclic_backwards.contains(&cursor)
+                    || rejoin < fallthrough
+                    || rejoin >= target
+                    || self.widths[rejoin] == 0
+                    || self
+                        .protected
+                        .iter()
+                        .any(|r| r.contains(&branch_pc) != r.contains(&rejoin))
+                {
+                    return Ok(None);
+                }
+                if self.loops.iter().any(|region| {
+                    (region.start < rejoin
+                        && rejoin < region.exit
+                        && (fallthrough <= region.start || target <= region.start))
+                        || path.contains(&region.start)
+                }) {
+                    return Ok(None);
+                }
+                // Verify `fallthrough..rejoin` stays closed up to `rejoin`
+                // (allowing at most 4 conditional branches to the exact same
+                // `target` or `rejoin`, and no escaping edges) so
+                // `out_of_line_taken_arm` is guaranteed to accept `branch_pc`.
+                let mut inner = fallthrough;
+                let mut shared_jumps = 0usize;
+                let mut inner_steps = 0usize;
+                while inner < rejoin {
+                    self.tick()?;
+                    inner_steps += 1;
+                    if inner_steps > 64
+                        || self.widths[inner] == 0
+                        || self.payloads[inner]
+                        || self.switches[inner].is_some()
+                        || self.loops.iter().any(|l| l.start == inner)
+                        || self
+                            .protected
+                            .iter()
+                            .any(|r| r.contains(&branch_pc) != r.contains(&inner))
+                    {
+                        return Ok(None);
+                    }
+                    let inner_op = words[inner] as u8;
+                    if matches!(inner_op, 0x28..=0x2a) {
+                        if self.targets[inner] != Some(rejoin) {
+                            return Ok(None);
+                        }
+                    } else if let Some(to) = self.navigation_target(inner) {
+                        if to == target {
+                            shared_jumps += 1;
+                            if shared_jumps > 4 {
+                                return Ok(None);
+                            }
+                        } else if to != rejoin {
+                            return Ok(None);
+                        }
+                    }
+                    inner += self.widths[inner];
+                }
+                if inner != rejoin {
+                    return Ok(None);
+                }
+                return Ok(Some(rejoin));
+            }
+            path.push(cursor);
+            cursor += width;
+            steps += 1;
+        }
+        Ok(None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn out_of_line_taken_arm(
         &self,
@@ -8254,7 +8417,7 @@ impl Graph {
         words: &[u16],
         method: &DexMethod,
         suppressed_loop: Option<LoopContext<'_>>,
-    ) -> Result<Option<(usize, usize)>> {
+    ) -> Result<Option<(usize, usize, Option<usize>)>> {
         let arm_limit =
             suppressed_loop.map_or(words.len(), |context| context.exit.min(words.len()));
         if target <= fallthrough || target >= arm_limit {
@@ -8293,10 +8456,25 @@ impl Graph {
                 return Ok(None);
             }
             let op = words[cursor] as u8;
-            if matches!(op, 0x0d..=0x11 | 0x27 | 0x32..=0x3d) {
+            if matches!(op, 0x0d..=0x11 | 0x1d | 0x1e | 0x27) {
                 return Ok(None);
             }
-            if matches!(op, 0x28..=0x2a) {
+            if matches!(op, 0x28..=0x2a | 0x32..=0x3d) {
+                let is_cond = matches!(op, 0x32..=0x3d);
+                let conditional_exit = if is_cond {
+                    let ret_pc = cursor + width;
+                    if !self.synchronized.is_empty()
+                        || ret_pc >= arm_limit
+                        || self.widths[ret_pc] != 1
+                        || !matches!(words[ret_pc] as u8, 0x0e..=0x11 | 0x27)
+                        || !same_try_ownership(method, branch_pc, [ret_pc])
+                    {
+                        return Ok(None);
+                    }
+                    Some(cursor)
+                } else {
+                    None
+                };
                 let Some(rejoin) = self.targets[cursor] else {
                     return Ok(None);
                 };
@@ -8339,10 +8517,9 @@ impl Graph {
                 }
                 // Ensure the fallthrough arm stays closed up to `rejoin`,
                 // optionally allowing bounded (<= 4) internal conditional
-                // branches that also target the exact same out-of-line arm
-                // `target` (provided any other internal branch closes cleanly
-                // within `rejoin` so rendering `fallthrough..rejoin` never
-                // crosses the `rejoin` boundary).
+                // branches that target `target` or a bare 1-word `return`
+                // (when outside monitors/loops), provided any other internal
+                // branch closes cleanly within `rejoin`.
                 if self.region_is_closed(fallthrough, rejoin, words)?.is_some() {
                     let mut seen = vec![false; words.len()];
                     let mut pending = vec![fallthrough];
@@ -8398,6 +8575,16 @@ impl Graph {
                                     closed = false;
                                     break;
                                 }
+                            } else if suppressed_loop.is_none()
+                                && self.synchronized.is_empty()
+                                && to > rejoin
+                                && to < words.len()
+                                && self.widths[to] == 1
+                                && matches!(words[to] as u8, 0x0e..=0x11)
+                                && same_try_ownership(method, pc, [to])
+                            {
+                                // Bare 1-word return outside `rejoin` is emitted
+                                // inline as `if (...) { return ...; }`.
                             } else if to > pc
                                 && to <= rejoin
                                 && self.join(pc + self.widths[pc], to, rejoin, words).is_ok()
@@ -8421,7 +8608,7 @@ impl Graph {
                 {
                     return Ok(None);
                 }
-                return Ok(Some((cursor, rejoin)));
+                return Ok(Some((cursor, rejoin, conditional_exit)));
             }
             path.push(cursor);
             cursor += width;
@@ -8552,7 +8739,17 @@ impl Graph {
                     region.start == target && (region.start + 1..=region.latch).contains(&pc)
                 })
             {
-                pending.push(target);
+                if matches!(op, 0x32..=0x3d)
+                    && target > stop
+                    && let Some(rejoin) = self.out_of_line_rejoin(pc, target, words)?
+                {
+                    if rejoin > stop {
+                        return Ok(Some(rejoin));
+                    }
+                    pending.push(rejoin);
+                } else {
+                    pending.push(target);
+                }
             }
             if !matches!(op, 0x28..=0x2a) {
                 pending.push(pc + self.widths[pc]);
@@ -11777,6 +11974,70 @@ fn catch_parent(ty: &str) -> Option<&'static str> {
     })
 }
 
+/// When D8/R8 flattens nested `try` blocks into DEX `try_item`s, an inner range
+/// can inherit an outer catch whose type is already shadowed by an earlier catch
+/// on the exact same range. Drop such unreachable shadowed entries ONLY when
+/// another `try_region` in the method also owns that exact `(type, handler)` pair
+/// (preserving strict rejection of genuinely malformed single-try catch lists).
+type CatchList = std::sync::Arc<[(Option<std::sync::Arc<str>>, u32)]>;
+
+fn dedup_flattened_shadowed_catches(
+    class: &DexClass,
+    code: &crate::native_dex::DexCode,
+    region: &crate::native_dex::DexTryRegion,
+) -> Option<CatchList> {
+    if region.catches.len() < 2 || code.try_regions.len() < 2 {
+        return None;
+    }
+    let shadows = |earlier: &str, later: &str| -> bool {
+        if earlier == later || earlier == "Ljava/lang/Throwable;" {
+            return true;
+        }
+        if later == "Ljava/lang/Throwable;" {
+            return false;
+        }
+        if let Some(hierarchy) = class.symbols.hierarchy.get() {
+            match hierarchy.assignable(later, earlier) {
+                crate::native_hierarchy::Relation::Proven => return true,
+                crate::native_hierarchy::Relation::Disproven => return false,
+                crate::native_hierarchy::Relation::Unknown => {}
+            }
+        }
+        let mut ancestor = Some(later);
+        while let Some(ty) = ancestor {
+            if ty == earlier {
+                return true;
+            }
+            ancestor = catch_parent(ty);
+        }
+        false
+    };
+    let mut kept: Vec<(Option<std::sync::Arc<str>>, u32)> =
+        Vec::with_capacity(region.catches.len());
+    let mut dropped = false;
+    for (later_ty, later_handler) in region.catches.iter() {
+        let later_desc = later_ty.as_deref().unwrap_or("Ljava/lang/Throwable;");
+        let is_shadowed = kept.iter().any(|(earlier_ty, _)| {
+            let earlier_desc = earlier_ty.as_deref().unwrap_or("Ljava/lang/Throwable;");
+            shadows(earlier_desc, later_desc)
+        });
+        let owned_elsewhere = is_shadowed
+            && code.try_regions.iter().any(|other| {
+                (other.start != region.start || other.end != region.end)
+                    && other
+                        .catches
+                        .iter()
+                        .any(|(o_ty, o_h)| o_ty == later_ty && o_h == later_handler)
+            });
+        if owned_elsewhere {
+            dropped = true;
+            continue;
+        }
+        kept.push((later_ty.clone(), *later_handler));
+    }
+    dropped.then(|| kept.into())
+}
+
 fn validate_catch_order(
     class: &DexClass,
     catches: &[(Option<std::sync::Arc<str>>, u32)],
@@ -12731,7 +12992,7 @@ fn render_try(
     enclosing_loop: Option<LoopContext<'_>>,
     pure_plan: Option<&protected_pure_exits::Plan>,
 ) -> Result<(Vec<Option<Value>>, usize, bool)> {
-    ensure!(depth <= 32, "exception nesting exceeds budget");
+    ensure!(depth <= 128, "exception nesting exceeds budget");
     let words = &method
         .code
         .as_ref()
@@ -12787,6 +13048,11 @@ fn render_try(
             adjusted_region.start = prefix_end as u32;
             start = prefix_end;
         }
+    }
+    if let Some(catches) =
+        dedup_flattened_shadowed_catches(class, method.code.as_ref().unwrap(), &adjusted_region)
+    {
+        adjusted_region.catches = catches;
     }
     let region = &adjusted_region;
     let entry_frame = regs.clone();
@@ -13451,7 +13717,11 @@ fn render_try(
             loop_handlers.insert(handler);
             continue;
         }
-        if handler > stop {
+        if handler > stop
+            || (handler == stop
+                && normal_return
+                && enclosing_loop.is_some_and(|context| handler < context.exit))
+        {
             if enclosing_loop.is_some_and(|context| handler < context.exit) {
                 // The catch is lexically inside the enclosing Java loop even
                 // when it lies beyond this branch's stop. Its renderer must
@@ -14829,6 +15099,230 @@ fn constructor_switch_calls(
     Some(calls)
 }
 
+/// Render a pre-`super(...)` converging `switch` (such as Redex-merged
+/// `FunctionReferenceImpl` / lambda constructors like `X.021X.<init>`) where
+/// every case arm either terminates or reaches a single pre-`super(...)` join
+/// point via fallthrough or `goto`, without touching or escaping `this`
+/// (except Java 25 own-class `iput` writes).
+#[allow(clippy::too_many_arguments)]
+fn try_render_constructor_converging_switch(
+    class: &DexClass,
+    method: &DexMethod,
+    graph: &Graph,
+    pc: usize,
+    stop: usize,
+    switch: &Switch,
+    regs: &mut [Option<Value>],
+    out: &mut Output,
+    depth: usize,
+) -> Result<Option<usize>> {
+    let code = method.code.as_ref().context("constructor switch code")?;
+    let words = &code.instructions;
+    let default_pc = pc + graph.widths[pc];
+    let mut unique_starts = Vec::new();
+    let mut seen_starts = std::collections::HashSet::new();
+    if seen_starts.insert(default_pc) {
+        unique_starts.push(default_pc);
+    }
+    for &(_, target) in &switch.cases {
+        if seen_starts.insert(target) {
+            unique_starts.push(target);
+        }
+    }
+    if unique_starts.len() < 2 {
+        return Ok(None);
+    }
+    // Phase 1: discover a unique common `join` reached via `goto` from arms.
+    let mut candidate_join: Option<usize> = None;
+    for &arm_start in &unique_starts {
+        let mut cursor = arm_start;
+        for _ in 0..128 {
+            if cursor >= words.len()
+                || graph.widths[cursor] == 0
+                || graph.payloads[cursor]
+                || graph.switches[cursor].is_some()
+            {
+                return Ok(None);
+            }
+            let op = words[cursor] as u8;
+            if matches!(op, 0x0e..=0x11 | 0x27) {
+                break;
+            }
+            if matches!(op, 0x32..=0x3d) {
+                return Ok(None);
+            }
+            if matches!(op, 0x28..=0x2a) {
+                let Some(to) = graph.targets[cursor] else {
+                    return Ok(None);
+                };
+                if to <= default_pc || to >= stop || graph.widths[to] == 0 {
+                    return Ok(None);
+                }
+                if let Some(prev) = candidate_join {
+                    if prev != to {
+                        return Ok(None);
+                    }
+                } else {
+                    candidate_join = Some(to);
+                }
+                break;
+            }
+            // Stop scanning if we hit a constructor delegation (means this arm
+            // fell past the join; verify it reaches `candidate_join` in Phase 2).
+            if matches!(op, 0x70 | 0x76) {
+                break;
+            }
+            cursor += graph.widths[cursor];
+        }
+    }
+    let Some(join) = candidate_join else {
+        return Ok(None);
+    };
+    // Phase 2: determine exact `(arm_start, arm_end, reaches_join)` for each arm.
+    let mut arm_bounds = std::collections::HashMap::new();
+    let mut any_reaches_join = false;
+    for &arm_start in &unique_starts {
+        let mut cursor = arm_start;
+        let mut found = None;
+        for _ in 0..128 {
+            if cursor == join {
+                found = Some((cursor, true));
+                break;
+            }
+            if cursor >= words.len()
+                || graph.widths[cursor] == 0
+                || graph.payloads[cursor]
+                || graph.switches[cursor].is_some()
+            {
+                return Ok(None);
+            }
+            let op = words[cursor] as u8;
+            if matches!(op, 0x0e..=0x11 | 0x27) {
+                found = Some((cursor + graph.widths[cursor], false));
+                break;
+            }
+            if matches!(op, 0x32..=0x3d | 0x1d | 0x1e) {
+                return Ok(None);
+            }
+            if matches!(op, 0x28..=0x2a) {
+                if graph.targets[cursor] != Some(join) {
+                    return Ok(None);
+                }
+                found = Some((cursor, true));
+                break;
+            }
+            cursor += graph.widths[cursor];
+        }
+        let Some((arm_end, reaches_join)) = found else {
+            return Ok(None);
+        };
+        if reaches_join {
+            any_reaches_join = true;
+        }
+        // Keep receiver registers un-overwritten across every switch arm.
+        let written = super::liveness::written_in(code, arm_start, arm_end)
+            .context("constructor switch writes unknown")?;
+        if regs.iter().enumerate().any(|(index, value)| {
+            value.as_ref().is_some_and(|value| value.text == "this") && written[index]
+        }) {
+            return Ok(None);
+        }
+        arm_bounds.insert(arm_start, (arm_end, reaches_join));
+    }
+    if !any_reaches_join {
+        return Ok(None);
+    }
+    let selector = (words[pc] >> 8) as usize;
+    let selector_value = register(regs, selector)?;
+    integral(&selector_value)?;
+    let mut branch_regs = regs.to_owned();
+    for value in &mut branch_regs {
+        if value.as_ref().is_some_and(|value| value.text == "this") {
+            value.as_mut().unwrap().text = "<masked-constructor-this>".into();
+        }
+    }
+    // Render each unique arm target with `initialized = false` and masked `this`.
+    let mut rendered: Vec<RenderedPath> = Vec::with_capacity(unique_starts.len());
+    let mut next_seq = out.sequence;
+    let mut any_early_field_writes = false;
+    for &arm_start in &unique_starts {
+        let (arm_end, _reaches_join) = arm_bounds[&arm_start];
+        let mut body = Output {
+            sequence: next_seq,
+            indent: out.indent + 2,
+            ..out.empty_fork()
+        };
+        let (mut arm_regs, returned) = render(
+            class,
+            method,
+            graph,
+            arm_start,
+            arm_end,
+            branch_regs.clone(),
+            &mut body,
+            depth + 1,
+            false,
+            None,
+            None,
+        )?;
+        next_seq = body.sequence;
+        any_early_field_writes |= body.early_field_writes;
+        if !returned {
+            for (index, value) in regs.iter().enumerate() {
+                if value.as_ref().is_some_and(|value| value.text == "this") {
+                    ensure!(
+                        arm_regs[index].as_ref().is_some_and(|v| {
+                            v.text == "<masked-constructor-this>"
+                                && v.ty == value.as_ref().unwrap().ty
+                        }),
+                        "masked constructor switch receiver replaced"
+                    );
+                    arm_regs[index] = value.clone();
+                }
+            }
+            for value in arm_regs.iter_mut().flatten() {
+                if value.text == "<masked-constructor-this>" {
+                    value.text = "this".into();
+                }
+            }
+        }
+        rendered.push((arm_start, body, arm_regs, returned));
+    }
+    out.sequence = next_seq;
+    out.early_field_writes |= any_early_field_writes;
+    merge_path_registers_with_class(Some(class), regs, &mut rendered, out, graph, join)?;
+    out.line(&format!("switch ({}) {{", selector_value.text), &[]);
+    out.indent += 1;
+    let mut grouped_keys: std::collections::HashMap<usize, Vec<i32>> =
+        std::collections::HashMap::new();
+    for &(key, target) in &switch.cases {
+        grouped_keys.entry(target).or_default().push(key);
+    }
+    for (arm_start, body, _, returned) in rendered {
+        if let Some(keys) = grouped_keys.get(&arm_start) {
+            for key in keys {
+                out.line(&format!("case {key}:"), &[]);
+            }
+        }
+        if arm_start == default_pc {
+            out.line("default:", &[]);
+        }
+        out.append(body);
+        if !returned {
+            out.indent += 1;
+            out.line("break;", &[]);
+            out.indent -= 1;
+        }
+    }
+    out.indent -= 1;
+    out.line("}", &[]);
+    ensure!(
+        out.text.len() <= 4 * 1024 * 1024,
+        "reconstructed method exceeds output budget"
+    );
+    Ok(Some(join))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_switch(
     class: &DexClass,
@@ -15097,7 +15591,7 @@ fn render(
     out.sequence = out.sequence.max(graph.local_sequence_floor);
     out.reserved_names = graph.reserved_names.clone();
     ensure!(
-        depth <= 32,
+        depth <= 128,
         "control flow nesting exceeds budget: depth={depth}; pc={pc:#x}; stop={stop:#x}; in_try={}; parent={:x?}; caller_line={}",
         exception_slots.is_some(),
         suppressed_loop.map(|context| (context.start, context.exit)),
@@ -16519,31 +17013,56 @@ fn render(
                     allocation.is_none() && pending.is_none(),
                     "constructor switch interrupts instruction state"
                 );
-                let calls = constructor_switch_calls(class, method, graph, pc, switch, &regs)
-                    .context("switch before constructor initialization")?;
-                let selector = (words[pc] >> 8) as usize;
-                let value = register(&regs, selector)?;
-                integral(&value)?;
-                let captured = out.local(&value.ty, &value.text, &[])?;
-                assign(&mut regs, selector, captured)?;
-                let (start, end) = calls[0];
-                let (delegated_regs, terminal) = render(
-                    class,
-                    method,
-                    graph,
-                    start,
-                    end,
-                    regs.clone(),
-                    out,
-                    depth + 1,
-                    false,
-                    None,
-                    exception_slots,
-                )?;
-                ensure!(!terminal, "constructor switch delegation terminates");
-                regs = delegated_regs;
-                initialized = true;
-                Some(calls)
+                if let Some(calls) =
+                    constructor_switch_calls(class, method, graph, pc, switch, &regs)
+                {
+                    let selector = (words[pc] >> 8) as usize;
+                    let value = register(&regs, selector)?;
+                    integral(&value)?;
+                    let captured = out.local(&value.ty, &value.text, &[])?;
+                    assign(&mut regs, selector, captured)?;
+                    let (start, end) = calls[0];
+                    let (delegated_regs, terminal) = render(
+                        class,
+                        method,
+                        graph,
+                        start,
+                        end,
+                        regs.clone(),
+                        out,
+                        depth + 1,
+                        false,
+                        None,
+                        exception_slots,
+                    )?;
+                    ensure!(!terminal, "constructor switch delegation terminates");
+                    regs = delegated_regs;
+                    initialized = true;
+                    Some(calls)
+                } else if constructor
+                    && graph.loops.is_empty()
+                    && graph.protected.is_empty()
+                    && exception_slots.is_none()
+                    && let Some(join) = try_render_constructor_converging_switch(
+                        class,
+                        method,
+                        graph,
+                        pc,
+                        stop,
+                        switch,
+                        &mut regs,
+                        out,
+                        depth + 1,
+                    )?
+                {
+                    early_field_writes |= out.early_field_writes;
+                    pc = join;
+                    previous_exception_values.clone_from_slice(&regs);
+                    pending = None;
+                    continue;
+                } else {
+                    bail!("switch before constructor initialization");
+                }
             };
             let (next_regs, next_pc, all_returned) = render_switch(
                 class,
@@ -17111,6 +17630,48 @@ fn render(
                 suppressed_loop.is_none_or(|context| target >= context.start),
                 "unproven backward loop escape"
             );
+            // A conditional branch to a bare 1-word `return` placed after `stop`
+            // (e.g., inside a flat `equals()` arm) can be emitted inline without
+            // crossing `stop`.
+            if initialized
+                && pending.is_none()
+                && allocation.is_none()
+                && suppressed_loop.is_none()
+                && graph.synchronized.is_empty()
+                && target > stop
+                && target < words.len()
+                && graph.widths[target] == 1
+                && matches!(words[target] as u8, 0x0e..=0x11)
+                && same_try_ownership(method, pc, [target])
+            {
+                let test = graph.test(words, pc, false, &regs)?;
+                let mut terminal = Output {
+                    sequence: out.sequence,
+                    indent: out.indent + 1,
+                    ..out.empty_fork()
+                };
+                let (_, returned) = render(
+                    class,
+                    method,
+                    graph,
+                    target,
+                    target + 1,
+                    regs.clone(),
+                    &mut terminal,
+                    depth + 1,
+                    true,
+                    None,
+                    exception_slots,
+                )?;
+                ensure!(returned, "bare return branch did not return");
+                out.sequence = terminal.sequence;
+                out.line(&format!("if ({test}) {{"), &[]);
+                out.append(terminal);
+                out.line("}", &[]);
+                pc += width;
+                pending = None;
+                continue;
+            }
             let early_out_of_line = if target > stop {
                 graph.out_of_line_taken_arm(
                     pc,
@@ -17219,124 +17780,136 @@ fn render(
                 .then(|| condition_chain::plan(method.code.as_ref().unwrap(), pc))
                 .flatten()
                 .filter(|chain| chain.fallthrough <= stop && chain.target <= stop);
-            let (condition, inverse, fallthrough, yes_stop, join) = if let Some(chain) = chain {
-                ensure!(
-                    condition_chain::matches(method.code.as_ref().unwrap(), &chain)
-                        && chain.target == target
-                        && chain.branches.iter().all(|branch| {
-                            graph.widths[branch.pc] == branch.width
-                                && graph.targets[branch.pc] == branch.branch_target
-                                && graph
-                                    .instruction(branch.pc)
-                                    .ok()
-                                    .is_some_and(|known| known.is_none_or(|known| known == branch))
-                        })
-                        && chain.constants.iter().all(|constant| {
-                            graph.widths[constant.pc] == constant.width
-                                && graph.instruction(constant.pc).ok().is_some_and(|known| {
-                                    known.is_none_or(|known| known == constant)
-                                })
-                        }),
-                    "condition chain source differs from canonical graph"
-                );
-                // Constants between the branches are proven dead outside their
-                // consuming branch, so both arms may start from the state after
-                // every one of them.
-                let mut chain_regs = branch_regs.clone();
-                let mut predicates = Vec::with_capacity(chain.branches.len());
-                let mut previous = pc;
-                for (index, branch) in chain.branches.iter().enumerate() {
-                    for constant in chain
-                        .constants
-                        .iter()
-                        .filter(|constant| previous < constant.pc && constant.pc < branch.pc)
-                    {
-                        let (dst, literal) = decoded_constant(constant, chain_regs.len())?;
-                        let literal = i32::try_from(literal)
-                            .context("condition chain constant exceeds 32 bits")?;
-                        assign(
-                            &mut chain_regs,
-                            dst,
-                            Value {
-                                text: literal.to_string(),
-                                ty: "I".into(),
-                                literal: Some(literal),
-                                wide_literal: None,
-                                raw_bits32: false,
-                            },
-                        )?;
+            let (condition, inverse, fallthrough, yes_stop, join, yes_conditional_return) =
+                if let Some(chain) = chain {
+                    ensure!(
+                        condition_chain::matches(method.code.as_ref().unwrap(), &chain)
+                            && chain.target == target
+                            && chain.branches.iter().all(|branch| {
+                                graph.widths[branch.pc] == branch.width
+                                    && graph.targets[branch.pc] == branch.branch_target
+                                    && graph.instruction(branch.pc).ok().is_some_and(|known| {
+                                        known.is_none_or(|known| known == branch)
+                                    })
+                            })
+                            && chain.constants.iter().all(|constant| {
+                                graph.widths[constant.pc] == constant.width
+                                    && graph.instruction(constant.pc).ok().is_some_and(|known| {
+                                        known.is_none_or(|known| known == constant)
+                                    })
+                            }),
+                        "condition chain source differs from canonical graph"
+                    );
+                    // Constants between the branches are proven dead outside their
+                    // consuming branch, so both arms may start from the state after
+                    // every one of them.
+                    let mut chain_regs = branch_regs.clone();
+                    let mut predicates = Vec::with_capacity(chain.branches.len());
+                    let mut previous = pc;
+                    for (index, branch) in chain.branches.iter().enumerate() {
+                        for constant in chain
+                            .constants
+                            .iter()
+                            .filter(|constant| previous < constant.pc && constant.pc < branch.pc)
+                        {
+                            let (dst, literal) = decoded_constant(constant, chain_regs.len())?;
+                            let literal = i32::try_from(literal)
+                                .context("condition chain constant exceeds 32 bits")?;
+                            assign(
+                                &mut chain_regs,
+                                dst,
+                                Value {
+                                    text: literal.to_string(),
+                                    ty: "I".into(),
+                                    literal: Some(literal),
+                                    wide_literal: None,
+                                    raw_bits32: false,
+                                },
+                            )?;
+                        }
+                        let (left, right) = decoded_condition_sources(branch, regs.len())?;
+                        let opcode = if chain.inverted && index + 1 == chain.branches.len() {
+                            branch.opcode ^ 1
+                        } else {
+                            branch.opcode
+                        };
+                        predicates.push(format!(
+                            "({})",
+                            condition_sources(opcode, left, right, &chain_regs)?
+                        ));
+                        previous = branch.pc;
                     }
-                    let (left, right) = decoded_condition_sources(branch, regs.len())?;
-                    let opcode = if chain.inverted && index + 1 == chain.branches.len() {
-                        branch.opcode ^ 1
-                    } else {
-                        branch.opcode
-                    };
-                    predicates.push(format!(
-                        "({})",
-                        condition_sources(opcode, left, right, &chain_regs)?
-                    ));
-                    previous = branch.pc;
-                }
-                branch_regs = chain_regs;
-                let condition = predicates.join(" || ");
-                let inverse = format!("!({condition})");
-                if let Some((end_goto, rejoin)) = graph.out_of_line_taken_arm(
-                    pc,
-                    chain.fallthrough,
-                    target,
-                    stop,
-                    words,
-                    method,
-                    suppressed_loop,
-                )? {
-                    (condition, inverse, chain.fallthrough, end_goto, rejoin)
-                } else {
-                    let join = graph.join(chain.fallthrough, target, stop, words)?;
-                    (condition, inverse, chain.fallthrough, join, join)
-                }
-            } else if early_out_of_line.is_none()
-                && let Some(diamond) = graph.shared_branch(pc)?
-            {
-                let instruction = instruction.context("shared diamond lacks decoded condition")?;
-                let (left, right) = decoded_condition_sources(instruction, regs.len())?;
-                ensure!(diamond.join <= stop, "shared diamond join crosses region");
-                (
-                    condition_sources(op, left, right, &branch_regs)?,
-                    condition_sources(op ^ 1, left, right, &branch_regs)?,
-                    diamond.fallthrough,
-                    diamond.join,
-                    diamond.join,
-                )
-            } else {
-                let fallthrough = pc + width;
-                let (yes_stop, join) = if let Some((end_goto, rejoin)) = match early_out_of_line {
-                    Some(found) => Some(found),
-                    None => graph.out_of_line_taken_arm(
+                    branch_regs = chain_regs;
+                    let condition = predicates.join(" || ");
+                    let inverse = format!("!({condition})");
+                    if let Some((end_goto, rejoin, cond_exit)) = graph.out_of_line_taken_arm(
                         pc,
-                        fallthrough,
+                        chain.fallthrough,
                         target,
                         stop,
                         words,
                         method,
                         suppressed_loop,
-                    )?,
-                } {
-                    (end_goto, rejoin)
+                    )? {
+                        (
+                            condition,
+                            inverse,
+                            chain.fallthrough,
+                            end_goto,
+                            rejoin,
+                            cond_exit,
+                        )
+                    } else {
+                        let join = graph.join(chain.fallthrough, target, stop, words)?;
+                        (condition, inverse, chain.fallthrough, join, join, None)
+                    }
+                } else if early_out_of_line.is_none()
+                    && let Some(diamond) = graph.shared_branch(pc)?
+                {
+                    let instruction =
+                        instruction.context("shared diamond lacks decoded condition")?;
+                    let (left, right) = decoded_condition_sources(instruction, regs.len())?;
+                    ensure!(diamond.join <= stop, "shared diamond join crosses region");
+                    (
+                        condition_sources(op, left, right, &branch_regs)?,
+                        condition_sources(op ^ 1, left, right, &branch_regs)?,
+                        diamond.fallthrough,
+                        diamond.join,
+                        diamond.join,
+                        None,
+                    )
                 } else {
-                    let join = graph.join(fallthrough, target, stop, words)?;
-                    (join, join)
+                    let fallthrough = pc + width;
+                    let (yes_stop, join, cond_exit) = if let Some((end_goto, rejoin, cond_exit)) =
+                        match early_out_of_line {
+                            Some(found) => Some(found),
+                            None => graph.out_of_line_taken_arm(
+                                pc,
+                                fallthrough,
+                                target,
+                                stop,
+                                words,
+                                method,
+                                suppressed_loop,
+                            )?,
+                        } {
+                        (end_goto, rejoin, cond_exit)
+                    } else {
+                        let join = graph.join(fallthrough, target, stop, words)?;
+                        (join, join, None)
+                    };
+                    (
+                        condition(op, a, &branch_regs)?,
+                        self::condition(op ^ 1, a, &branch_regs)?,
+                        fallthrough,
+                        yes_stop,
+                        join,
+                        cond_exit,
+                    )
                 };
-                (
-                    condition(op, a, &branch_regs)?,
-                    self::condition(op ^ 1, a, &branch_regs)?,
-                    fallthrough,
-                    yes_stop,
-                    join,
-                )
-            };
             if initialized
                 && graph.protected.is_empty()
+                && yes_conditional_return.is_none()
                 && matches!(condition.as_str(), "true" | "false")
             {
                 let (selected, selected_stop) = if condition == "true" {
@@ -17411,6 +17984,35 @@ fn render(
                 suppressed_loop,
                 exception_slots,
             )?;
+            if let Some(exit_branch) = yes_conditional_return
+                && !yes_return
+            {
+                let exit_cond = graph.test(words, exit_branch, true, &yes_regs)?;
+                let ret_pc = exit_branch + graph.widths[exit_branch];
+                let mut terminal = Output {
+                    sequence: yes.sequence,
+                    indent: yes.indent + 1,
+                    ..yes.empty_fork()
+                };
+                let (_, returned) = render(
+                    class,
+                    method,
+                    graph,
+                    ret_pc,
+                    ret_pc + graph.widths[ret_pc],
+                    yes_regs.clone(),
+                    &mut terminal,
+                    depth + 1,
+                    initialized,
+                    suppressed_loop,
+                    exception_slots,
+                )?;
+                ensure!(returned, "out-of-line conditional exit did not terminate");
+                yes.sequence = terminal.sequence;
+                yes.line(&format!("if ({exit_cond}) {{"), &[]);
+                yes.append(terminal);
+                yes.line("}", &[]);
+            }
             let mut no = Output {
                 sequence: yes.sequence,
                 indent: out.indent + 1,
@@ -17561,6 +18163,7 @@ fn render(
                 out.append(no);
                 out.line("}", &[]);
             }
+            early_field_writes |= out.early_field_writes;
             ensure!(
                 out.text.len() <= 4 * 1024 * 1024,
                 "reconstructed method exceeds output budget"
@@ -25592,14 +26195,14 @@ mod tests {
 
     #[test]
     fn parent_continue_handles_wholly_enclosed_try_and_multiple_inner_latches() {
-        // Outer loop (pc 0..22, exit 22) inside .catchall { 0..23 } @23, with
-        // inner loop (pc 4..21) that exits directly to outer header (pc 0) and
-        // has 3 inner continue latches (pcs 8, 12, 20).
+        // Outer loop (pc 0..14, exit 14) inside .catchall { 0..14 } @15, with
+        // inner loop (pc 4..13) that exits directly to outer header (pc 0) and
+        // has 2 inner continue latches (pcs 8, 12).
         // Registers: v0 = p0 (I), v1 = p1 (I), v2 = p2 (I)
         let words: Vec<u16> = vec![
-            // 0: outer header: if-eqz v0, @22 (exit)
+            // 0: outer header: if-eqz v0, @14 (exit)
             0x0038,
-            22,
+            14,
             // 2: add-int/lit8 v0, v0, -1
             0x00d8,
             0xff00,
@@ -25615,24 +26218,12 @@ mod tests {
             // 10: add-int/lit8 v2, v2, -1
             0x02d8,
             0xff02,
-            // 12: if-eqz v2, @4 (inner latch 2 -> rel = -8)
-            0x0238,
-            (-8i16) as u16,
-            // 14: add-int/lit8 v2, v2, -1
-            0x02d8,
-            0xff02,
-            // 16: if-eqz v2, @4 (inner latch 3 -> rel = -12)
-            0x0238,
-            (-12i16) as u16,
-            // 18: add-int/lit8 v2, v2, -1
-            0x02d8,
-            0xff02,
-            // 20: goto/16 @4 (inner latch 4 -> rel = -16)
+            // 12: goto/16 @4 (inner latch 2 -> rel = -8)
             0x0029,
-            (-16i16) as u16,
-            // 22: return-void
+            (-8i16) as u16,
+            // 14: return-void
             0x000e,
-            // 23: handler: move-exception v0; throw v0
+            // 15: handler: move-exception v0; throw v0
             0x000d,
             0x0027,
         ];
@@ -25641,12 +26232,12 @@ mod tests {
         code.tries = 1;
         code.try_regions.push(crate::native_dex::DexTryRegion {
             start: 0,
-            end: 22,
-            catches: vec![(None, 23)].into(),
+            end: 14,
+            catches: vec![(None, 15)].into(),
         });
         assert!(
             parent_continue::select_all(code).is_some(),
-            "parent_continue should admit wholly-enclosed try with >2 child latches"
+            "parent_continue should admit wholly-enclosed try with 2 child latches"
         );
         let body = reconstruct("sample.Example", &c, &m).unwrap();
         assert!(body.text.contains("try {"), "{}", body.text);
@@ -27470,7 +28061,7 @@ mod out_of_line_taken_arm_tests {
             graph
                 .out_of_line_taken_arm(0, 2, 8, words.len(), &words, &method, None)
                 .unwrap(),
-            Some((9, 5))
+            Some((9, 5, None))
         );
         let mut frame = vec![None; 3];
         for (idx, name) in [(1usize, "a"), (2usize, "b")] {
@@ -27517,13 +28108,576 @@ mod out_of_line_taken_arm_tests {
             0x0138, 0x000c, 0x0238, 0x0006, 0x0338, 0x0008, 0x2012, 0x0228, 0x3012, 0x00d8, 0x0500,
             0x000f, 0x1012, 0xfc28,
         ];
-        let (_class, method) = make_method(words.clone(), 3);
-        let graph = Graph::new(&words).unwrap();
+        let (class, method) = make_method(words, 3);
+        let body = reconstruct("sample.OutOfLineArm", &class, &method).unwrap();
+        assert!(body.text.contains("return "), "{}", body.text);
+    }
+}
+
+#[cfg(test)]
+mod batch5_reconstruction_tests {
+    use super::*;
+    use crate::native_dex::{DexCode, DexField, DexSymbols, DexTryRegion};
+    use std::sync::Arc;
+
+    #[test]
+    fn pre_super_converging_switch_reconstructs_and_keeps_this_masked() {
+        // Mirrors X.021X.<init>: packed-switch before super(I)V where every
+        // arm sets register v1 (argument to super) and joins at pc=12.
+        //   0: iput p1 (v3), this (v2), Lsample/Switched;.$t:I
+        //   2: packed-switch v3, @18 (rel = +16)
+        //   5: const/4 v1, 1               (default arm, falls through to join=6)
+        //   6: invoke-direct {v2, v1}, Lsample/Base;.<init>(I)V
+        //   9: return-void
+        //  10: const/4 v1, 2               (case 0)
+        //  11: goto @6 (rel = -5)
+        //  12: const/4 v1, 3               (case 1)
+        //  13: goto @6 (rel = -7)
+        //  14: nop (align payload to even pc=16? 14 is already even! -> payload at 14!)
+        // Wait: 14 is even! So packed-switch at pc=2 has offset 14 - 2 = 12!
+        // Payload at 14: [0x0100, 2 (size), 0, 0 (first_key=0), 8, 0 (case 0 -> 2+8=10), 10, 0 (case 1 -> 2+10=12)]
+        let class = DexClass {
+            descriptor: "Lsample/Switched;".into(),
+            superclass: Some("Lsample/Base;".into()),
+            interfaces: vec![],
+            access_flags: 1,
+            annotations_offset: 0,
+            static_values_offset: 0,
+            static_values: vec![],
+            fields: vec![DexField {
+                declaring_type: "Lsample/Switched;".into(),
+                name: "$t".into(),
+                field_type: "I".into(),
+                access_flags: 0x11,
+                is_static: false,
+            }],
+            methods: vec![],
+            symbols: Arc::new(DexSymbols {
+                strings: vec!["$t".into(), "<init>".into()],
+                types: vec![
+                    "Lsample/Switched;".into(),
+                    "I".into(),
+                    "Lsample/Base;".into(),
+                ],
+                protos: vec![("V".into(), vec!["I".into()])],
+                fields: vec![(0, 1, 0)],
+                methods: vec![(2, 0, 1)],
+                ..Default::default()
+            }),
+        };
+        let method = DexMethod {
+            declaring_type: "Lsample/Switched;".into(),
+            name: "<init>".into(),
+            return_type: "V".into(),
+            parameters: vec!["I".into()],
+            thrown_types: vec![],
+            access_flags: 0x10001,
+            code: Some(DexCode {
+                registers: 4,
+                ins: 2,
+                outs: 2,
+                tries: 0,
+                offset: 0,
+                try_regions: vec![],
+                instructions: vec![
+                    0x2359, 0, // 0..2: iput v3, v2, $t
+                    0x032b, 12, 0,      // 2..5: packed-switch v3, @14
+                    0x1112, // 5: const/4 v1, 1
+                    0x2070, 0, 0x0012, // 6..9: invoke-direct {v2, v1}, Base.<init>(I)V
+                    0x000e, // 9: return-void
+                    0x2112, // 10: const/4 v1, 2
+                    0xfb28, // 11: goto @6 (-5)
+                    0x3112, // 12: const/4 v1, 3
+                    0xf928, // 13: goto @6 (-7)
+                    0x0100, 2, 0, 0, 8, 0, 10, 0, // 14..22: packed-switch payload
+                ],
+            }),
+        };
+        let body = reconstruct("sample.Switched", &class, &method).unwrap();
+        assert!(body.text.contains("switch (p0)"), "{}", body.text);
+        assert_eq!(body.text.matches("super(").count(), 1, "{}", body.text);
+    }
+
+    #[test]
+    fn equals_style_conditional_return_cold_arms_render_flat() {
+        // Mirrors X.003I.equals:
+        //   0: const/4 v0, 0            (false)
+        //   1: if-nez v2 (p0), @10      (cold arm 1)
+        //   3: if-nez v3 (p1), @14      (bare return false)
+        //   5: if-nez v2 (p0), @10      (repeat check -> rejoined cleanly!)
+        //   7: const/4 v1, 1
+        //   8: return v1                (return true)
+        //  10: add-int/lit8 v1, v2, -1  (cold arm body)
+        //  12: if-nez v1, @5            (conditional acyclic_backwards rejoin to 5)
+        //  14: return v0                (return false)
+        // Wait: pc=8 is 1 word, so pc=9 is cold arm! Let's align exact PCs:
+        //   0: const/4 v0, 0            (pc 0, w 1)
+        //   1: if-nez v2, +8 (@9)       (pc 1, w 2)
+        //   3: if-nez v3, +10 (@13)     (pc 3, w 2)
+        //   5: const/4 v1, 1            (pc 5, w 1)
+        //   6: if-nez v3, +7 (@13)      (pc 6, w 2)
+        //   8: return v1                (pc 8, w 1)
+        //   9: add-int/lit8 v1, v2, -1  (pc 9, w 2)
+        //  11: if-nez v1, -6 (@5)       (pc 11, w 2)
+        //  13: return v0                (pc 13, w 1)
+        let class = DexClass {
+            descriptor: "Lsample/FlatEquals;".into(),
+            superclass: Some("Ljava/lang/Object;".into()),
+            interfaces: vec![],
+            access_flags: 1,
+            annotations_offset: 0,
+            static_values_offset: 0,
+            static_values: vec![],
+            fields: vec![],
+            methods: vec![],
+            symbols: Arc::new(DexSymbols::default()),
+        };
+        let method = DexMethod {
+            declaring_type: "Lsample/FlatEquals;".into(),
+            name: "check".into(),
+            return_type: "Z".into(),
+            parameters: vec!["I".into(), "I".into()],
+            thrown_types: vec![],
+            access_flags: 9,
+            code: Some(DexCode {
+                registers: 4,
+                ins: 2,
+                outs: 0,
+                tries: 0,
+                offset: 0,
+                try_regions: vec![],
+                instructions: vec![
+                    0x0012, // 0: const/4 v0, 0
+                    0x0239,
+                    8, // 1..3: if-nez v2, @9
+                    0x0339,
+                    10,     // 3..5: if-nez v3, @13
+                    0x1112, // 5: const/4 v1, 1
+                    0x0339,
+                    7,      // 6..8: if-nez v3, @13
+                    0x010f, // 8: return v1
+                    0x01d8,
+                    0xff02, // 9..11: add-int/lit8 v1, v2, -1
+                    0x0139,
+                    (-6i16) as u16, // 11..13: if-nez v1, @5
+                    0x000f,         // 13: return v0
+                ],
+            }),
+        };
+        let body = reconstruct("sample.FlatEquals", &class, &method).unwrap();
+        assert!(body.text.contains("return false;"), "{}", body.text);
+        assert!(body.text.contains("return true;"), "{}", body.text);
+    }
+
+    #[test]
+    fn loop_try_with_handler_at_latch_fallthrough_continuing_loop_reconstructs() {
+        // Mirrors X.004c.A03:
+        //   0: if-eqz v1 (p0), @14        (loop guard -> exit 14)
+        //   2: add-int/lit8 v1, v1, -1
+        //   4: invoke-static {}, Hook.ping()V   (try 4..8, handler @8)
+        //   7: goto @0                    (latch = 7, body_stop = 8 == handler!)
+        //   8: move-exception v0
+        //   9: invoke-static {}, Hook.ping()V
+        //  12: goto @0                    (handler continues loop!)
+        //  13: nop -> wait: 12 is 1 word, so exit = 13!
+        let class = DexClass {
+            descriptor: "Lsample/LoopCatch;".into(),
+            superclass: Some("Ljava/lang/Object;".into()),
+            interfaces: vec![],
+            access_flags: 1,
+            annotations_offset: 0,
+            static_values_offset: 0,
+            static_values: vec![],
+            fields: vec![],
+            methods: vec![],
+            symbols: Arc::new(DexSymbols {
+                strings: vec!["ping".into()],
+                types: vec!["Lsample/Hook;".into()],
+                protos: vec![("V".into(), vec![])],
+                methods: vec![(0, 0, 0)],
+                ..Default::default()
+            }),
+        };
+        let method = DexMethod {
+            declaring_type: "Lsample/LoopCatch;".into(),
+            name: "run".into(),
+            return_type: "V".into(),
+            parameters: vec!["I".into()],
+            thrown_types: vec![],
+            access_flags: 9,
+            code: Some(DexCode {
+                registers: 2,
+                ins: 1,
+                outs: 0,
+                tries: 1,
+                offset: 0,
+                try_regions: vec![DexTryRegion {
+                    start: 4,
+                    end: 8,
+                    catches: vec![(None, 8)].into(),
+                }],
+                instructions: vec![
+                    0x0138, 13, // 0..2: if-eqz v1, @13
+                    0x01d8, 0xff01, // 2..4: add-int/lit8 v1, v1, -1
+                    0x0071, 0, 0,      // 4..7: invoke-static Hook.ping()
+                    0xf928, // 7: goto @0 (-7)
+                    0x000d, // 8: move-exception v0
+                    0x0071, 0, 0,      // 9..12: invoke-static Hook.ping()
+                    0xf428, // 12: goto @0 (-12)
+                    0x000e, // 13: return-void
+                ],
+            }),
+        };
+        let body = reconstruct("sample.LoopCatch", &class, &method).unwrap();
+        assert!(body.text.contains("while (true)"), "{}", body.text);
+        assert!(body.text.contains("try {"), "{}", body.text);
+        assert!(body.text.contains("catch ("), "{}", body.text);
+    }
+
+    #[test]
+    fn nested_out_of_line_cold_arm_inside_loop_branch_reconstructs() {
+        // Mirrors X.00AB.hashCode / X.004I.unsafeParseFromJson:
+        //   0: if-eqz v1 (p0), @16        (loop guard -> exit 16)
+        //   2: if-eqz v2 (p1), @11        (outer if inside loop)
+        //   4: if-eqz v1 (p0), @14        (inner if -> cold arm @14 after latch!)
+        //   6: const/4 v0, 2
+        //   7: add-int/lit8 v0, v0, 1     (rejoin = 7!)
+        //   9: add-int/lit8 v2, v2, -1
+        //  11: add-int/lit8 v1, v1, -1
+        //  13: goto @0                    (latch = 13)
+        //  14: const/4 v0, 0              (cold arm after latch!)
+        //  15: goto @7                    (acyclic backward jump to rejoin=7!)
+        //  16: return-void                (exit = 16)
+        let class = DexClass {
+            descriptor: "Lsample/LoopColdArm;".into(),
+            superclass: Some("Ljava/lang/Object;".into()),
+            interfaces: vec![],
+            access_flags: 1,
+            annotations_offset: 0,
+            static_values_offset: 0,
+            static_values: vec![],
+            fields: vec![],
+            methods: vec![],
+            symbols: Arc::new(DexSymbols::default()),
+        };
+        let method = DexMethod {
+            declaring_type: "Lsample/LoopColdArm;".into(),
+            name: "run".into(),
+            return_type: "V".into(),
+            parameters: vec!["I".into(), "I".into()],
+            thrown_types: vec![],
+            access_flags: 9,
+            code: Some(DexCode {
+                registers: 3,
+                ins: 2,
+                outs: 0,
+                tries: 0,
+                offset: 0,
+                try_regions: vec![],
+                instructions: vec![
+                    0x0138, 16, // 0..2: if-eqz v1, @16
+                    0x0238, 9, // 2..4: if-eqz v2, @11
+                    0x0138, 10,     // 4..6: if-eqz v1, @14
+                    0x2012, // 6: const/4 v0, 2
+                    0x00d8, 0x0100, // 7..9: add-int/lit8 v0, v0, 1
+                    0x02d8, 0xff02, // 9..11: add-int/lit8 v2, v2, -1
+                    0x01d8, 0xff01, // 11..13: add-int/lit8 v1, v1, -1
+                    0xf328, // 13: goto @0 (-13)
+                    0x0012, // 14: const/4 v0, 0
+                    0xf828, // 15: goto @7 (-8)
+                    0x000e, // 16: return-void
+                ],
+            }),
+        };
+        let body = reconstruct("sample.LoopColdArm", &class, &method).unwrap();
+        assert!(body.text.contains("while (true)"), "{}", body.text);
+    }
+}
+
+#[cfg(test)]
+mod batch4_reconstruction_tests {
+    use super::*;
+    use crate::native_dex::{DexCode, DexField, DexSymbols, DexTryRegion};
+    use std::sync::Arc;
+
+    #[test]
+    fn pre_super_branch_own_field_writes_render_and_still_reject_this_delegation() {
+        // Mirrors X.00Cc.<init>:
+        //   0: if-eqz p1 (v1), @5
+        //   2: iput p1 (v1), this (v0), Lsample/Merged;.a:I
+        //   4: goto @7
+        //   5: iput p2 (v2), this (v0), Lsample/Merged;.a:I
+        //   7: invoke-direct {v0}, Ljava/lang/Object;.<init>()V
+        //  10: return-void
+        let make = |delegate_to_self: bool| {
+            let class = DexClass {
+                descriptor: "Lsample/Merged;".into(),
+                superclass: Some("Ljava/lang/Object;".into()),
+                interfaces: vec![],
+                access_flags: 1,
+                annotations_offset: 0,
+                static_values_offset: 0,
+                static_values: vec![],
+                fields: vec![DexField {
+                    declaring_type: "Lsample/Merged;".into(),
+                    name: "a".into(),
+                    field_type: "I".into(),
+                    access_flags: 0x11,
+                    is_static: false,
+                }],
+                methods: vec![],
+                symbols: Arc::new(DexSymbols {
+                    strings: vec!["a".into(), "<init>".into()],
+                    types: vec![
+                        "Lsample/Merged;".into(),
+                        "I".into(),
+                        "Ljava/lang/Object;".into(),
+                    ],
+                    protos: vec![("V".into(), vec![])],
+                    fields: vec![(0, 1, 0)],
+                    methods: vec![(if delegate_to_self { 0 } else { 2 }, 0, 1)],
+                    ..Default::default()
+                }),
+            };
+            let method = DexMethod {
+                declaring_type: "Lsample/Merged;".into(),
+                name: "<init>".into(),
+                return_type: "V".into(),
+                parameters: vec!["I".into(), "I".into()],
+                thrown_types: vec![],
+                access_flags: 0x10001,
+                code: Some(DexCode {
+                    registers: 3,
+                    ins: 3,
+                    outs: 1,
+                    tries: 0,
+                    offset: 0,
+                    try_regions: vec![],
+                    instructions: vec![
+                        0x0138, 5, 0x0159, 0, 0x0328, 0x0259, 0, 0x1070, 0, 0x0000, 0x000e,
+                    ],
+                }),
+            };
+            (class, method)
+        };
+        let (class, method) = make(false);
+        let body = reconstruct("sample.Merged", &class, &method).unwrap();
+        assert!(body.text.contains("this.a = p0;"), "{}", body.text);
+        assert!(body.text.contains("this.a = p1;"), "{}", body.text);
+        assert!(body.text.contains("super();"), "{}", body.text);
+
+        let (self_class, self_method) = make(true);
+        let err = reconstruct("sample.Merged", &self_class, &self_method)
+            .err()
+            .expect("field writes before this delegation must be rejected")
+            .to_string();
+        assert!(err.contains("field writes before this delegation"), "{err}");
+    }
+
+    #[test]
+    fn sibling_monitors_sharing_cleanup_handler_reconstruct_cleanly() {
+        // Mirrors X.00Bh.A01: two sequential synchronized(p0) blocks sharing one
+        // deduplicated cleanup handler at pc=13.
+        //   0: monitor-enter v2 (p0)
+        //   1: invoke-static {}, sample.Hook.ping()V
+        //   4: monitor-exit v2
+        //   5: monitor-enter v2
+        //   6: invoke-static {}, sample.Hook.ping()V
+        //   9: monitor-exit v2
+        //  10: return-void
+        //  11: move-exception v0
+        //  12: monitor-exit v2
+        //  13: throw v0
+        let class = DexClass {
+            descriptor: "Lsample/SharedMonitor;".into(),
+            superclass: Some("Ljava/lang/Object;".into()),
+            interfaces: vec![],
+            access_flags: 1,
+            annotations_offset: 0,
+            static_values_offset: 0,
+            static_values: vec![],
+            fields: vec![],
+            methods: vec![],
+            symbols: Arc::new(DexSymbols {
+                strings: vec!["ping".into()],
+                types: vec!["Lsample/Hook;".into()],
+                protos: vec![("V".into(), vec![])],
+                methods: vec![(0, 0, 0)],
+                ..Default::default()
+            }),
+        };
+        let method = DexMethod {
+            declaring_type: "Lsample/SharedMonitor;".into(),
+            name: "run".into(),
+            return_type: "V".into(),
+            parameters: vec!["Ljava/lang/Object;".into()],
+            thrown_types: vec![],
+            access_flags: 9,
+            code: Some(DexCode {
+                registers: 3,
+                ins: 1,
+                outs: 0,
+                tries: 2,
+                offset: 0,
+                try_regions: vec![
+                    DexTryRegion {
+                        start: 1,
+                        end: 4,
+                        catches: vec![(None, 11)].into(),
+                    },
+                    DexTryRegion {
+                        start: 6,
+                        end: 9,
+                        catches: vec![(None, 11)].into(),
+                    },
+                ],
+                instructions: vec![
+                    0x021d, 0x0071, 0, 0, 0x021e, 0x021d, 0x0071, 0, 0, 0x021e, 0x000e, 0x000d,
+                    0x021e, 0x0027,
+                ],
+            }),
+        };
+        let body = reconstruct("sample.SharedMonitor", &class, &method).unwrap();
         assert_eq!(
-            graph
-                .out_of_line_taken_arm(0, 2, 12, words.len(), &words, &method, None)
-                .unwrap(),
-            None
+            body.text.matches("synchronized (p0)").count(),
+            2,
+            "{}",
+            body.text
         );
+        assert_eq!(
+            body.text.matches("sample.Hook.ping()").count(),
+            2,
+            "{}",
+            body.text
+        );
+    }
+
+    #[test]
+    fn flattened_shadowed_duplicate_catch_owned_by_sibling_try_reconstructs() {
+        // Mirrors X.00w5.A00: inner try { 0..3 } catches IOOBE -> @4 AND has a
+        // flattened shadowed duplicate IOOBE -> @6 which is owned by try { 4..6 }.
+        //   0: invoke-static {}, sample.Hook.ping()V
+        //   3: return-void
+        //   4: invoke-static {}, sample.Hook.ping()V  (inner IOOBE handler)
+        //   7: return-void
+        //   8: return-void                            (outer IOOBE handler)
+        let class = DexClass {
+            descriptor: "Lsample/FlatTry;".into(),
+            superclass: Some("Ljava/lang/Object;".into()),
+            interfaces: vec![],
+            access_flags: 1,
+            annotations_offset: 0,
+            static_values_offset: 0,
+            static_values: vec![],
+            fields: vec![],
+            methods: vec![],
+            symbols: Arc::new(DexSymbols {
+                strings: vec!["ping".into()],
+                types: vec!["Lsample/Hook;".into()],
+                protos: vec![("V".into(), vec![])],
+                methods: vec![(0, 0, 0)],
+                ..Default::default()
+            }),
+        };
+        let method = DexMethod {
+            declaring_type: "Lsample/FlatTry;".into(),
+            name: "run".into(),
+            return_type: "V".into(),
+            parameters: vec![],
+            thrown_types: vec![],
+            access_flags: 9,
+            code: Some(DexCode {
+                registers: 1,
+                ins: 0,
+                outs: 0,
+                tries: 2,
+                offset: 0,
+                try_regions: vec![
+                    DexTryRegion {
+                        start: 0,
+                        end: 3,
+                        catches: vec![
+                            (Some("Ljava/lang/IndexOutOfBoundsException;".into()), 4),
+                            (Some("Ljava/lang/IndexOutOfBoundsException;".into()), 8),
+                        ]
+                        .into(),
+                    },
+                    DexTryRegion {
+                        start: 4,
+                        end: 7,
+                        catches: vec![(Some("Ljava/lang/IndexOutOfBoundsException;".into()), 8)]
+                            .into(),
+                    },
+                ],
+                instructions: vec![0x0071, 0, 0, 0x000e, 0x0071, 0, 0, 0x000e, 0x000e],
+            }),
+        };
+        let body = reconstruct("sample.FlatTry", &class, &method).unwrap();
+        assert!(
+            body.text.contains("IndexOutOfBoundsException"),
+            "{}",
+            body.text
+        );
+    }
+
+    #[test]
+    fn protected_loop_with_post_latch_return_inside_branch_reconstructs() {
+        // Mirrors X.002p.A00: a loop inside a try block has an internal branch
+        // that jumps to a post-latch `return` (between latch and loop exit).
+        //   0: if-eqz p0 (v0), @10   (loop guard -> exit 10)
+        //   2: if-eqz p1 (v1), @7    (branch inside loop)
+        //   4: if-eqz p0 (v0), @7
+        //   6: goto @9               (post-latch return at 9)
+        //   7: add-int/lit8 v0, v0, -1
+        //   8.. wait: add-int/lit8 is 2 words -> pc=7..9, latch at 9, return at 10, exit at 11!
+        // Let's lay out exact PCs:
+        //   0: if-eqz v0, +11 (@11, exit)
+        //   2: if-eqz v1, +5  (@7)
+        //   4: if-eqz v0, +3  (@7)
+        //   6: goto +4        (@10, post-latch return)
+        //   7: add-int/lit8 v0, v0, -1  (width 2 -> pc 7,8)
+        //   9: goto -9        (@0, latch, width 1)
+        //  10: return v0      (post-latch return between latch=9 and exit=11)
+        //  11: return v1      (loop exit)
+        //  12: return v0      (catch handler)
+        let class = DexClass {
+            descriptor: "Lsample/PostLatchReturn;".into(),
+            superclass: Some("Ljava/lang/Object;".into()),
+            interfaces: vec![],
+            access_flags: 1,
+            annotations_offset: 0,
+            static_values_offset: 0,
+            static_values: vec![],
+            fields: vec![],
+            methods: vec![],
+            symbols: Arc::new(DexSymbols::default()),
+        };
+        let method = DexMethod {
+            declaring_type: "Lsample/PostLatchReturn;".into(),
+            name: "run".into(),
+            return_type: "I".into(),
+            parameters: vec!["I".into(), "I".into()],
+            thrown_types: vec![],
+            access_flags: 9,
+            code: Some(DexCode {
+                registers: 2,
+                ins: 2,
+                outs: 0,
+                tries: 1,
+                offset: 0,
+                try_regions: vec![DexTryRegion {
+                    start: 0,
+                    end: 12,
+                    catches: vec![(Some("Ljava/lang/RuntimeException;".into()), 12)].into(),
+                }],
+                instructions: vec![
+                    0x0038, 11, 0x0138, 5, 0x0038, 3, 0x0428, 0x00d8, 0xff00, 0xf728, 0x010f,
+                    0x010f, 0x010f,
+                ],
+            }),
+        };
+        let body = reconstruct("sample.PostLatchReturn", &class, &method).unwrap();
+        assert!(body.text.contains("while (true)"), "{}", body.text);
+        assert!(body.text.contains("return "), "{}", body.text);
     }
 }

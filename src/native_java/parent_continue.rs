@@ -188,7 +188,7 @@ pub(super) fn select_all(code: &DexCode) -> Option<Vec<Plan>> {
             .filter(|(_, t)| *t == child)
             .map(|(f, _)| *f)
             .collect();
-        if child_latches.is_empty() || child_latches.len() > 16 {
+        if child_latches.is_empty() || child_latches.len() > 2 {
             return None;
         }
         let child_latch = *child_latches.last()?;

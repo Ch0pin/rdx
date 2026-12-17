@@ -85,7 +85,7 @@ pub(super) fn prove(
         .iter()
         .flat_map(|b| cfg.blocks[*b].instructions.iter().copied())
         .collect();
-    if owned.len() > 512
+    if owned.len() > 256
         || !owned.contains(&switch)
         || owned.iter().any(|p| {
             matches!(at[p].opcode, 0x1d | 0x1e) || (at[p].payload_target.is_some() && *p != switch)
@@ -123,7 +123,7 @@ pub(super) fn prove(
             }
         }
     }
-    if !(2..=64).contains(&edges.len()) {
+    if !(2..=32).contains(&edges.len()) {
         return None;
     }
     // Full owned DAG, including terminal/default paths; no hidden child cycle.

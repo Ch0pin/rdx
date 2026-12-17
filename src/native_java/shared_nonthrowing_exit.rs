@@ -233,6 +233,34 @@ pub(crate) fn loop_exit(
             pending.push(edge.target);
         }
     }
+    if prefix.is_empty()
+        && let Some(&fallthrough) = cfg.block_at.get(&interval.end)
+    {
+        // A forward escape must not clone an effectful/protected continuation
+        // that is also reached from the loop's own normal exit.
+        let mut normal_seen = BTreeSet::new();
+        let mut normal_pending = vec![fallthrough];
+        while let Some(block) = normal_pending.pop() {
+            if !normal_seen.insert(block) {
+                continue;
+            }
+            if seen.contains(&block) {
+                let b = &cfg.blocks[block];
+                if b.instructions.iter().any(|&pc| {
+                    !pure(code.instructions[pc] as u8)
+                        || code
+                            .try_regions
+                            .iter()
+                            .any(|r| r.start as usize <= pc && pc < r.end as usize)
+                }) {
+                    return false;
+                }
+            }
+            for edge in &cfg.blocks[block].successors {
+                normal_pending.push(edge.target);
+            }
+        }
+    }
     true
 }
 

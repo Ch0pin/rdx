@@ -197,6 +197,8 @@ pub(super) fn analyze(class: &DexClass, code: &DexCode, graph: &Graph) -> Result
     let mut owned_bodies: HashMap<usize, HashSet<usize>> = HashMap::new();
     let mut owned_cleanup: HashMap<usize, HashSet<usize>> = HashMap::new();
     let mut claimed = HashSet::new();
+    let mut cleanup_only_tries = HashSet::new();
+    let mut monitor_handlers = HashSet::new();
     for enter in ir
         .instructions
         .iter()
@@ -369,6 +371,10 @@ pub(super) fn analyze(class: &DexClass, code: &DexCode, graph: &Graph) -> Result
                 );
                 // A child's throwing effects dispatch to its own cleanup. Its
                 // exact release/rethrow must in turn dispatch to this cleanup.
+                ensure!(
+                    !owned_cleanup[&pc].contains(&handler),
+                    "nested monitor shares outer cleanup handler"
+                );
                 for cleanup_pc in &owned_cleanup[&pc] {
                     let cleanup_insn = at[cleanup_pc];
                     ensure!(
@@ -625,38 +631,66 @@ pub(super) fn analyze(class: &DexClass, code: &DexCode, graph: &Graph) -> Result
                 );
             }
         }
+        monitor_handlers.insert(handler);
+        monitor_handlers.extend(relay_handlers.iter().copied());
         let mut tries = Vec::new();
         let mut inner_tries = Vec::new();
         for (index, region) in code.try_regions.iter().enumerate() {
             if !dispatches_to_monitor(region) {
                 continue;
             }
-            ensure!(
-                !claimed.contains(&index),
-                "shared monitor cleanup across regions"
-            );
+            let mut touches_body = false;
+            let mut touches_cleanup = false;
+            let mut has_unrelated_throw = false;
             for insn in ir
                 .instructions
                 .iter()
                 .filter(|insn| insn.pc >= region.start as usize && insn.pc < region.end as usize)
             {
+                let in_body = body.contains(&insn.pc)
+                    || owned_cleanup
+                        .iter()
+                        .any(|(child, c)| body.contains(child) && c.contains(&insn.pc));
+                let in_cleanup = cleanup.contains(&insn.pc) || Some(insn.pc) == release;
+                if in_body {
+                    touches_body = true;
+                }
+                if in_cleanup {
+                    touches_cleanup = true;
+                }
+                if insn.may_throw && !in_body && !in_cleanup {
+                    has_unrelated_throw = true;
+                }
+            }
+            if touches_body {
                 ensure!(
-                    !insn.may_throw
-                        || body.contains(&insn.pc)
-                        || cleanup.contains(&insn.pc)
-                        || Some(insn.pc) == release
-                        || owned_cleanup
-                            .iter()
-                            .any(|(child, cleanup)| body.contains(child)
-                                && cleanup.contains(&insn.pc)),
+                    !has_unrelated_throw,
                     "monitor catch-all protects unrelated effects"
                 );
-            }
-            claimed.insert(index);
-            if region.catches.len() == 1 {
-                tries.push(index);
-            } else {
-                inner_tries.push(index);
+                ensure!(
+                    !claimed.contains(&index),
+                    "shared monitor cleanup across regions"
+                );
+                claimed.insert(index);
+                if region.catches.len() == 1 {
+                    tries.push(index);
+                } else {
+                    inner_tries.push(index);
+                }
+            } else if touches_cleanup && !has_unrelated_throw {
+                if claimed.insert(index) {
+                    cleanup_only_tries.insert(index);
+                    if region.catches.len() == 1 {
+                        tries.push(index);
+                    } else {
+                        inner_tries.push(index);
+                    }
+                } else {
+                    ensure!(
+                        cleanup_only_tries.contains(&index),
+                        "shared monitor cleanup across regions"
+                    );
+                }
             }
         }
         let mut owned = body.clone();
@@ -681,6 +715,21 @@ pub(super) fn analyze(class: &DexClass, code: &DexCode, graph: &Graph) -> Result
             dispatch_join,
             owned,
         });
+    }
+    for (index, region) in code.try_regions.iter().enumerate() {
+        let dispatches_to_any_monitor = region
+            .catches
+            .last()
+            .is_some_and(|(ty, pc)| ty.is_none() && monitor_handlers.contains(&(*pc as usize)))
+            && region.catches[..region.catches.len() - 1]
+                .iter()
+                .all(|(ty, _)| ty.is_some());
+        if dispatches_to_any_monitor {
+            ensure!(
+                claimed.contains(&index),
+                "monitor catch-all protects unrelated effects"
+            );
+        }
     }
     result.sort_by_key(|region| region.enter);
     Ok(result)
@@ -952,9 +1001,10 @@ pub(super) fn declared_method_lock(
     if method.access_flags & 8 == 0 {
         let this_reg = usize::from(code.registers - code.ins);
         aliases.insert(this_reg);
-        // D8/R8 can emit register-only `move-object` aliases of `this` or
-        // constant loads before `monitor-enter` in `ACC_DECLARED_SYNCHRONIZED`
-        // instance methods. None of those have observable pre-lock effects.
+        // D8/R8 can emit register-only `move-object` aliases of `this`
+        // before `monitor-enter` in `ACC_DECLARED_SYNCHRONIZED` instance
+        // methods. Reject unrelated instructions (including constant loads)
+        // before monitor acquisition so whole-method scope stays exact.
         for instruction in &ir.instructions {
             enter = instruction.pc;
             if instruction.opcode == 0x1d {
@@ -974,21 +1024,13 @@ pub(super) fn declared_method_lock(
                         ),
                         _ => (usize::from(words[enter + 1]), usize::from(words[enter + 2])),
                     };
-                    if aliases.contains(&src) {
-                        aliases.insert(dst);
-                    } else {
-                        aliases.remove(&dst);
-                    }
+                    ensure!(
+                        aliases.contains(&src),
+                        "declared synchronization lacks whole-method monitor"
+                    );
+                    aliases.insert(dst);
                 }
-                0x01..=0x06 | 0x12..=0x19 if !instruction.may_throw => {
-                    for write in &instruction.writes {
-                        let first = usize::from(write.register);
-                        for reg in first..first + write.kind.word_count() {
-                            aliases.remove(&reg);
-                        }
-                    }
-                }
-                _ => bail!("effects precede declared method monitor acquisition"),
+                _ => bail!("declared synchronization lacks whole-method monitor"),
             }
         }
     } else {

@@ -5387,7 +5387,7 @@ fn default_writing_object_constructor(
     allow_store_fence: bool,
 ) -> Option<(Arc<str>, bool)> {
     let superclass = class.superclass.as_deref()?;
-    if class.fields.len() > 256
+    if class.fields.len() > 64
         || class.methods.len() > 4096
         || class.access_flags & 1 == 0
         || class.access_flags & (0x200 | 0x400 | 0x4000) != 0

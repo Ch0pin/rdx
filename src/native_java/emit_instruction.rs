@@ -965,7 +965,25 @@ fn emit_instruction(
             );
             let is_static = op >= 0x60;
             let put = if is_static { op >= 0x67 } else { op >= 0x59 };
+            let masked_own_early_put = !initialized
+                && constructor
+                && !is_static
+                && put
+                && owner.as_ref() == class.descriptor.as_ref()
+                && receiver_reg
+                    .and_then(|r| regs.get(r))
+                    .and_then(Option::as_ref)
+                    .is_some_and(|v| {
+                        v.text == "<masked-constructor-this>" && v.ty == class.descriptor.as_ref()
+                    })
+                && class.fields.iter().any(|field| {
+                    !field.is_static
+                        && field.declaring_type == class.descriptor
+                        && field.name.as_ref() == name
+                        && field.field_type.as_ref() == ty.as_ref()
+                });
             let independent_early_field = constructor
+                && !masked_own_early_put
                 && if is_static {
                     !put
                 } else {
@@ -977,29 +995,36 @@ fn emit_instruction(
                 // Emit them in DEX order; single-use adjacent delegation arguments
                 // can be inlined later without repeating or moving a field read.
                 // Java 25 early construction permits assignments to fields
-                // declared in this class, but forbids reading/escaping this.
+                // declared in this class, including inside pre-super branches,
+                // but forbids reading/escaping this.
                 // Keep DEX order: superclass callbacks may observe the write.
-                ensure!(
-                    constructor
-                        && !is_static
-                        && put
-                        && owner.as_ref() == class.descriptor.as_ref()
-                        && register(&regs, receiver_reg.context("missing field receiver")?)?.text
-                            == "this"
-                        && class.fields.iter().any(|field| !field.is_static
-                            && field.declaring_type == class.descriptor
-                            && field.name.as_ref() == name
-                            && field.field_type.as_ref() == ty.as_ref()),
-                    "unsupported field access before constructor initialization"
-                );
+                if !masked_own_early_put {
+                    ensure!(
+                        constructor
+                            && !is_static
+                            && put
+                            && owner.as_ref() == class.descriptor.as_ref()
+                            && register(&regs, receiver_reg.context("missing field receiver")?)?
+                                .text
+                                == "this"
+                            && class.fields.iter().any(|field| !field.is_static
+                                && field.declaring_type == class.descriptor
+                                && field.name.as_ref() == name
+                                && field.field_type.as_ref() == ty.as_ref()),
+                        "unsupported field access before constructor initialization"
+                    );
+                }
                 ensure!(
                     register(&regs, reg)?.text != "this",
                     "uninitialized this escapes through field value"
                 );
                 early_field_writes = true;
+                out.early_field_writes = true;
             }
             let target = if is_static {
                 java_type(owner)?
+            } else if masked_own_early_put {
+                "this".to_string()
             } else {
                 receiver(
                     &register(&regs, receiver_reg.context("missing field receiver")?)?,
@@ -1496,7 +1521,7 @@ fn emit_instruction(
                 }
                 let keyword = if owner.as_ref() == class.descriptor.as_ref() {
                     ensure!(
-                        !early_field_writes,
+                        !early_field_writes && !out.early_field_writes,
                         "field writes before this delegation not reconstructed"
                     );
                     ensure!(

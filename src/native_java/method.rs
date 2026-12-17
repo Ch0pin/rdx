@@ -261,6 +261,9 @@ struct Output {
     opaque_declarations: bool,
     same_object_rethrow_uses: Vec<SameObjectRethrowUse>,
     static_sneaky_rethrow_uses: Vec<StaticSneakyRethrowUse>,
+    /// Shared across forked child outputs within one `render_method` call to cap
+    /// exponential `render()` recursion on pathological unjoined branch trees.
+    render_work: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 #[derive(Clone)]
 struct EmittedLocal {
@@ -293,6 +296,7 @@ impl Output {
             sequence: self.sequence,
             indent: self.indent,
             reserved_names: self.reserved_names.clone(),
+            render_work: self.render_work.clone(),
             ..Self::default()
         }
     }
@@ -4654,6 +4658,9 @@ struct Graph {
     switch_continuation_tail: Option<switch_continuation_tail::Plan>,
     nested_switch_continuations: Vec<switch_continuation_tail::Plan>,
     nested_switch_identity: Option<nested_switch_continuation::CodeIdentity>,
+    /// Maps an inner loop header inside a certified `nested_switch_continuation`
+    /// whose sole non-terminal exit jumps backwards to `(outer_header, continue_tail)`.
+    switch_nested_exits: std::collections::HashMap<usize, (usize, usize)>,
     constructor_throw_tails: Vec<constructor_throw_tails::Plan>,
     initializer_exits: Option<super::initializer_exits::Plan>,
     caught_source_site: Option<usize>,
@@ -5701,6 +5708,7 @@ impl Graph {
             switch_continuation_tail: None,
             nested_switch_continuations: Vec::new(),
             nested_switch_identity: None,
+            switch_nested_exits: Default::default(),
             constructor_throw_tails: Vec::new(),
             initializer_exits: None,
             caught_source_site: None,
@@ -6828,7 +6836,14 @@ impl Graph {
                     // A while loop can test its exit after a branch or part of
                     // its body. Preserve instruction order and emit explicit
                     // breaks rather than moving that test to the header.
-                    if exit != words.len() && !graph.targets[start..latch].contains(&Some(exit)) {
+                    let has_switch_exit = graph.switches[start..latch]
+                        .iter()
+                        .flatten()
+                        .any(|switch| switch.cases.iter().any(|&(_, target)| target == exit));
+                    if exit != words.len()
+                        && !graph.targets[start..latch].contains(&Some(exit))
+                        && !has_switch_exit
+                    {
                         let exits: std::collections::BTreeSet<_> = graph.targets[start..latch]
                             .iter()
                             .flatten()
@@ -6838,7 +6853,20 @@ impl Graph {
                         if exits.is_empty() && graph.terminal_loop_body(start, latch, words)? {
                             // The physical latch fallthrough belongs to a sibling
                             // region. Every actual normal edge stays in this loop
-                            // or terminates, so it has no continuation exit.
+                            // or terminates (including via backward non-reentering
+                            // tails), so it has no continuation exit.
+                        } else if exits.is_empty()
+                            && let Some((outer_header, continue_tail)) =
+                                graph.switch_continuation_backward_exit(start, latch, words)?
+                        {
+                            // An inner loop inside a certified switch-continuation
+                            // loop may exit backwards to the enclosing loop's shared
+                            // continue tail (e.g. skipChildren(); continue;). Keep
+                            // the physical fallthrough as its span bound and carry
+                            // exit liveness against `continue_tail`.
+                            graph
+                                .switch_nested_exits
+                                .insert(start, (outer_header, continue_tail));
                         } else if exits.len() > 1
                             && handlers.is_empty()
                             && let Some(continuation) =
@@ -6912,7 +6940,9 @@ impl Graph {
                                             && !graph.pure_exit_tail(*to, common, words)
                                     })
                                 })
-                        });
+                        }) || loop_bounds
+                            .keys()
+                            .any(|&other| (exit..common).contains(&other));
                     if shared_tail {
                         None
                     } else {
@@ -7089,6 +7119,10 @@ impl Graph {
                     // A shared bare return after the loop is a method exit,
                     // not a second loop continuation. It can be emitted in place.
                     if to == exit
+                        || graph
+                            .switch_nested_exits
+                            .get(&start)
+                            .is_some_and(|&(_, target)| target == to)
                         || region.post_latch_return(to, &graph.widths, words)
                         || (!(start..body_end).contains(&to)
                             && graph.non_reentering_tail(to, start..body_end, words)?)
@@ -7241,12 +7275,15 @@ impl Graph {
                         }
                         if (region.start..region.body_end(&graph.widths)).contains(&pc) {
                             // A switch wholly contained in the body can use its
-                            // ordinary Java break. Loop-targeting switch arms need
-                            // explicit labeled exits and remain unsupported.
-                            switch
-                                .cases
-                                .iter()
-                                .all(|(_, target)| (region.start..=region.latch).contains(target))
+                            // ordinary Java break. A header switch-exit loop
+                            // (certified by `switch_feedback::prove` at render
+                            // time) may also target `region.exit`.
+                            let switch_exit_allowed =
+                                graph.switch_exit_loop_switch(*region, words) == Some(pc);
+                            switch.cases.iter().all(|(_, target)| {
+                                (region.start..=region.latch).contains(target)
+                                    || (switch_exit_allowed && *target == region.exit)
+                            })
                         } else {
                             switch.cases.iter().all(|(_, target)| {
                                 !(region.start + 1..region.body_end(&graph.widths)).contains(target)
@@ -7932,7 +7969,13 @@ impl Graph {
         let mut pending = vec![start];
         while let Some(pc) = pending.pop() {
             self.tick()?;
-            if !(start..end).contains(&pc) || self.widths[pc] == 0 || self.payloads[pc] {
+            if !(start..end).contains(&pc) {
+                if pc < start && self.non_reentering_tail(pc, start..end, words)? {
+                    continue;
+                }
+                return Ok(false);
+            }
+            if self.widths[pc] == 0 || self.payloads[pc] {
                 return Ok(false);
             }
             if seen[pc] {
@@ -7954,6 +7997,125 @@ impl Graph {
             }
         }
         Ok(true)
+    }
+
+    /// Recognizes an unprotected unconditional-latch inner loop wholly owned by
+    /// a certified `nested_switch_continuation` whose only non-terminal exit
+    /// jumps backwards to a single `continue_tail < start` inside the enclosing
+    /// switch iteration that flows acyclically to the outer loop header (or
+    /// terminates) without re-entering this inner loop.
+    fn switch_continuation_backward_exit(
+        &self,
+        start: usize,
+        latch: usize,
+        words: &[u16],
+    ) -> Result<Option<(usize, usize)>> {
+        if !matches!(words[latch] as u8, 0x28..=0x2a) {
+            return Ok(None);
+        }
+        let end = latch + self.widths[latch];
+        if self
+            .protected
+            .iter()
+            .any(|region| region.start < end && region.end > start)
+        {
+            return Ok(None);
+        }
+        let Some(plan) = self.nested_switch_continuations.iter().find(|plan| {
+            plan.header < start
+                && plan.latch + self.widths[plan.latch] <= start
+                && end <= plan.exit
+                && plan.owned.contains(&start)
+        }) else {
+            return Ok(None);
+        };
+        let mut seen = vec![false; words.len()];
+        let mut pending = vec![start];
+        let mut backward_target: Option<usize> = None;
+        while let Some(pc) = pending.pop() {
+            self.tick()?;
+            if !(start..end).contains(&pc) {
+                if self.non_reentering_tail(pc, start..end, words)? {
+                    continue;
+                }
+                if pc >= start || !plan.owned.contains(&pc) {
+                    return Ok(None);
+                }
+                match backward_target {
+                    None => backward_target = Some(pc),
+                    Some(existing) if existing == pc => {}
+                    Some(_) => return Ok(None),
+                }
+                continue;
+            }
+            if self.widths[pc] == 0 || self.payloads[pc] || !plan.owned.contains(&pc) {
+                return Ok(None);
+            }
+            if seen[pc] {
+                continue;
+            }
+            seen[pc] = true;
+            let op = words[pc] as u8;
+            if matches!(op, 0x0e..=0x11 | 0x27) {
+                continue;
+            }
+            if let Some(switch) = &self.switches[pc] {
+                pending.extend(switch.cases.iter().map(|(_, target)| *target));
+            }
+            if let Some(target) = self.targets[pc] {
+                if !(start..end).contains(&target)
+                    && !self.non_reentering_tail(target, start..end, words)?
+                    && !plan.edges.contains(&(pc, target))
+                {
+                    return Ok(None);
+                }
+                pending.push(target);
+            }
+            if !matches!(op, 0x28..=0x2a) {
+                pending.push(pc + self.widths[pc]);
+            }
+        }
+        let Some(continue_tail) = backward_target else {
+            return Ok(None);
+        };
+        if continue_tail != plan.header {
+            let mut tail_seen = std::collections::BTreeSet::new();
+            let mut tail_pending = vec![continue_tail];
+            while let Some(pc) = tail_pending.pop() {
+                self.tick()?;
+                if pc == plan.header {
+                    continue;
+                }
+                if (start..end).contains(&pc)
+                    || !plan.owned.contains(&pc)
+                    || self.widths[pc] == 0
+                    || self.payloads[pc]
+                    || self.switches[pc].is_some()
+                {
+                    return Ok(None);
+                }
+                if !tail_seen.insert(pc) {
+                    continue;
+                }
+                if tail_seen.len() > 64 {
+                    return Ok(None);
+                }
+                let op = words[pc] as u8;
+                if matches!(op, 0x0e..=0x11 | 0x27) {
+                    continue;
+                }
+                if let Some(target) = self.targets[pc] {
+                    if target != plan.header && target <= pc {
+                        return Ok(None);
+                    }
+                    tail_pending.push(target);
+                }
+                if !matches!(op, 0x28..=0x2a) {
+                    tail_pending.push(pc + self.widths[pc]);
+                }
+            }
+        }
+        Ok(Some((plan.header, continue_tail)))
     }
 
     fn terminal_child_feedback(&self, start: usize, from: usize, to: usize) -> bool {
@@ -8016,6 +8178,7 @@ impl Graph {
                     .crossing_terminal_loop_end(words, *region, stop)
                     .is_none()
                     && !self.terminal_loop_body(region.start, region.latch, words)?
+                    && !self.switch_nested_exits.contains_key(&region.start)
                 {
                     pending.push(region.exit);
                 }
@@ -8038,6 +8201,233 @@ impl Graph {
             }
         }
         Ok(seen)
+    }
+    /// Recognize a bounded straight-line out-of-line taken arm (`target..end_goto`)
+    /// that jumps back via an acyclic backward `goto` to `rejoin` in
+    /// `fallthrough..target`, with a closed fallthrough arm `[fallthrough..rejoin]`.
+    /// This avoids exponential tail duplication on D8/Redex cold-block layouts
+    /// (e.g., `hashCode()` chains and pre-`super()` constructor argument branches).
+    /// Recognizes an unprotected unconditional-latch loop whose straight-line
+    /// header ends at a `packed-switch`/`sparse-switch` containing an exit case
+    /// targeting `region.exit == region.latch + width` (e.g. `kotlinx.serialization`
+    /// `deserialize` loops). Full CFG/SSA ownership is still certified by
+    /// `switch_feedback::prove` inside `render_switch`.
+    fn switch_exit_loop_switch(&self, region: Loop, words: &[u16]) -> Option<usize> {
+        if region.guard.is_some()
+            || region.tail.is_some()
+            || !matches!(words[region.latch] as u8, 0x28..=0x2a)
+            || region.exit != region.latch + self.widths[region.latch]
+            || self
+                .protected
+                .iter()
+                .any(|p| p.start < region.exit && p.end > region.start)
+        {
+            return None;
+        }
+        let mut pos = region.start;
+        while pos < region.latch
+            && self.targets[pos].is_none()
+            && self.switches[pos].is_none()
+            && !matches!(words[pos] as u8, 0x0e..=0x11 | 0x27)
+        {
+            let width = self.widths[pos];
+            if width == 0 {
+                return None;
+            }
+            pos += width;
+        }
+        let switch = self.switches.get(pos)?.as_ref()?;
+        switch
+            .cases
+            .iter()
+            .any(|&(_, target)| target == region.exit)
+            .then_some(pos)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn out_of_line_taken_arm(
+        &self,
+        branch_pc: usize,
+        fallthrough: usize,
+        target: usize,
+        stop: usize,
+        words: &[u16],
+        method: &DexMethod,
+        suppressed_loop: Option<LoopContext<'_>>,
+    ) -> Result<Option<(usize, usize)>> {
+        let arm_limit =
+            suppressed_loop.map_or(words.len(), |context| context.exit.min(words.len()));
+        if target <= fallthrough || target >= arm_limit {
+            return Ok(None);
+        }
+        if let Some(context) = suppressed_loop
+            && !(context.start <= target && target < context.exit)
+        {
+            return Ok(None);
+        }
+        let mut cursor = target;
+        let mut steps = 0usize;
+        let mut path = Vec::new();
+        while cursor < arm_limit && steps < 64 {
+            let width = self.widths[cursor];
+            if width == 0 {
+                return Ok(None);
+            }
+            if !same_try_ownership(method, branch_pc, [cursor]) {
+                return Ok(None);
+            }
+            if self.switches[cursor].is_some() {
+                return Ok(None);
+            }
+            if let Some(context) = suppressed_loop
+                && cursor >= context.exit
+            {
+                return Ok(None);
+            }
+            // Do not absorb instructions owned by a different loop than the branch.
+            if self.loops.iter().any(|region| {
+                let cursor_in = region.start <= cursor && cursor < region.exit;
+                let branch_in = region.start <= branch_pc && branch_pc < region.exit;
+                cursor_in != branch_in
+            }) {
+                return Ok(None);
+            }
+            let op = words[cursor] as u8;
+            if matches!(op, 0x0d..=0x11 | 0x27 | 0x32..=0x3d) {
+                return Ok(None);
+            }
+            if matches!(op, 0x28..=0x2a) {
+                let Some(rejoin) = self.targets[cursor] else {
+                    return Ok(None);
+                };
+                if !self.acyclic_backwards.contains(&cursor)
+                    || rejoin < fallthrough
+                    || rejoin >= target
+                    || rejoin > stop
+                    || self.widths[rejoin] == 0
+                    || !same_try_ownership(method, branch_pc, [rejoin])
+                {
+                    return Ok(None);
+                }
+                if let Some(context) = suppressed_loop
+                    && rejoin >= context.exit
+                {
+                    return Ok(None);
+                }
+                // Keep whole-loop ownership intact at the rejoin point.
+                if self.loops.iter().any(|region| {
+                    (region.start < rejoin
+                        && rejoin < region.exit
+                        && (fallthrough <= region.start || target <= region.start))
+                        || (region.start == rejoin
+                            && region.guard.is_some_and(|guard| {
+                                self.primary_backward_pure_exit(
+                                    guard,
+                                    region.start,
+                                    region.latch,
+                                    words,
+                                    &[],
+                                )
+                                .is_some_and(|plan| {
+                                    plan.join == region.exit
+                                        && (plan.path.contains(&fallthrough)
+                                            || plan.path.contains(&target))
+                                })
+                            }))
+                }) {
+                    return Ok(None);
+                }
+                // Ensure the fallthrough arm stays closed up to `rejoin`,
+                // optionally allowing bounded (<= 4) internal conditional
+                // branches that also target the exact same out-of-line arm
+                // `target` (provided any other internal branch closes cleanly
+                // within `rejoin` so rendering `fallthrough..rejoin` never
+                // crosses the `rejoin` boundary).
+                if self.region_is_closed(fallthrough, rejoin, words)?.is_some() {
+                    let mut seen = vec![false; words.len()];
+                    let mut pending = vec![fallthrough];
+                    let mut shared_jumps = 0usize;
+                    let mut closed = true;
+                    while let Some(pc) = pending.pop() {
+                        self.tick()?;
+                        if pc == rejoin {
+                            continue;
+                        }
+                        if !(fallthrough..rejoin).contains(&pc)
+                            || self.widths[pc] == 0
+                            || self.payloads[pc]
+                        {
+                            closed = false;
+                            break;
+                        }
+                        if seen[pc] {
+                            continue;
+                        }
+                        seen[pc] = true;
+                        if self.loops.iter().any(|l| l.start == pc) {
+                            closed = false;
+                            break;
+                        }
+                        let inner_op = words[pc] as u8;
+                        if matches!(inner_op, 0x0e..=0x11 | 0x27) {
+                            continue;
+                        }
+                        if self.switches[pc].is_some() {
+                            closed = false;
+                            break;
+                        }
+                        if matches!(inner_op, 0x28..=0x2a) {
+                            let Some(to) = self.navigation_target(pc) else {
+                                closed = false;
+                                break;
+                            };
+                            if to != rejoin {
+                                closed = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if let Some(to) = self.navigation_target(pc) {
+                            if to == target {
+                                if !same_try_ownership(method, pc, [target, rejoin]) {
+                                    closed = false;
+                                    break;
+                                }
+                                shared_jumps += 1;
+                                if shared_jumps > 4 {
+                                    closed = false;
+                                    break;
+                                }
+                            } else if to > pc
+                                && to <= rejoin
+                                && self.join(pc + self.widths[pc], to, rejoin, words).is_ok()
+                            {
+                                pending.push(to);
+                            } else {
+                                closed = false;
+                                break;
+                            }
+                        }
+                        pending.push(pc + self.widths[pc]);
+                    }
+                    if !closed {
+                        return Ok(None);
+                    }
+                }
+                // Ensure no instruction inside the cold arm is also a loop header.
+                if path
+                    .iter()
+                    .any(|&p| self.loops.iter().any(|region| region.start == p))
+                {
+                    return Ok(None);
+                }
+                return Ok(Some((cursor, rejoin)));
+            }
+            path.push(cursor);
+            cursor += width;
+            steps += 1;
+        }
+        Ok(None)
     }
     fn join(&self, a: usize, b: usize, stop: usize, words: &[u16]) -> Result<usize> {
         // A node reached from both entries is not necessarily their shared tail:
@@ -8143,6 +8533,7 @@ impl Graph {
                     .crossing_terminal_loop_end(words, *region, stop)
                     .is_none()
                     && !self.terminal_loop_body(region.start, region.latch, words)?
+                    && !self.switch_nested_exits.contains_key(&region.start)
                 {
                     pending.push(region.exit);
                 }
@@ -9451,7 +9842,7 @@ fn reconstruct_inner(
         .map(|region| region.start as usize..region.end as usize)
         .collect();
     if monitor_candidate {
-        graph.synchronized = synchronized::analyze(code, &graph)?;
+        graph.synchronized = synchronized::analyze(class, code, &graph)?;
     }
     ensure!(
         method.access_flags & 0x20 == 0,
@@ -9716,9 +10107,10 @@ fn loop_invariant_registers(
     use std::collections::VecDeque;
     let count = code.registers as usize;
     let words = &code.instructions;
-    let end = graph
-        .switch_continuation(region)
-        .map_or_else(|| region.body_end(&graph.widths), |p| p.exit);
+    let end = graph.switch_continuation(region).map_or_else(
+        || region.exit.max(region.body_end(&graph.widths)),
+        |p| p.exit,
+    );
     if count.checked_mul(end - region.start)? > 1_000_000 {
         return None;
     }
@@ -9932,6 +10324,7 @@ fn render_parent_continue_child(
     out: &mut Output,
     depth: usize,
     parent: LoopContext<'_>,
+    exception_slots: Option<&[Option<Value>]>,
 ) -> Result<(Vec<Option<Value>>, bool)> {
     ensure!(depth <= 28, "parent-continue nesting exceeds budget");
     let code = method
@@ -9942,6 +10335,22 @@ fn render_parent_continue_child(
         parent_continue::validate(code, plan) && parent.start == plan.parent,
         "parent-continue raw proof differs"
     );
+    ensure!(
+        exception_slots.is_none() || plan.terminal_success.is_none(),
+        "protected parent-continue child cannot use terminal success escape"
+    );
+    if let Some(slots) = exception_slots {
+        let writes = graph
+            .written_in(code, plan.child, plan.bound + graph.widths[plan.bound])
+            .context("unknown protected parent-continue writes")?;
+        ensure!(
+            slots
+                .iter()
+                .enumerate()
+                .all(|(r, slot)| slot.is_none() || !writes[r]),
+            "loop writes handler-visible register"
+        );
+    }
     ensure!(
         plan.widths
             .iter()
@@ -9997,7 +10406,7 @@ fn render_parent_continue_child(
         depth + 1,
         true,
         Some(child),
-        None,
+        exception_slots,
     )?;
     ensure!(!terminal, "parent-continue header terminates before guard");
     let cond = graph.test(&code.instructions, plan.child_guard, false, &header)?;
@@ -10018,7 +10427,7 @@ fn render_parent_continue_child(
         depth + 1,
         true,
         Some(child),
-        None,
+        exception_slots,
     )?;
     if !terminal {
         if let Some(start) = plan.terminal_success {
@@ -10062,7 +10471,7 @@ fn render_parent_continue_child(
                 depth + 1,
                 true,
                 Some(child),
-                None,
+                exception_slots,
             )?;
             ensure!(
                 !returned,
@@ -10572,7 +10981,12 @@ fn render_loop(
             "switch continuation ownership differs from canonical CFG"
         );
     }
-    let body_stop = continuation.map_or(region.latch, |p| p.exit);
+    let switch_exit_loop = graph.switch_exit_loop_switch(region, words).is_some();
+    let body_stop = if switch_exit_loop {
+        region.exit
+    } else {
+        continuation.map_or(region.latch, |p| p.exit)
+    };
     if let Some(guard) = region.guard
         && graph
             .target(guard)?
@@ -10635,20 +11049,22 @@ fn render_loop(
         "loop overlaps protected region: loop={region:x?}; in_try={in_try}; tries={:x?}",
         method.code.as_ref().unwrap().try_regions
     );
+    let switch_nested_exit = graph.switch_nested_exits.get(&region.start).copied();
+    let liveness_exit = switch_nested_exit.map_or(region.exit, |(_, target)| target);
     let no_snapshots = vec![None; regs.len()];
     let exception_context = in_try.then_some(no_snapshots.as_slice());
     // A direct common-exit cast proves incoming DEX zero is null. Normalize
     // before allocating header and exit locals so a zero-iteration guard does
     // not copy an int local into a reference join. Primitive uses still reject.
-    let exit_cast_register = if region.exit == words.len() {
+    let exit_cast_register = if liveness_exit == words.len() {
         None
-    } else if let Some(instruction) = graph.instruction(region.exit)? {
+    } else if let Some(instruction) = graph.instruction(liveness_exit)? {
         (instruction.opcode == 0x1f)
             .then(|| decoded_array_type(instruction, regs.len()).map(|cast| cast.dst))
             .transpose()?
     } else {
         words
-            .get(region.exit)
+            .get(liveness_exit)
             .and_then(|word| (*word as u8 == 0x1f).then_some((*word >> 8) as usize))
     };
     if let Some(r) = exit_cast_register
@@ -10705,7 +11121,9 @@ fn render_loop(
             }
         }
     }
-    let has_break = if !graph.shared_loops.is_empty() {
+    let has_break = if switch_nested_exit.is_some() || switch_exit_loop {
+        true
+    } else if !graph.shared_loops.is_empty() {
         graph
             .shared_loop_edges
             .iter()
@@ -10724,7 +11142,7 @@ fn render_loop(
     let header_exit = continuation.is_some()
         || (region.guard.is_some() || posttest)
             && (0..regs.len()).any(|r| {
-                graph.live_at(region.exit, r)
+                graph.live_at(liveness_exit, r)
                     && (slots[r].is_none() || header_needed.is_some_and(|needed| !needed[r]))
             });
     let reference_exit = lifetime
@@ -10751,7 +11169,7 @@ fn render_loop(
             // below retain their original execution order and effects.
             if continuation.is_some()
                 || (0..regs.len()).any(|r| {
-                    graph.live_at(region.exit, r)
+                    graph.live_at(liveness_exit, r)
                         && (regs[r].is_none() || (header_exit && slots[r].is_none()))
                 })
             {
@@ -10881,7 +11299,7 @@ fn render_loop(
                     region.exit,
                 );
                 for (r, value) in header.iter().enumerate() {
-                    if !graph.live_at(region.exit, r)
+                    if !graph.live_at(liveness_exit, r)
                         || (continuation.is_none()
                             && exit_entry[r].is_some()
                             && !(header_exit && slots[r].is_none()))
@@ -10904,11 +11322,11 @@ fn render_loop(
                         seed.text = "null".into();
                     }
                     if seed.literal == Some(0)
-                        && if let Some(instruction) = graph.instruction(region.exit)? {
+                        && if let Some(instruction) = graph.instruction(liveness_exit)? {
                             instruction.opcode == 0x1f
                                 && decoded_array_type(instruction, regs.len())?.dst == r
                         } else {
-                            words.get(region.exit).is_some_and(|word| {
+                            words.get(liveness_exit).is_some_and(|word| {
                                 *word as u8 == 0x1f && (*word >> 8) as usize == r
                             })
                         }
@@ -10984,13 +11402,14 @@ fn render_loop(
                 }
             }
             ensure!(
-                (0..regs.len()).all(|r| !graph.live_at(region.exit, r) || exit_entry[r].is_some()),
+                (0..regs.len())
+                    .all(|r| !graph.live_at(liveness_exit, r) || exit_entry[r].is_some()),
                 "loop exit value has no established entry type"
             );
             Some(loop_slots_impl(
                 &exit_entry,
                 graph,
-                region.exit,
+                liveness_exit,
                 out,
                 exit_written.as_deref(),
                 None,
@@ -11004,7 +11423,7 @@ fn render_loop(
     let context = LoopContext {
         start: region.start,
         slots: &carry_slots,
-        exit: region.exit,
+        exit: liveness_exit,
         exit_slots: exit_slots.as_ref().unwrap_or(&slots),
     };
     let mut body = Output {
@@ -11086,6 +11505,7 @@ fn render_loop(
             exception_context,
         )?
     };
+    let mut post_body_exit_slots: Option<Vec<Option<Value>>> = None;
     if returned {
         // Every body path ends in a return/throw or an explicit continue. The
         // forward header guard still provides the loop's ordinary exit path.
@@ -11188,7 +11608,39 @@ fn render_loop(
         let cond = graph.test(words, region.latch, true, &values)?;
         // Evaluate the condition before rewriting the loop slots.
         let test = body.local("Z", &cond, &[])?;
-        if exit_slots.is_none() {
+        let mut newly_carried = vec![None; regs.len()];
+        let mut has_post_body_defs = false;
+        if exit_slots.is_none() && !has_break {
+            out.sequence = body.sequence;
+            let mut merged = slots.clone();
+            for (r, value) in values.iter().enumerate() {
+                let Some(value) = value else { continue };
+                if value.ty == "<wide-tail>" || slots[r].is_some() {
+                    continue;
+                }
+                let live = graph.live_at(liveness_exit, r)
+                    || (wide(&value.ty) && graph.live_at(liveness_exit, r + 1));
+                if !live {
+                    continue;
+                }
+                if wide(&value.ty) && slots.get(r + 1).is_some_and(Option::is_some) {
+                    continue;
+                }
+                if value.literal.is_some() || value.wide_literal.is_some() {
+                    assign(&mut merged, r, value.clone())?;
+                } else {
+                    let slot = out.uninitialized_local(&value.ty)?;
+                    assign(&mut newly_carried, r, slot.clone())?;
+                    assign(&mut merged, r, slot)?;
+                }
+                has_post_body_defs = true;
+            }
+            body.sequence = out.sequence;
+            if has_post_body_defs {
+                post_body_exit_slots = Some(merged);
+            }
+        }
+        if exit_slots.is_none() && !has_post_body_defs {
             graph.carry_loop_values(&carry_slots, &values, &mut body)?;
         }
         body.line(&format!("if ({}) {{", test.text), &[]);
@@ -11197,13 +11649,21 @@ fn render_loop(
             // Snapshot exit values before rewriting possibly aliased header
             // slots on the continuation path.
             graph.carry_loop_values(exit_slots, &values, &mut body)?;
+        } else if has_post_body_defs {
+            graph.carry_loop_values(&newly_carried, &values, &mut body)?;
+            graph.carry_loop_values(&carry_slots, &values, &mut body)?;
         }
         body.line("break;", &[]);
         body.indent -= 1;
         body.line("}", &[]);
-        if exit_slots.is_some() {
+        if exit_slots.is_some() || has_post_body_defs {
             graph.carry_loop_values(&carry_slots, &values, &mut body)?;
         }
+    } else if switch_exit_loop {
+        // Every non-exit switch arm returned/continued to the header; falling
+        // out of the switch means the exit case matched.
+        graph.carry_loop_values(exit_slots.as_ref().unwrap_or(&slots), &values, &mut body)?;
+        body.line("break;", &[]);
     } else {
         graph.carry_loop_values(&carry_slots, &values, &mut body)?;
     }
@@ -11215,7 +11675,7 @@ fn render_loop(
         out.text.len() <= 4 * 1024 * 1024,
         "reconstructed method exceeds output budget"
     );
-    Ok(exit_slots.unwrap_or(slots))
+    Ok(exit_slots.or(post_body_exit_slots).unwrap_or(slots))
 }
 
 fn sync_exception_registers(
@@ -14626,6 +15086,14 @@ fn render(
     exception_slots: Option<&[Option<Value>]>,
 ) -> Result<(Vec<Option<Value>>, bool)> {
     let render_entry = pc;
+    let render_steps = out
+        .render_work
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    ensure!(
+        render_steps <= 65_536,
+        "control flow analysis exceeds work budget"
+    );
     out.sequence = out.sequence.max(graph.local_sequence_floor);
     out.reserved_names = graph.reserved_names.clone();
     ensure!(
@@ -14912,7 +15380,6 @@ fn render(
                 initialized
                     && pending.is_none()
                     && allocation.is_none()
-                    && exception_slots.is_none()
                     && class_captures.is_empty(),
                 "parent-continue child interrupts instruction state"
             );
@@ -14929,6 +15396,7 @@ fn render(
                 out,
                 depth + 1,
                 suppressed_loop.unwrap(),
+                exception_slots,
             );
         }
         if let Some(plan) = &graph.parent_prefix
@@ -15155,6 +15623,36 @@ fn render(
                     exception_slots,
                 )?;
                 ensure!(result.1, "extended loop exit does not terminate");
+                return Ok(result);
+            }
+            if let Some((outer_header, continue_tail)) =
+                graph.switch_nested_exits.get(&region.start).copied()
+            {
+                let outer = suppressed_loop
+                    .filter(|ctx| ctx.start == outer_header)
+                    .context("switch nested loop exit lost enclosing loop context")?;
+                if continue_tail == outer_header {
+                    graph.carry_loop_values(outer.slots, &regs, out)?;
+                    out.line("continue;", &[]);
+                    return Ok((regs, true));
+                }
+                let result = render(
+                    class,
+                    method,
+                    graph,
+                    continue_tail,
+                    stop,
+                    regs,
+                    out,
+                    depth + 1,
+                    initialized,
+                    Some(outer),
+                    exception_slots,
+                )?;
+                ensure!(
+                    result.1,
+                    "switch nested loop continuation does not terminate"
+                );
                 return Ok(result);
             }
             if region.exit == words.len()
@@ -16613,8 +17111,22 @@ fn render(
                 suppressed_loop.is_none_or(|context| target >= context.start),
                 "unproven backward loop escape"
             );
+            let early_out_of_line = if target > stop {
+                graph.out_of_line_taken_arm(
+                    pc,
+                    pc + width,
+                    target,
+                    stop,
+                    words,
+                    method,
+                    suppressed_loop,
+                )?
+            } else {
+                None
+            };
             ensure!(
-                (target > pc || graph.acyclic_backwards.contains(&pc)) && target <= stop,
+                (target > pc || graph.acyclic_backwards.contains(&pc))
+                    && (target <= stop || early_out_of_line.is_some()),
                 "branch crosses region boundary: {pc:04x} -> {target:04x}, stop {stop:04x}, backward proven {}",
                 graph.acyclic_backwards.contains(&pc)
             );
@@ -16707,7 +17219,7 @@ fn render(
                 .then(|| condition_chain::plan(method.code.as_ref().unwrap(), pc))
                 .flatten()
                 .filter(|chain| chain.fallthrough <= stop && chain.target <= stop);
-            let (condition, inverse, fallthrough, join) = if let Some(chain) = chain {
+            let (condition, inverse, fallthrough, yes_stop, join) = if let Some(chain) = chain {
                 ensure!(
                     condition_chain::matches(method.code.as_ref().unwrap(), &chain)
                         && chain.target == target
@@ -16769,9 +17281,23 @@ fn render(
                 branch_regs = chain_regs;
                 let condition = predicates.join(" || ");
                 let inverse = format!("!({condition})");
-                let join = graph.join(chain.fallthrough, target, stop, words)?;
-                (condition, inverse, chain.fallthrough, join)
-            } else if let Some(diamond) = graph.shared_branch(pc)? {
+                if let Some((end_goto, rejoin)) = graph.out_of_line_taken_arm(
+                    pc,
+                    chain.fallthrough,
+                    target,
+                    stop,
+                    words,
+                    method,
+                    suppressed_loop,
+                )? {
+                    (condition, inverse, chain.fallthrough, end_goto, rejoin)
+                } else {
+                    let join = graph.join(chain.fallthrough, target, stop, words)?;
+                    (condition, inverse, chain.fallthrough, join, join)
+                }
+            } else if early_out_of_line.is_none()
+                && let Some(diamond) = graph.shared_branch(pc)?
+            {
                 let instruction = instruction.context("shared diamond lacks decoded condition")?;
                 let (left, right) = decoded_condition_sources(instruction, regs.len())?;
                 ensure!(diamond.join <= stop, "shared diamond join crosses region");
@@ -16780,30 +17306,50 @@ fn render(
                     condition_sources(op ^ 1, left, right, &branch_regs)?,
                     diamond.fallthrough,
                     diamond.join,
+                    diamond.join,
                 )
             } else {
+                let fallthrough = pc + width;
+                let (yes_stop, join) = if let Some((end_goto, rejoin)) = match early_out_of_line {
+                    Some(found) => Some(found),
+                    None => graph.out_of_line_taken_arm(
+                        pc,
+                        fallthrough,
+                        target,
+                        stop,
+                        words,
+                        method,
+                        suppressed_loop,
+                    )?,
+                } {
+                    (end_goto, rejoin)
+                } else {
+                    let join = graph.join(fallthrough, target, stop, words)?;
+                    (join, join)
+                };
                 (
                     condition(op, a, &branch_regs)?,
                     self::condition(op ^ 1, a, &branch_regs)?,
-                    pc + width,
-                    graph.join(pc + width, target, stop, words)?,
+                    fallthrough,
+                    yes_stop,
+                    join,
                 )
             };
             if initialized
                 && graph.protected.is_empty()
                 && matches!(condition.as_str(), "true" | "false")
             {
-                let selected = if condition == "true" {
-                    target
+                let (selected, selected_stop) = if condition == "true" {
+                    (target, yes_stop)
                 } else {
-                    fallthrough
+                    (fallthrough, join)
                 };
                 let (selected_regs, terminal) = render(
                     class,
                     method,
                     graph,
                     selected,
-                    join,
+                    selected_stop,
                     regs,
                     out,
                     depth + 1,
@@ -16822,17 +17368,28 @@ fn render(
                 // Keep initialization outside both arms. Masking rejects any
                 // reads/escapes/delegation through this, and this write proof
                 // prevents resurrecting a overwritten or invalidated receiver.
-                let written = super::liveness::written_in(
-                    method.code.as_ref().unwrap(),
-                    (pc + width).min(target),
-                    join,
-                )
-                .context("constructor branch writes unknown")?;
+                let code = method.code.as_ref().unwrap();
+                let (arm_a, arm_b) = if yes_stop != join {
+                    (
+                        super::liveness::written_in(code, fallthrough, join)
+                            .context("constructor branch writes unknown")?,
+                        Some(
+                            super::liveness::written_in(code, target, yes_stop)
+                                .context("constructor branch writes unknown")?,
+                        ),
+                    )
+                } else {
+                    (
+                        super::liveness::written_in(code, (pc + width).min(target), join)
+                            .context("constructor branch writes unknown")?,
+                        None,
+                    )
+                };
                 ensure!(
                     regs.iter().enumerate().all(|(index, value)| value
                         .as_ref()
                         .is_none_or(|value| value.text != "this")
-                        || !written[index]),
+                        || (!arm_a[index] && arm_b.as_ref().is_none_or(|written| !written[index]))),
                     "constructor branch overwrites receiver"
                 );
             }
@@ -16846,7 +17403,7 @@ fn render(
                 method,
                 graph,
                 target,
-                join,
+                yes_stop,
                 branch_regs.clone(),
                 &mut yes,
                 depth + 1,
@@ -24978,9 +25535,442 @@ mod tests {
         let (c, m) = fixture(words, 2, 1, vec!["I".into()], "I");
         let body = reconstruct("sample.Example", &c, &m).unwrap();
         assert!(!body.text.contains("while"), "{}", body.text);
-        assert!(body.text.contains("1 + (3)"), "{}", body.text);
-        assert!(body.text.contains("2 + (3)"), "{}", body.text);
+        assert!(body.text.contains("= 1;"), "{}", body.text);
+        assert!(body.text.contains("= 2;"), "{}", body.text);
+        assert_eq!(body.text.matches("+ (3)").count(), 1, "{}", body.text);
         assert_eq!(body.text.matches("return ").count(), 1);
+    }
+
+    #[test]
+    fn out_of_line_taken_arm_chain_rejoins_without_exponential_duplication() {
+        // Chain of 10 sequential branches whose taken arms live out-of-line at
+        // the bottom of the method and jump backwards to the next join point
+        // (the Kotlin/D8 hashCode pattern). Without out_of_line_taken_arm this
+        // explodes into 2^10 duplicated tails.
+        // v0 = accumulator, v1 = temp, v2 = p0 (int)
+        let stages = 10usize;
+        let mut words: Vec<u16> = vec![0x0012]; // 0: const/4 v0, 0
+        // Each stage (5 words):
+        //   +0: if-eqz v2, @cold_i (2 words)
+        //   +2: const/4 v1, 1 (1 word)
+        //   +3: add-int/2addr v0, v1 (1 word) -> 0xb0, dst=v0, src=v1 => 0x10b0
+        //   +4: nop (1 word, keeps join offset distinct)
+        // Wait: even simpler, 4 words per stage:
+        //   +0: if-eqz v2, @cold_i (2 words)
+        //   +2: const/4 v1, 1 (1 word)
+        //   +3: add-int/2addr v0, v1 (1 word)  <-- rejoin point!
+        // Tail: return v0 (1 word)
+        // Cold arms (3 words each): const/4 v1, 2 (1 word); goto/16 @rejoin_i (2 words)
+        let tail_pc = 1 + stages * 4;
+        let cold_base = tail_pc + 1;
+        for i in 0..stages {
+            let branch_pc = 1 + i * 4;
+            let cold_pc = cold_base + i * 3;
+            let rel = (cold_pc as isize - branch_pc as isize) as i16 as u16;
+            words.push(0x0238); // if-eqz v2, rel
+            words.push(rel);
+            words.push(0x1112); // const/4 v1, 1
+            words.push(0x10b0); // add-int/2addr v0, v1
+        }
+        words.push(0x000f); // return v0
+        for i in 0..stages {
+            let rejoin_pc = 1 + i * 4 + 3;
+            let goto_pc = cold_base + i * 3 + 1;
+            let rel = (rejoin_pc as isize - goto_pc as isize) as i16 as u16;
+            words.push(0x2112); // const/4 v1, 2
+            words.push(0x0029); // goto/16 rel
+            words.push(rel);
+        }
+        let graph = Graph::new(&words).unwrap();
+        assert!(graph.loops.is_empty());
+        let (c, m) = fixture(words, 3, 1, vec!["I".into()], "I");
+        let body = reconstruct("sample.Example", &c, &m).unwrap();
+        assert!(!body.text.contains("while"), "{}", body.text);
+        assert_eq!(body.text.matches("return ").count(), 1, "{}", body.text);
+        assert_eq!(body.text.matches("if (").count(), stages, "{}", body.text);
+    }
+
+    #[test]
+    fn parent_continue_handles_wholly_enclosed_try_and_multiple_inner_latches() {
+        // Outer loop (pc 0..22, exit 22) inside .catchall { 0..23 } @23, with
+        // inner loop (pc 4..21) that exits directly to outer header (pc 0) and
+        // has 3 inner continue latches (pcs 8, 12, 20).
+        // Registers: v0 = p0 (I), v1 = p1 (I), v2 = p2 (I)
+        let words: Vec<u16> = vec![
+            // 0: outer header: if-eqz v0, @22 (exit)
+            0x0038,
+            22,
+            // 2: add-int/lit8 v0, v0, -1
+            0x00d8,
+            0xff00,
+            // 4: inner header: if-eqz v1, @0 (continue outer -> rel = -4)
+            0x0138,
+            (-4i16) as u16,
+            // 6: add-int/lit8 v1, v1, -1
+            0x01d8,
+            0xff01,
+            // 8: if-eqz v2, @4 (inner latch 1 -> rel = -4)
+            0x0238,
+            (-4i16) as u16,
+            // 10: add-int/lit8 v2, v2, -1
+            0x02d8,
+            0xff02,
+            // 12: if-eqz v2, @4 (inner latch 2 -> rel = -8)
+            0x0238,
+            (-8i16) as u16,
+            // 14: add-int/lit8 v2, v2, -1
+            0x02d8,
+            0xff02,
+            // 16: if-eqz v2, @4 (inner latch 3 -> rel = -12)
+            0x0238,
+            (-12i16) as u16,
+            // 18: add-int/lit8 v2, v2, -1
+            0x02d8,
+            0xff02,
+            // 20: goto/16 @4 (inner latch 4 -> rel = -16)
+            0x0029,
+            (-16i16) as u16,
+            // 22: return-void
+            0x000e,
+            // 23: handler: move-exception v0; throw v0
+            0x000d,
+            0x0027,
+        ];
+        let (c, mut m) = fixture(words, 3, 3, vec!["I".into(), "I".into(), "I".into()], "V");
+        let code = m.code.as_mut().unwrap();
+        code.tries = 1;
+        code.try_regions.push(crate::native_dex::DexTryRegion {
+            start: 0,
+            end: 22,
+            catches: vec![(None, 23)].into(),
+        });
+        assert!(
+            parent_continue::select_all(code).is_some(),
+            "parent_continue should admit wholly-enclosed try with >2 child latches"
+        );
+        let body = reconstruct("sample.Example", &c, &m).unwrap();
+        assert!(body.text.contains("try {"), "{}", body.text);
+        assert!(
+            body.text.matches("while (true) {").count() >= 2,
+            "{}",
+            body.text
+        );
+    }
+
+    #[test]
+    fn terminal_loop_exiting_backward_to_non_reentering_return_tail_reconstructs() {
+        // Mirrors X.005q.A02:
+        //   0: if-nez p0, @4
+        //   2: const/4 v0, 7; 3: return v0     <-- shared backward return tail
+        //   4: const/4 v0, 0
+        //   5: if-eqz p1, @17                  <-- early return from loop 1 (must not swallow loop 2)
+        //   7: add-int/lit8 v0, v0, 1
+        //   9: if-lt v0, p0, @5                <-- loop 1 conditional latch
+        //  11: const/4 v0, 0
+        //  12: add-int/lit8 v0, v0, 1          <-- loop 2 header
+        //  14: if-ge v0, p0, @2                <-- backward exit to shared return tail @2
+        //  16: goto @12                        <-- loop 2 unconditional latch
+        //  17: const/4 v0, 0; 18: return v0
+        // Registers: v0=scratch, v1=p0 (I), v2=p1 (I)
+        let words: Vec<u16> = vec![
+            0x0139,
+            4,
+            0x7012,
+            0x000f,
+            0x0012,
+            0x0238,
+            12,
+            0x00d8,
+            0x0100,
+            0x1034,
+            (-4i16) as u16,
+            0x0012,
+            0x00d8,
+            0x0100,
+            0x1035,
+            (-12i16) as u16,
+            0xfc28,
+            0x0012,
+            0x000f,
+        ];
+        let (c, m) = fixture(words, 3, 2, vec!["I".into(), "I".into()], "I");
+        let body = reconstruct("sample.Example", &c, &m).unwrap();
+        assert_eq!(
+            body.text.matches("while (true) {").count(),
+            2,
+            "{}",
+            body.text
+        );
+        assert!(body.text.contains("return 7;"), "{}", body.text);
+    }
+
+    #[test]
+    fn switch_nested_loop_exiting_backward_to_outer_continue_tail_reconstructs() {
+        // Mirrors X.003Z.unsafeParseFromJson:
+        // Outer loop at pc=0 with packed-switch at pc=2, shared continue tail at
+        // pc=5 (v0 += 1; goto @0), and case 0 at pc=8 containing an inner loop
+        // whose guard at pc=8 exits backwards to pc=5.
+        let words: Vec<u16> = vec![
+            0x0038,
+            16, // 0: if-eqz v0, @16
+            0x002b,
+            16,
+            0, // 2: packed-switch v0, +16 (@18)
+            0x00d8,
+            0x0100, // 5: add-int/lit8 v0, v0, 1
+            0xf928, // 7: goto @0 (-7)
+            0x0138,
+            (-3i16) as u16, // 8: if-eqz v1, @5
+            0x01d8,
+            0xff01, // 10: add-int/lit8 v1, v1, -1
+            0xfc28, // 12: goto @8 (-4)
+            0x00d8,
+            0x0200, // 13: add-int/lit8 v0, v0, 2
+            0xf628, // 15: goto @5 (-10)
+            0x000f, // 16: return v0
+            0x0000, // 17: nop (2-word alignment for payload at pc=18)
+            0x0100,
+            2,
+            0,
+            0,
+            6,
+            0,
+            11,
+            0, // 18: packed-switch-payload
+        ];
+        let (c, m) = fixture(words, 2, 2, vec!["I".into(), "I".into()], "I");
+        let body = reconstruct("sample.Example", &c, &m).unwrap();
+        assert!(body.text.contains("switch ("), "{}", body.text);
+        assert_eq!(
+            body.text.matches("while (true) {").count(),
+            2,
+            "{}",
+            body.text
+        );
+        assert!(body.text.contains("break;"), "{}", body.text);
+        assert!(body.text.contains("continue;"), "{}", body.text);
+    }
+
+    #[test]
+    fn synchronized_monitor_accepts_noop_rethrow_relay_handler() {
+        // Mirrors X.002Z.GDn:
+        //   0: monitor-enter p0 (v1)
+        //   1: invoke-virtual {v1}, Object.hashCode()I (throwing body insn in relay range!)
+        //   4: move-result v0
+        //   5: monitor-exit v1
+        //   6: return v0
+        //   7: move-exception v0    <-- relay handler!
+        //   8: throw v0             <-- covered by .catchall { 8..9 } @9
+        //   9: move-exception v0    <-- real monitor release handler
+        //  10: monitor-exit v1
+        //  11: throw v0
+        // Registers: v0=scratch, v1=p0 (Ljava/lang/Object;)
+        let words: Vec<u16> = vec![
+            0x011d, // 0: monitor-enter v1
+            0x106e, 0, 1,      // 1: invoke-virtual {v1}, Object.hashCode()I
+            0x000a, // 4: move-result v0
+            0x011e, // 5: monitor-exit v1
+            0x000f, // 6: return v0
+            0x000d, // 7: move-exception v0 (relay)
+            0x0027, // 8: throw v0 (relay -> @9)
+            0x000d, // 9: move-exception v0 (real monitor handler)
+            0x011e, // 10: monitor-exit v1
+            0x0027, // 11: throw v0
+        ];
+        let (mut c, mut m) = fixture(words, 2, 1, vec!["Ljava/lang/Object;".into()], "I");
+        let syms = Arc::get_mut(&mut c.symbols).unwrap();
+        syms.types.push("Ljava/lang/Object;".into());
+        syms.strings.push("hashCode".into());
+        syms.protos.push(("I".into(), vec![]));
+        syms.methods.push((0, 0, 0));
+        let code = m.code.as_mut().unwrap();
+        code.outs = 1;
+        code.tries = 3;
+        code.try_regions.push(crate::native_dex::DexTryRegion {
+            start: 1,
+            end: 5,
+            catches: vec![(None, 7)].into(),
+        });
+        code.try_regions.push(crate::native_dex::DexTryRegion {
+            start: 8,
+            end: 9,
+            catches: vec![(None, 9)].into(),
+        });
+        code.try_regions.push(crate::native_dex::DexTryRegion {
+            start: 10,
+            end: 11,
+            catches: vec![(None, 9)].into(),
+        });
+        let body = reconstruct("sample.Example", &c, &m).unwrap();
+        assert!(body.text.contains("synchronized ("), "{}", body.text);
+        assert!(body.text.contains("hashCode()"), "{}", body.text);
+    }
+
+    #[test]
+    fn conditional_latch_loop_preserves_post_body_defined_exit_register() {
+        // Mirrors X.000U.A00 / X.007C.A00:
+        // Loop header at pc=0 has conditional latch at pc=9 (`if-lt v2, v3, @0`).
+        // Register v0 is ONLY defined inside the loop body (after the branch at
+        // pc=0) and is read after the loop at pc=11 (`return v0`).
+        // Registers: v0=result (undefined before loop), v1=tmp, v2=p0 (I), v3=p1 (I)
+        let words: Vec<u16> = vec![
+            0x0238,
+            5, // 0: if-eqz v2, @5
+            0x00d8,
+            0x0102, // 2: add-int/lit8 v0, v2, 1
+            0x0328, // 4: goto @7 (+3)
+            0x00d8,
+            0x0203, // 5: add-int/lit8 v0, v3, 2
+            0x02d8,
+            0x0102, // 7: add-int/lit8 v2, v2, 1
+            0x3234,
+            (-9i16) as u16, // 9: if-lt v2, v3, @0
+            0x000f,         // 11: return v0
+        ];
+        let (c, m) = fixture(words, 4, 2, vec!["I".into(), "I".into()], "I");
+        let body = reconstruct("sample.Example", &c, &m).unwrap();
+        assert!(body.text.contains("while (true) {"), "{}", body.text);
+        assert!(body.text.contains("break;"), "{}", body.text);
+        assert!(body.text.contains("return "), "{}", body.text);
+    }
+
+    #[test]
+    fn declared_synchronized_instance_method_allows_leading_move_object_and_verified_store_fence() {
+        use crate::native_dex::{DexField, DexSymbols};
+        use crate::native_hierarchy::TypeHierarchy;
+
+        // Mirrors X.002Z.GDn (leading move-object before monitor-enter on an
+        // ACC_DECLARED_SYNCHRONIZED instance method) + X.005u.A03 (unprotected
+        // sput to verified redex.$StoreFenceHelper.DUMMY_VOLATILE inside lock).
+        // Registers: v0=scratch, v1=lock alias, v2=this (p0)
+        //   0: move-object v1, v2
+        //   1: monitor-enter v1
+        //   2: const/4 v0, 0
+        //   3: sput v0, Lredex/$StoreFenceHelper;.DUMMY_VOLATILE:I (unprotected!)
+        //   5: invoke-virtual {v2}, Object.hashCode()I (protected 5..8 -> @10)
+        //   8: monitor-exit v1
+        //   9: return-void
+        //  10: move-exception v0
+        //  11: monitor-exit v1
+        //  12: throw v0
+        let words: Vec<u16> = vec![
+            0x2107, // 0: move-object v1, v2
+            0x011d, // 1: monitor-enter v1
+            0x0012, // 2: const/4 v0, 0
+            0x0067, 0, // 3: sput v0, redex.$StoreFenceHelper.DUMMY_VOLATILE:I
+            0x106e, 0, 2,      // 5: invoke-virtual {v2}, Object.hashCode()I
+            0x011e, // 8: monitor-exit v1
+            0x000e, // 9: return-void
+            0x000d, // 10: move-exception v0
+            0x011e, // 11: monitor-exit v1
+            0x0027, // 12: throw v0
+        ];
+        let (mut c, mut m) = fixture(words, 3, 1, vec![], "V");
+        m.access_flags = 0x20011; // public final declared-synchronized (instance)
+        let syms = Arc::get_mut(&mut c.symbols).unwrap();
+        syms.types.push("Ljava/lang/Object;".into());
+        syms.types.push("Lredex/$StoreFenceHelper;".into());
+        syms.types.push("I".into());
+        syms.strings.push("hashCode".into());
+        syms.strings.push("DUMMY_VOLATILE".into());
+        syms.protos.push(("I".into(), vec![]));
+        syms.methods.push((0, 0, 0));
+        syms.fields.push((1, 2, 1));
+        let helper = DexClass {
+            descriptor: "Lredex/$StoreFenceHelper;".into(),
+            superclass: Some("Ljava/lang/Object;".into()),
+            interfaces: vec![],
+            access_flags: 0x11,
+            annotations_offset: 0,
+            static_values_offset: 0,
+            static_values: vec![],
+            fields: vec![DexField {
+                declaring_type: "Lredex/$StoreFenceHelper;".into(),
+                name: "DUMMY_VOLATILE".into(),
+                field_type: "I".into(),
+                access_flags: 0x49,
+                is_static: true,
+            }],
+            methods: vec![],
+            symbols: Arc::new(DexSymbols::default()),
+        };
+        let hierarchy = Arc::new(TypeHierarchy::from_classes([&helper, &c]).unwrap());
+        let _ = c.symbols.hierarchy.set(hierarchy);
+        let code = m.code.as_mut().unwrap();
+        code.outs = 1;
+        code.tries = 2;
+        code.try_regions.push(crate::native_dex::DexTryRegion {
+            start: 5,
+            end: 8,
+            catches: vec![(None, 10)].into(),
+        });
+        code.try_regions.push(crate::native_dex::DexTryRegion {
+            start: 11,
+            end: 12,
+            catches: vec![(None, 10)].into(),
+        });
+        let body = reconstruct("sample.Example", &c, &m).unwrap();
+        assert!(!body.text.contains("synchronized ("), "{}", body.text);
+        assert!(body.text.contains("DUMMY_VOLATILE = 0;"), "{}", body.text);
+        assert!(body.text.contains("hashCode()"), "{}", body.text);
+    }
+
+    #[test]
+    fn out_of_line_taken_arm_supports_shared_fallthrough_branch_and_loop_arm() {
+        // Two NON-ADJACENT checks (0: if-ne, 4: if-eqz, separated by v1 += 1 at
+        // pc=2 so condition_chain does not merge them) sharing one out-of-line
+        // cold arm at pc=10..11 jumping back to pc=7 (`v0 += 3; return v0`).
+        // Mirrors X.000K.Awt and X.00c6.<init>.
+        // Registers: v0=result, v1=p0 (I), v2=p1 (I)
+        let words: Vec<u16> = vec![
+            0x2133, 10, // 0: if-ne v1, v2, @10
+            0x01d8, 0x0101, // 2: add-int/lit8 v1, v1, 1 (breaks condition_chain!)
+            0x0138, 6,      // 4: if-eqz v1, @10
+            0x1012, // 6: const/4 v0, 1
+            0x00d8, 0x0300, // 7: add-int/lit8 v0, v0, 3 (rejoin)
+            0x000f, // 9: return v0
+            0x2012, // 10: const/4 v0, 2 (cold arm)
+            0xfc28, // 11: goto @7 (-4)
+        ];
+        let (c, m) = fixture(words, 3, 2, vec!["I".into(), "I".into()], "I");
+        let body = reconstruct("sample.Example", &c, &m).unwrap();
+        assert!(!body.text.contains("while"), "{}", body.text);
+        assert_eq!(body.text.matches("+ (3)").count(), 1, "{}", body.text);
+        assert_eq!(body.text.matches("return ").count(), 1, "{}", body.text);
+    }
+
+    #[test]
+    fn switch_exit_loop_reconstructs_kotlinx_serialization_deserialize_shape() {
+        // Mirrors X.009H.deserialize:
+        //   0: packed-switch v1, @14  (3 words; cases: -1 -> @13 (exit), 0 -> @5, 1 -> @10)
+        //   3: const/4 v0, 0          (1 word, default)
+        //   4: return v0              (1 word)
+        //   5: add-int/lit8 v0, v0, 1 (2 words, case 0)
+        //   7: add-int/lit8 v1, v1, -1 (2 words)
+        //   9: goto @0                (1 word, -9)
+        //  10: add-int/lit8 v0, v0, 2 (2 words, case 1)
+        //  12: goto @0                (1 word, -12 -> latch=12, exit=13!)
+        //  13: return v0              (1 word, exit @13)
+        //  14: packed-switch-payload (2-word aligned at pc=14; size=3, first_key=-1, targets=[13, 5, 10])
+        let words: Vec<u16> = vec![
+            0x012b, 14, 0,      // 0: packed-switch v1, +14 (@14)
+            0x0012, // 3: const/4 v0, 0
+            0x000f, // 4: return v0
+            0x00d8, 0x0100, // 5: add-int/lit8 v0, v0, 1
+            0x01d8, 0xff01, // 7: add-int/lit8 v1, v1, -1
+            0xf728, // 9: goto @0 (-9)
+            0x00d8, 0x0200, // 10: add-int/lit8 v0, v0, 2
+            0xf428, // 12: goto @0 (-12)
+            0x000f, // 13: return v0
+            0x0100, 3, 0xffff, 0xffff, 13, 0, 5, 0, 10, 0, // 14: packed-switch-payload
+        ];
+        let (c, m) = fixture(words, 2, 2, vec!["I".into(), "I".into()], "I");
+        let body = reconstruct("sample.Example", &c, &m).unwrap();
+        assert!(body.text.contains("while (true) {"), "{}", body.text);
+        assert!(body.text.contains("switch ("), "{}", body.text);
+        assert!(body.text.contains("case -1:"), "{}", body.text);
+        assert!(body.text.contains("continue;"), "{}", body.text);
+        assert!(body.text.contains("break;"), "{}", body.text);
     }
     #[test]
     fn guarded_conditional_loop_keeps_exit_values_separate_from_backedge_values() {
@@ -26419,6 +27409,121 @@ mod loop_analysis_source_identity_tests {
             graph
                 .loop_type_analysis(&class, &class.methods[0])
                 .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod out_of_line_taken_arm_tests {
+    use super::*;
+    use crate::native_dex::{DexCode, DexSymbols};
+    use std::sync::Arc;
+
+    fn make_method(words: Vec<u16>, ins: u16) -> (DexClass, DexMethod) {
+        let class = DexClass {
+            descriptor: "Lsample/OutOfLineArm;".into(),
+            superclass: Some("Ljava/lang/Object;".into()),
+            interfaces: vec![],
+            access_flags: 1,
+            annotations_offset: 0,
+            static_values_offset: 0,
+            static_values: vec![],
+            fields: vec![],
+            methods: vec![],
+            symbols: Arc::new(DexSymbols::default()),
+        };
+        let method = DexMethod {
+            declaring_type: class.descriptor.clone(),
+            name: "run".into(),
+            return_type: "I".into(),
+            parameters: vec!["I".into(); usize::from(ins)],
+            thrown_types: vec![],
+            access_flags: 9,
+            code: Some(DexCode {
+                registers: ins + 1,
+                ins,
+                outs: 0,
+                tries: 0,
+                offset: 0,
+                try_regions: vec![],
+                instructions: words,
+            }),
+        };
+        (class, method)
+    }
+
+    #[test]
+    fn shared_fallthrough_chain_to_out_of_line_arm_renders_cleanly() {
+        // 0000: if-eqz v1, @0008
+        // 0002: if-eqz v2, @0008
+        // 0004: const/4 v0, 2
+        // 0005: add-int/lit8 v0, v0, 3
+        // 0007: return v0
+        // 0008: const/4 v0, 1
+        // 0009: goto @0005
+        let words = vec![
+            0x0138, 0x0008, 0x0238, 0x0006, 0x2012, 0x00d8, 0x0300, 0x000f, 0x1012, 0xfc28,
+        ];
+        let (class, method) = make_method(words.clone(), 2);
+        let graph = Graph::new(&words).unwrap();
+        assert_eq!(
+            graph
+                .out_of_line_taken_arm(0, 2, 8, words.len(), &words, &method, None)
+                .unwrap(),
+            Some((9, 5))
+        );
+        let mut frame = vec![None; 3];
+        for (idx, name) in [(1usize, "a"), (2usize, "b")] {
+            frame[idx] = Some(Value {
+                text: name.into(),
+                ty: "I".into(),
+                literal: None,
+                wide_literal: None,
+                raw_bits32: false,
+            });
+        }
+        let mut out = Output::default();
+        let (_, terminal) = render(
+            &class,
+            &method,
+            &graph,
+            0,
+            words.len(),
+            frame,
+            &mut out,
+            0,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(terminal, "{}", out.text);
+        assert!(out.text.contains("return "), "{}", out.text);
+    }
+
+    #[test]
+    fn nested_branch_reaching_out_of_line_arm_is_not_split_at_inner_rejoin() {
+        // 0000: if-eqz v1, @000c
+        // 0002: if-eqz v2, @0008
+        // 0004: if-eqz v3, @000c
+        // 0006: const/4 v0, 2
+        // 0007: goto @0009
+        // 0008: const/4 v0, 3
+        // 0009: add-int/lit8 v0, v0, 5
+        // 000b: return v0
+        // 000c: const/4 v0, 1
+        // 000d: goto @0009
+        let words = vec![
+            0x0138, 0x000c, 0x0238, 0x0006, 0x0338, 0x0008, 0x2012, 0x0228, 0x3012, 0x00d8, 0x0500,
+            0x000f, 0x1012, 0xfc28,
+        ];
+        let (_class, method) = make_method(words.clone(), 3);
+        let graph = Graph::new(&words).unwrap();
+        assert_eq!(
+            graph
+                .out_of_line_taken_arm(0, 2, 12, words.len(), &words, &method, None)
+                .unwrap(),
+            None
         );
     }
 }

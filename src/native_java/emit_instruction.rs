@@ -1377,7 +1377,7 @@ fn emit_instruction(
                             hierarchy.equivalent_constructor(&ty, owner, args) || source_bridge
                                 || (owner.as_ref() == "Ljava/lang/Object;"
                                     && args.is_empty()
-                                    && hierarchy.fresh_null_constructor(&ty)
+                                    && hierarchy.fresh_default_constructor(&ty)
                                     && method.code.as_ref().is_some_and(|raw| {
                                         pc >= 2
                                             && raw.instructions.get(pc - 2).is_some_and(|word| {

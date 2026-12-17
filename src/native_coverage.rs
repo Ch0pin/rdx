@@ -28,23 +28,53 @@ pub(crate) struct Coverage {
 
 impl Coverage {
     fn fallback(&mut self, reason: &str, method_id: &str) {
-        self.fallback_methods += 1;
-        let mut key: String = normalize_reason(reason)
+        let key: String = normalize_reason(reason)
             .chars()
             .take(MAX_REASON_CHARS)
             .collect();
+        self.record_normalized_fallback(
+            key,
+            1,
+            [method_id.chars().take(MAX_SAMPLE_CHARS).collect()],
+        );
+    }
+
+    fn record_normalized_fallback(
+        &mut self,
+        mut key: String,
+        count: usize,
+        incoming_samples: impl IntoIterator<Item = String>,
+    ) {
+        self.fallback_methods += count;
         if !self.fallback_reasons.contains_key(&key)
             && self.fallback_reasons.len() >= MAX_REASONS - 1
         {
             key = OTHER_REASON.into();
         }
-        *self.fallback_reasons.entry(key.clone()).or_default() += 1;
+        *self.fallback_reasons.entry(key.clone()).or_default() += count;
         let samples = self.fallback_reason_samples.entry(key).or_default();
-        let sample: String = method_id.chars().take(MAX_SAMPLE_CHARS).collect();
-        if !samples.contains(&sample) {
-            samples.push(sample);
-            samples.sort();
-            samples.truncate(MAX_SAMPLES_PER_REASON);
+        for sample in incoming_samples {
+            if !samples.contains(&sample) {
+                samples.push(sample);
+            }
+        }
+        samples.sort();
+        samples.truncate(MAX_SAMPLES_PER_REASON);
+    }
+
+    fn merge(&mut self, other: Coverage) {
+        self.selected_classes += other.selected_classes;
+        self.total_methods += other.total_methods;
+        self.declaration_only_methods += other.declaration_only_methods;
+        self.concrete_methods += other.concrete_methods;
+        self.reconstructed_methods += other.reconstructed_methods;
+        for (key, count) in other.fallback_reasons {
+            let samples = other
+                .fallback_reason_samples
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
+            self.record_normalized_fallback(key, count, samples);
         }
     }
 }
@@ -109,23 +139,15 @@ fn normalize_reason(reason: &str) -> String {
         .into_owned()
 }
 
-fn collect(
-    path: &Path,
-    prefix: Option<&str>,
+fn collect_slice(
+    engine: &NativeDexEngine,
+    classes: &[String],
     mut dump: Option<&mut dyn Write>,
 ) -> Result<Coverage> {
-    let mut engine = NativeDexEngine::default();
-    let project = engine.open(path)?;
-    let mut coverage = Coverage {
-        classes_in_input: project.classes.len(),
-        ..Default::default()
-    };
-    for name in project.classes {
-        if prefix.is_some_and(|prefix| !name.starts_with(prefix)) {
-            continue;
-        }
+    let mut coverage = Coverage::default();
+    for name in classes {
         coverage.selected_classes += 1;
-        let class = engine.class(&name).context("Loaded class disappeared")?;
+        let class = engine.class(name).context("Loaded class disappeared")?;
         for method in &class.methods {
             coverage.total_methods += 1;
             if method.access_flags & (0x400 | 0x100) != 0 {
@@ -134,7 +156,7 @@ fn collect(
             }
             coverage.concrete_methods += 1;
             // Render only this method, once. Drop source and mappings immediately.
-            match rdx::native_java::render_method(&name, class, method) {
+            match rdx::native_java::render_method(name, class, method) {
                 Ok(_) => coverage.reconstructed_methods += 1,
                 Err(error) => {
                     let mut reason = error.to_string();
@@ -160,6 +182,56 @@ fn collect(
             }
         }
     }
+    Ok(coverage)
+}
+
+fn collect(path: &Path, prefix: Option<&str>, dump: Option<&mut dyn Write>) -> Result<Coverage> {
+    let mut engine = NativeDexEngine::default();
+    let project = engine.open(path)?;
+    let classes_in_input = project.classes.len();
+    let selected: Vec<String> = project
+        .classes
+        .into_iter()
+        .filter(|name| prefix.is_none_or(|prefix| name.starts_with(prefix)))
+        .collect();
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(16);
+    let mut coverage = if dump.is_some() || workers <= 1 || selected.len() < 256 {
+        collect_slice(&engine, &selected, dump)?
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        const BATCH: usize = 32;
+        let parts: Vec<Result<Coverage>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut local = Coverage::default();
+                        loop {
+                            let start = next.fetch_add(BATCH, std::sync::atomic::Ordering::Relaxed);
+                            if start >= selected.len() {
+                                break;
+                            }
+                            let end = (start + BATCH).min(selected.len());
+                            local.merge(collect_slice(&engine, &selected[start..end], None)?);
+                        }
+                        Ok(local)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("coverage worker thread panicked"))
+                .collect()
+        });
+        let mut merged = Coverage::default();
+        for part in parts {
+            merged.merge(part?);
+        }
+        merged
+    };
+    coverage.classes_in_input = classes_in_input;
     Ok(coverage)
 }
 

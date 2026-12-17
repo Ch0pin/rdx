@@ -877,6 +877,8 @@ pub struct TypeHierarchy {
     cache: Arc<Mutex<RelationCache>>,
     trivial_constructors: Arc<HashMap<Arc<str>, Arc<str>>>,
     fresh_null_constructors: Arc<HashSet<Arc<str>>>,
+    fresh_default_constructors: Arc<HashSet<Arc<str>>>,
+    verified_store_fence_helper: bool,
     recovered_constructors: Arc<HashMap<Arc<str>, Vec<RecoveredConstructor>>>,
     retained_forwarders: Arc<HashSet<String>>,
     accessible_noarg_superclasses: Arc<HashSet<Arc<str>>>,
@@ -3108,6 +3110,23 @@ impl TypeHierarchy {
             && self.fresh_null_constructors.contains(allocated)
     }
 
+    /// Fresh-allocation-only default-value constructors (including Redex
+    /// store-fence tails and transparent Object-forwarding superclasses).
+    /// Safe only at an exact fresh `Object.<init>()` site without reordering.
+    pub(crate) fn fresh_default_constructor(&self, allocated: &str) -> bool {
+        !self.loaded_owners.contains("Ljava/lang/Object;")
+            && !self.ambiguous.contains(allocated)
+            && !self.override_ambiguous_owners.contains(allocated)
+            && !self.noninstantiable_owners.contains(allocated)
+            && self.fresh_default_constructors.contains(allocated)
+    }
+
+    /// True iff `Lredex/$StoreFenceHelper;` is uniquely loaded with no methods
+    /// (no `<clinit>`) and only `public static volatile int DUMMY_VOLATILE`.
+    pub(crate) fn is_verified_store_fence_helper(&self) -> bool {
+        self.verified_store_fence_helper
+    }
+
     /// Initialize a fresh Object-root instance early only when its constructor
     /// has no observable work and it cannot register a finalizer. Allocation
     /// stays at its original position; the instance must remain private until
@@ -3192,12 +3211,42 @@ impl TypeHierarchy {
         else {
             return false;
         };
-        self.strict_superclass(parent, invoked) == Relation::Proven
-            && self.recovered_constructors(parent).iter().any(|ctor| {
-                ctor.observed_super
-                    && ctor.invoked_owner.as_ref() == invoked
-                    && ctor.parameters == args
-            })
+        if self.strict_superclass(parent, invoked) != Relation::Proven {
+            return false;
+        }
+        if self.recovered_constructors(parent).iter().any(|ctor| {
+            ctor.observed_super && ctor.invoked_owner.as_ref() == invoked && ctor.parameters == args
+        }) {
+            return true;
+        }
+        if !args.is_empty() {
+            let sig = args.join("");
+            let mut current = parent;
+            let mut visited = HashSet::new();
+            for _ in 0..32 {
+                if self.ambiguous.contains(current) || !visited.insert(current) {
+                    return false;
+                }
+                let Some(next) = self
+                    .entries
+                    .get(current)
+                    .and_then(|e| e.superclass.as_deref())
+                else {
+                    return false;
+                };
+                if !self
+                    .retained_forwarders
+                    .contains(&format!("{current}|{next}|{sig}"))
+                {
+                    return false;
+                }
+                if next == invoked {
+                    return true;
+                }
+                current = next;
+            }
+        }
+        false
     }
 
     fn transparent_noarg_constructor_path(&self, allocated: &str, invoked: &str) -> bool {
@@ -3741,6 +3790,8 @@ impl TypeHierarchy {
         let mut ambiguous = HashSet::new();
         let mut trivial_constructors = HashMap::new();
         let mut fresh_null_constructors = HashSet::new();
+        let mut fresh_default_candidates: Vec<(Arc<str>, Arc<str>)> = Vec::new();
+        let allow_store_fence = verified_store_fence_helper(&classes);
         let mut constructor_conflicts = HashSet::new();
         let mut constructor_seen = HashSet::new();
         let mut count = 0usize;
@@ -4040,8 +4091,19 @@ impl TypeHierarchy {
                 "native class hierarchy exceeds class limit"
             );
             let descriptor = Arc::clone(&class.descriptor);
-            if null_writing_object_constructor(class) {
-                fresh_null_constructors.insert(descriptor.clone());
+            if !duplicate_owners.contains(&descriptor)
+                && let Some((invoked_super, used_store_fence)) =
+                    default_writing_object_constructor(class, allow_store_fence)
+            {
+                if class.superclass.as_deref() == Some("Ljava/lang/Object;")
+                    && invoked_super.as_ref() == "Ljava/lang/Object;"
+                    && !used_store_fence
+                {
+                    fresh_null_constructors.insert(descriptor.clone());
+                }
+                if let Some(superclass) = &class.superclass {
+                    fresh_default_candidates.push((descriptor.clone(), superclass.clone()));
+                }
             }
             let constructor = trivial_noarg_constructor(class)
                 .or_else(|| implicit_constructors.get(&class.descriptor).cloned());
@@ -4093,6 +4155,8 @@ impl TypeHierarchy {
             noninstantiable_owners: Arc::new(noninstantiable_owners),
             trivial_constructors: Arc::new(trivial_constructors),
             fresh_null_constructors: Arc::new(fresh_null_constructors),
+            fresh_default_constructors: Arc::new(HashSet::new()),
+            verified_store_fence_helper: allow_store_fence,
             recovered_constructors: Arc::new(recovered_constructors),
             retained_forwarders: Arc::new(constructor_recovery::retained_forwarders(&classes)),
             accessible_noarg_superclasses: Arc::new(accessible_noarg_superclasses),
@@ -4102,6 +4166,16 @@ impl TypeHierarchy {
             ambiguous: Arc::new(ambiguous),
             cache: Arc::new(Mutex::new(RelationCache::default())),
         };
+        let mut fresh_default_constructors: HashSet<Arc<str>> =
+            hierarchy.fresh_null_constructors.iter().cloned().collect();
+        for (descriptor, superclass) in fresh_default_candidates {
+            if superclass.as_ref() == "Ljava/lang/Object;"
+                || hierarchy.transparent_noarg_constructor_path(&superclass, "Ljava/lang/Object;")
+            {
+                fresh_default_constructors.insert(descriptor);
+            }
+        }
+        hierarchy.fresh_default_constructors = Arc::new(fresh_default_constructors);
         hierarchy.checked_callers = Arc::new(checked_caller_index(&hierarchy, &classes));
         hierarchy.checked_call_certificates =
             Arc::new(checked_call_certificates::build(&hierarchy, &classes));
@@ -5276,95 +5350,229 @@ fn valid_array(descriptor: &str) -> bool {
         && (primitive(&descriptor[dimensions..]) || valid_class(&descriptor[dimensions..]))
 }
 
-// A bounded fresh-allocation-only certificate. Object's constructor is followed
-// exclusively by redundant null stores to owned ordinary reference fields.
+// Verify Redex's `$StoreFenceHelper` has no `<clinit>` or methods and only
+// declares its single `public static volatile int DUMMY_VOLATILE` field.
+fn verified_store_fence_helper(classes: &[&DexClass]) -> bool {
+    let mut matches = classes
+        .iter()
+        .filter(|class| class.descriptor.as_ref() == "Lredex/$StoreFenceHelper;");
+    let Some(class) = matches.next() else {
+        return false;
+    };
+    if matches.next().is_some()
+        || class.superclass.as_deref() != Some("Ljava/lang/Object;")
+        || !class.interfaces.is_empty()
+        || !class.methods.is_empty()
+        || class.fields.len() != 1
+    {
+        return false;
+    }
+    let field = &class.fields[0];
+    field.declaring_type.as_ref() == "Lredex/$StoreFenceHelper;"
+        && field.name.as_ref() == "DUMMY_VOLATILE"
+        && field.field_type.as_ref() == "I"
+        && field.is_static
+        && field.access_flags & 0x49 == 0x49
+        && field.access_flags & 0x10 == 0
+}
+
+// A bounded fresh-allocation-only certificate. Object's constructor (or a
+// transparent no-arg superclass chain to Object) is followed exclusively by
+// redundant default-value (zero/null/false) stores to owned ordinary fields
+// and an optional verified Redex store-fence write.
 // Keeping this separate from transparent constructors prevents pre-super field
 // writes from being overwritten by a newly introduced constructor body.
-fn null_writing_object_constructor(class: &DexClass) -> bool {
-    let prove = || -> Option<()> {
-        if class.fields.len() > 256
-            || class.methods.len() > 4096
-            || class.superclass.as_deref() != Some("Ljava/lang/Object;")
-            || class.access_flags & 1 == 0
-            || class
-                .fields
-                .iter()
-                .any(|field| !field.is_static && field.access_flags & (0x10 | 0x40) != 0)
-        {
-            return None;
-        }
-        let mut candidates = class
-            .methods
+fn default_writing_object_constructor(
+    class: &DexClass,
+    allow_store_fence: bool,
+) -> Option<(Arc<str>, bool)> {
+    let superclass = class.superclass.as_deref()?;
+    if class.fields.len() > 256
+        || class.methods.len() > 4096
+        || class.access_flags & 1 == 0
+        || class.access_flags & (0x200 | 0x400 | 0x4000) != 0
+        || class
+            .fields
             .iter()
-            .filter(|method| method.name.as_ref() == "<init>" && method.parameters.is_empty());
-        let method = candidates.next()?;
-        if candidates.next().is_some()
-            || method.declaring_type != class.descriptor
-            || method.return_type.as_ref() != "V"
-            || !method.thrown_types.is_empty()
-            || method.access_flags & 1 == 0
-            || method.access_flags & 0x10000 == 0
-            || method.access_flags & !0x11001 != 0
-        {
-            return None;
-        }
-        let code = method.code.as_ref()?;
-        let words = &code.instructions;
-        if code.registers != 2
-            || code.ins != 1
-            || code.outs != 1
-            || code.tries != 0
-            || !code.try_regions.is_empty()
-            || !(7..=133).contains(&words.len())
-            || words.len() % 2 == 0
-            || words[0] != 0x1070
-            || words[2] != 1
-            || words[3] != 0x0012
-            || words.last() != Some(&0x000e)
-        {
-            return None;
-        }
-        let &(owner, proto, name) = class.symbols.methods.get(words[1] as usize)?;
-        let (ret, args) = class.symbols.protos.get(proto as usize)?;
-        if class.symbols.types.get(owner as usize)?.as_ref() != "Ljava/lang/Object;"
-            || class.symbols.strings.get(name as usize)? != "<init>"
-            || ret.as_ref() != "V"
-            || !args.is_empty()
-        {
-            return None;
-        }
-        let mut written = HashSet::new();
-        for store in words[4..words.len() - 1].as_chunks::<2>().0 {
-            if store[0] != 0x105b {
-                return None;
+            .any(|field| !field.is_static && field.access_flags & (0x10 | 0x40) != 0)
+    {
+        return None;
+    }
+    let mut candidates = class
+        .methods
+        .iter()
+        .filter(|method| method.name.as_ref() == "<init>" && method.parameters.is_empty());
+    let method = candidates.next()?;
+    if candidates.next().is_some()
+        || method.declaring_type != class.descriptor
+        || method.return_type.as_ref() != "V"
+        || !method.thrown_types.is_empty()
+        || method.access_flags & 1 == 0
+        || method.access_flags & 0x10000 == 0
+        || method.access_flags & !0x11001 != 0
+    {
+        return None;
+    }
+    let code = method.code.as_ref()?;
+    let words = &code.instructions;
+    if !(1..=16).contains(&code.registers)
+        || code.ins != 1
+        || code.outs != 1
+        || code.tries != 0
+        || !code.try_regions.is_empty()
+        || !(4..=512).contains(&words.len())
+    {
+        return None;
+    }
+    let registers = code.registers as usize;
+    let this_reg = registers - 1;
+    let mut zero32 = [false; 16];
+    let mut zero64 = [false; 16];
+    let mut invoked_super: Option<Arc<str>> = None;
+    let mut written = HashSet::new();
+    let mut used_store_fence = false;
+    let mut pc = 0usize;
+    while pc < words.len() {
+        let word = words[pc];
+        let op = (word & 0xff) as u8;
+        match op {
+            0x12 => {
+                // const/4 vA, #+B (only literal 0 into a non-this register)
+                let dst = ((word >> 8) & 0xf) as usize;
+                let lit = (word >> 12) & 0xf;
+                if lit != 0 || dst >= registers || dst == this_reg {
+                    return None;
+                }
+                zero32[dst] = true;
+                zero64[dst] = false;
+                if dst > 0 {
+                    zero64[dst - 1] = false;
+                }
+                pc += 1;
             }
-            let &(owner, ty, name) = class.symbols.fields.get(store[1] as usize)?;
-            let owner = class.symbols.types.get(owner as usize)?;
-            let ty = class.symbols.types.get(ty as usize)?;
-            let name = class.symbols.strings.get(name as usize)?;
-            if owner != &class.descriptor
-                || !(valid_class(ty) || valid_array(ty))
-                || !written.insert(name)
-            {
-                return None;
+            0x16 => {
+                // const-wide/16 vAA, #+BBBB (only literal 0 into non-this pair)
+                let dst = (word >> 8) as usize;
+                let imm = *words.get(pc + 1)?;
+                if imm != 0 || dst + 1 >= registers || dst == this_reg || dst + 1 == this_reg {
+                    return None;
+                }
+                zero64[dst] = true;
+                zero32[dst] = false;
+                zero32[dst + 1] = false;
+                if dst > 0 {
+                    zero64[dst - 1] = false;
+                }
+                if dst + 1 < 16 {
+                    zero64[dst + 1] = false;
+                }
+                pc += 2;
             }
-            let mut fields = class
-                .fields
-                .iter()
-                .filter(|field| field.name.as_ref() == name);
-            let field = fields.next()?;
-            if fields.next().is_some()
-                || field.declaring_type != class.descriptor
-                || field.field_type != *ty
-                || field.is_static
-                || field.access_flags & (0x8 | 0x10 | 0x40) != 0
-            {
-                return None;
+            0x70 => {
+                // invoke-direct {this}, Object.<init>()V or superclass.<init>()V
+                if invoked_super.is_some()
+                    || !written.is_empty()
+                    || used_store_fence
+                    || word != 0x1070
+                    || *words.get(pc + 2)? as usize != this_reg
+                {
+                    return None;
+                }
+                let &(owner, proto, name) =
+                    class.symbols.methods.get(*words.get(pc + 1)? as usize)?;
+                let (ret, args) = class.symbols.protos.get(proto as usize)?;
+                let owner = class.symbols.types.get(owner as usize)?;
+                if (owner.as_ref() != "Ljava/lang/Object;" && owner.as_ref() != superclass)
+                    || class.symbols.strings.get(name as usize)? != "<init>"
+                    || ret.as_ref() != "V"
+                    || !args.is_empty()
+                {
+                    return None;
+                }
+                invoked_super = Some(Arc::clone(owner));
+                pc += 3;
             }
+            0x59..=0x5f => {
+                // Redundant default-value instance field store on `this`.
+                if invoked_super.is_none() || used_store_fence {
+                    return None;
+                }
+                let val_reg = ((word >> 8) & 0xf) as usize;
+                let obj_reg = ((word >> 12) & 0xf) as usize;
+                if obj_reg != this_reg {
+                    return None;
+                }
+                if op == 0x5a {
+                    if val_reg + 1 >= registers || !zero64[val_reg] {
+                        return None;
+                    }
+                } else if val_reg >= registers || !zero32[val_reg] {
+                    return None;
+                }
+                let &(owner, ty, name) = class.symbols.fields.get(*words.get(pc + 1)? as usize)?;
+                let owner = class.symbols.types.get(owner as usize)?;
+                let ty = class.symbols.types.get(ty as usize)?;
+                let name = class.symbols.strings.get(name as usize)?;
+                let type_matches = match op {
+                    0x59 => matches!(ty.as_ref(), "I" | "F"),
+                    0x5a => matches!(ty.as_ref(), "J" | "D"),
+                    0x5b => valid_class(ty) || valid_array(ty),
+                    0x5c => ty.as_ref() == "Z",
+                    0x5d => ty.as_ref() == "B",
+                    0x5e => ty.as_ref() == "C",
+                    0x5f => ty.as_ref() == "S",
+                    _ => false,
+                };
+                if owner != &class.descriptor || !type_matches || !written.insert(name) {
+                    return None;
+                }
+                let mut fields = class
+                    .fields
+                    .iter()
+                    .filter(|field| field.name.as_ref() == name);
+                let field = fields.next()?;
+                if fields.next().is_some()
+                    || field.declaring_type != class.descriptor
+                    || field.field_type != *ty
+                    || field.is_static
+                    || field.access_flags & (0x8 | 0x10 | 0x40) != 0
+                {
+                    return None;
+                }
+                pc += 2;
+            }
+            0x67 => {
+                // Optional Redex store fence: sput v_zero, redex.$StoreFenceHelper.DUMMY_VOLATILE:I
+                if !allow_store_fence || invoked_super.is_none() || used_store_fence {
+                    return None;
+                }
+                let val_reg = (word >> 8) as usize;
+                if val_reg >= registers || !zero32[val_reg] {
+                    return None;
+                }
+                let &(owner, ty, name) = class.symbols.fields.get(*words.get(pc + 1)? as usize)?;
+                let owner = class.symbols.types.get(owner as usize)?;
+                let ty = class.symbols.types.get(ty as usize)?;
+                let name = class.symbols.strings.get(name as usize)?;
+                if owner.as_ref() != "Lredex/$StoreFenceHelper;"
+                    || name.as_str() != "DUMMY_VOLATILE"
+                    || ty.as_ref() != "I"
+                {
+                    return None;
+                }
+                used_store_fence = true;
+                pc += 2;
+            }
+            0x0e => {
+                if word != 0x000e || pc + 1 != words.len() {
+                    return None;
+                }
+                return Some((invoked_super?, used_store_fence));
+            }
+            _ => return None,
         }
-        Some(())
-    };
-    prove().is_some()
+    }
+    None
 }
 
 // Deliberately exact: no fields, calls, branches, handlers, or arguments may be
@@ -6073,6 +6281,280 @@ mod checked_caller_budget_tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn fresh_default_constructor_accepts_primitive_zero_store_fence_and_transparent_super() {
+        use crate::native_dex::{DexCode, DexField, DexMethod, DexSymbols};
+        let store_fence_helper = |with_clinit: bool| {
+            let mut methods = Vec::new();
+            if with_clinit {
+                methods.push(DexMethod {
+                    declaring_type: "Lredex/$StoreFenceHelper;".into(),
+                    name: "<clinit>".into(),
+                    parameters: vec![],
+                    return_type: "V".into(),
+                    access_flags: 0x10008,
+                    thrown_types: vec![],
+                    code: Some(DexCode {
+                        offset: 0,
+                        registers: 0,
+                        ins: 0,
+                        outs: 0,
+                        tries: 0,
+                        instructions: vec![0x000e],
+                        try_regions: vec![],
+                    }),
+                });
+            }
+            DexClass {
+                descriptor: "Lredex/$StoreFenceHelper;".into(),
+                superclass: Some("Ljava/lang/Object;".into()),
+                interfaces: vec![],
+                access_flags: 0x11,
+                annotations_offset: 0,
+                static_values_offset: 0,
+                static_values: vec![],
+                fields: vec![DexField {
+                    declaring_type: "Lredex/$StoreFenceHelper;".into(),
+                    name: "DUMMY_VOLATILE".into(),
+                    field_type: "I".into(),
+                    access_flags: 0x49,
+                    is_static: true,
+                }],
+                methods,
+                symbols: Arc::new(DexSymbols::default()),
+            }
+        };
+
+        let mut super_symbols = DexSymbols::default();
+        super_symbols.types.push("Ljava/lang/Object;".into());
+        super_symbols.strings.push("<init>".into());
+        super_symbols.protos.push(("V".into(), vec![]));
+        super_symbols.methods.push((0, 0, 0));
+        let data_super = DexClass {
+            descriptor: "Lsample/DataSuper;".into(),
+            superclass: Some("Ljava/lang/Object;".into()),
+            interfaces: vec![],
+            access_flags: 1,
+            annotations_offset: 0,
+            static_values_offset: 0,
+            static_values: vec![],
+            fields: vec![],
+            methods: vec![DexMethod {
+                declaring_type: "Lsample/DataSuper;".into(),
+                name: "<init>".into(),
+                parameters: vec![],
+                return_type: "V".into(),
+                access_flags: 0x10001,
+                thrown_types: vec![],
+                code: Some(DexCode {
+                    offset: 0,
+                    registers: 1,
+                    ins: 1,
+                    outs: 1,
+                    tries: 0,
+                    instructions: vec![0x1070, 0, 0, 0x000e],
+                    try_regions: vec![],
+                }),
+            }],
+            symbols: Arc::new(super_symbols),
+        };
+
+        let make_record = |const_word: u16, field_flags: u32| {
+            let mut syms = DexSymbols::default();
+            // types: 0=Object, 1=Record, 2=Z, 3=String, 4=$StoreFenceHelper, 5=I
+            syms.types.push("Ljava/lang/Object;".into());
+            syms.types.push("Lsample/Record;".into());
+            syms.types.push("Z".into());
+            syms.types.push("Ljava/lang/String;".into());
+            syms.types.push("Lredex/$StoreFenceHelper;".into());
+            syms.types.push("I".into());
+            // strings: 0=<init>, 1=flag, 2=label, 3=DUMMY_VOLATILE
+            syms.strings.push("<init>".into());
+            syms.strings.push("flag".into());
+            syms.strings.push("label".into());
+            syms.strings.push("DUMMY_VOLATILE".into());
+            syms.protos.push(("V".into(), vec![]));
+            syms.methods.push((0, 0, 0));
+            // fields: 0=Record.flag:Z, 1=Record.label:String, 2=$StoreFenceHelper.DUMMY_VOLATILE:I
+            syms.fields.push((1, 2, 1));
+            syms.fields.push((1, 3, 2));
+            syms.fields.push((4, 5, 3));
+            DexClass {
+                descriptor: "Lsample/Record;".into(),
+                superclass: Some("Lsample/DataSuper;".into()),
+                interfaces: vec![],
+                access_flags: 0x11,
+                annotations_offset: 0,
+                static_values_offset: 0,
+                static_values: vec![],
+                fields: vec![
+                    DexField {
+                        declaring_type: "Lsample/Record;".into(),
+                        name: "flag".into(),
+                        field_type: "Z".into(),
+                        access_flags: field_flags,
+                        is_static: false,
+                    },
+                    DexField {
+                        declaring_type: "Lsample/Record;".into(),
+                        name: "label".into(),
+                        field_type: "Ljava/lang/String;".into(),
+                        access_flags: 1,
+                        is_static: false,
+                    },
+                ],
+                methods: vec![DexMethod {
+                    declaring_type: "Lsample/Record;".into(),
+                    name: "<init>".into(),
+                    parameters: vec![],
+                    return_type: "V".into(),
+                    access_flags: 0x10001,
+                    thrown_types: vec![],
+                    code: Some(DexCode {
+                        offset: 0,
+                        registers: 2,
+                        ins: 1,
+                        outs: 1,
+                        tries: 0,
+                        instructions: vec![
+                            const_word, // const/4 v0, 0 (or 1)
+                            0x1070, 0, 1, // invoke-direct {v1}, Object.<init>()V
+                            0x105c, 0, // iput-boolean v0, v1, flag
+                            0x105b, 1, // iput-object v0, v1, label
+                            0x0067, 2,      // sput v0, $StoreFenceHelper.DUMMY_VOLATILE
+                            0x000e, // return-void
+                        ],
+                        try_regions: vec![],
+                    }),
+                }],
+                symbols: Arc::new(syms),
+            }
+        };
+
+        let helper = store_fence_helper(false);
+        let record = make_record(0x0012, 1);
+        let hierarchy = TypeHierarchy::from_classes([&helper, &data_super, &record]).unwrap();
+        assert!(hierarchy.fresh_default_constructor("Lsample/Record;"));
+        assert!(!hierarchy.fresh_null_constructor("Lsample/Record;"));
+
+        // StoreFenceHelper with <clinit> must be rejected.
+        let helper_clinit = store_fence_helper(true);
+        let h_clinit = TypeHierarchy::from_classes([&helper_clinit, &data_super, &record]).unwrap();
+        assert!(!h_clinit.fresh_default_constructor("Lsample/Record;"));
+
+        // Non-zero constant write must be rejected.
+        let nonzero = make_record(0x1012, 1);
+        let h_nonzero = TypeHierarchy::from_classes([&helper, &data_super, &nonzero]).unwrap();
+        assert!(!h_nonzero.fresh_default_constructor("Lsample/Record;"));
+
+        // Final field on the class must be rejected.
+        let final_field = make_record(0x0012, 0x11);
+        let h_final = TypeHierarchy::from_classes([&helper, &data_super, &final_field]).unwrap();
+        assert!(!h_final.fresh_default_constructor("Lsample/Record;"));
+    }
+
+    #[test]
+    fn equivalent_super_constructor_accepts_retained_public_forwarder_chain() {
+        use crate::native_dex::{DexCode, DexMethod, DexSymbols};
+
+        let mut base_syms = DexSymbols::default();
+        base_syms.types.push("Ljava/lang/Object;".into());
+        base_syms.strings.push("<init>".into());
+        base_syms.protos.push(("V".into(), vec![]));
+        base_syms.methods.push((0, 0, 0));
+        let grand = DexClass {
+            descriptor: "Lsample/Grand;".into(),
+            superclass: Some("Ljava/lang/Object;".into()),
+            interfaces: vec![],
+            access_flags: 1,
+            annotations_offset: 0,
+            static_values_offset: 0,
+            static_values: vec![],
+            fields: vec![],
+            methods: vec![DexMethod {
+                declaring_type: "Lsample/Grand;".into(),
+                name: "<init>".into(),
+                parameters: vec!["Ljava/lang/String;".into()],
+                return_type: "V".into(),
+                access_flags: 0x10001,
+                thrown_types: vec![],
+                code: Some(DexCode {
+                    offset: 0,
+                    registers: 2,
+                    ins: 2,
+                    outs: 1,
+                    tries: 0,
+                    instructions: vec![0x1070, 0, 0, 0x000e],
+                    try_regions: vec![],
+                }),
+            }],
+            symbols: Arc::new(base_syms),
+        };
+
+        let mut mid_syms = DexSymbols::default();
+        mid_syms.types.push("Lsample/Grand;".into());
+        mid_syms.strings.push("<init>".into());
+        mid_syms
+            .protos
+            .push(("V".into(), vec!["Ljava/lang/String;".into()]));
+        mid_syms.methods.push((0, 0, 0));
+        let mid = DexClass {
+            descriptor: "Lsample/Mid;".into(),
+            superclass: Some("Lsample/Grand;".into()),
+            interfaces: vec![],
+            access_flags: 0x401, // public abstract
+            annotations_offset: 0,
+            static_values_offset: 0,
+            static_values: vec![],
+            fields: vec![],
+            methods: vec![DexMethod {
+                declaring_type: "Lsample/Mid;".into(),
+                name: "<init>".into(),
+                parameters: vec!["Ljava/lang/String;".into()],
+                return_type: "V".into(),
+                access_flags: 0x10001,
+                thrown_types: vec![],
+                code: Some(DexCode {
+                    offset: 0,
+                    registers: 2,
+                    ins: 2,
+                    outs: 2,
+                    tries: 0,
+                    instructions: vec![0x2070, 0, 0x0010, 0x000e],
+                    try_regions: vec![],
+                }),
+            }],
+            symbols: Arc::new(mid_syms),
+        };
+
+        let leaf = DexClass {
+            descriptor: "Lsample/Leaf;".into(),
+            superclass: Some("Lsample/Mid;".into()),
+            interfaces: vec![],
+            access_flags: 0x11,
+            annotations_offset: 0,
+            static_values_offset: 0,
+            static_values: vec![],
+            fields: vec![],
+            methods: vec![],
+            symbols: Arc::new(DexSymbols::default()),
+        };
+
+        let hierarchy = TypeHierarchy::from_classes([&grand, &mid, &leaf]).unwrap();
+        let str_arg: Vec<Arc<str>> = vec!["Ljava/lang/String;".into()];
+        assert!(hierarchy.equivalent_super_constructor(
+            "Lsample/Leaf;",
+            "Lsample/Grand;",
+            &str_arg
+        ));
+        let int_arg: Vec<Arc<str>> = vec!["I".into()];
+        assert!(!hierarchy.equivalent_super_constructor(
+            "Lsample/Leaf;",
+            "Lsample/Grand;",
+            &int_arg
+        ));
     }
 }
 

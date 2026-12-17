@@ -150,7 +150,7 @@ fn shared_post_release_tail(
     prove().is_some()
 }
 
-pub(super) fn analyze(code: &DexCode, graph: &Graph) -> Result<Vec<Region>> {
+pub(super) fn analyze(class: &DexClass, code: &DexCode, graph: &Graph) -> Result<Vec<Region>> {
     if !graph
         .widths
         .iter()
@@ -159,6 +159,37 @@ pub(super) fn analyze(code: &DexCode, graph: &Graph) -> Result<Vec<Region>> {
     {
         return Ok(vec![]);
     }
+    let verified_store_fence = class
+        .symbols
+        .hierarchy
+        .get()
+        .is_some_and(|hierarchy| hierarchy.is_verified_store_fence_helper());
+    let is_nonthrowing_store_fence = |pc: usize, op: u8| -> bool {
+        if !verified_store_fence || op != 0x67 {
+            return false;
+        }
+        let Some(&field_idx) = code.instructions.get(pc + 1) else {
+            return false;
+        };
+        let Some(&(owner, ty, name)) = class.symbols.fields.get(usize::from(field_idx)) else {
+            return false;
+        };
+        class
+            .symbols
+            .types
+            .get(usize::from(owner))
+            .is_some_and(|t| t.as_ref() == "Lredex/$StoreFenceHelper;")
+            && class
+                .symbols
+                .strings
+                .get(name as usize)
+                .is_some_and(|n| n.as_str() == "DUMMY_VOLATILE")
+            && class
+                .symbols
+                .types
+                .get(usize::from(ty))
+                .is_some_and(|t| t.as_ref() == "I")
+    };
     let ir = DecodedMethod::decode(code)?;
     let at: HashMap<_, _> = ir.instructions.iter().map(|insn| (insn.pc, insn)).collect();
     let words = &code.instructions;
@@ -191,16 +222,14 @@ pub(super) fn analyze(code: &DexCode, graph: &Graph) -> Result<Vec<Region>> {
                     .all(|(ty, _)| ty.is_some()),
             "monitor requires a final catch-all release handler"
         );
-        let handler = primary.catches.last().unwrap().1 as usize;
-        let dispatches_to_monitor = |region: &crate::native_dex::DexTryRegion| {
-            region
-                .catches
-                .last()
-                .is_some_and(|(ty, pc)| ty.is_none() && *pc as usize == handler)
-                && region.catches[..region.catches.len() - 1]
-                    .iter()
-                    .all(|(ty, _)| ty.is_some())
-        };
+        let mut handler = primary.catches.last().unwrap().1 as usize;
+        for _ in 0..4 {
+            if let Some((_, next)) = rethrow_relay_target(handler, lock, &at, graph, words, code) {
+                handler = next;
+            } else {
+                break;
+            }
+        }
         let first = at.get(&handler).context("monitor handler boundary")?;
         ensure!(
             first.opcode == 0x0d,
@@ -249,6 +278,42 @@ pub(super) fn analyze(code: &DexCode, graph: &Graph) -> Result<Vec<Region>> {
                 _ => bail!("monitor handler is not exact release/rethrow"),
             }
         }
+        // D8/Kotlin can emit a 2-word `move-exception vX; throw vX` relay
+        // handler whose `throw` is directly covered by a bare catch-all
+        // dispatching to this monitor's proven release/rethrow handler.
+        let mut relay_handlers = HashSet::new();
+        for _ in 0..4 {
+            let mut added = false;
+            for region in &code.try_regions {
+                let Some((None, cand)) = region.catches.last() else {
+                    continue;
+                };
+                let cand = *cand as usize;
+                if cand == handler || relay_handlers.contains(&cand) {
+                    continue;
+                }
+                if let Some((relay_pcs, next_target)) =
+                    rethrow_relay_target(cand, lock, &at, graph, words, code)
+                    && (next_target == handler || relay_handlers.contains(&next_target))
+                    && relay_pcs.iter().all(|p| !cleanup.contains(p))
+                {
+                    relay_handlers.insert(cand);
+                    cleanup.extend(relay_pcs);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        let dispatches_to_monitor = |region: &crate::native_dex::DexTryRegion| {
+            region.catches.last().is_some_and(|(ty, pc)| {
+                ty.is_none()
+                    && (*pc as usize == handler || relay_handlers.contains(&(*pc as usize)))
+            }) && region.catches[..region.catches.len() - 1]
+                .iter()
+                .all(|(ty, _)| ty.is_some())
+        };
         let mut body = HashSet::new();
         let mut pending = vec![start];
         let mut exits = HashSet::new();
@@ -269,6 +334,7 @@ pub(super) fn analyze(code: &DexCode, graph: &Graph) -> Result<Vec<Region>> {
                             && region.start as usize <= pc
                             && pc < region.end as usize
                     }) || !insn.may_throw
+                        || is_nonthrowing_store_fence(pc, insn.opcode)
                         || (insn.opcode == 0x1e && usize::from(words[pc] >> 8) == lock)),
                 "throwing monitor body instruction escapes protected range"
             );
@@ -577,6 +643,7 @@ pub(super) fn analyze(code: &DexCode, graph: &Graph) -> Result<Vec<Region>> {
                 ensure!(
                     !insn.may_throw
                         || body.contains(&insn.pc)
+                        || cleanup.contains(&insn.pc)
                         || Some(insn.pc) == release
                         || owned_cleanup
                             .iter()
@@ -617,6 +684,81 @@ pub(super) fn analyze(code: &DexCode, graph: &Graph) -> Result<Vec<Region>> {
     }
     result.sort_by_key(|region| region.enter);
     Ok(result)
+}
+
+/// Recognizes a bounded pure rethrow relay (`move-exception vX; [nop/move/goto]*;
+/// throw vX`) that does not touch `lock` and whose `throw` is covered exclusively
+/// by bare catch-all region(s) dispatching to a single target handler.
+fn rethrow_relay_target(
+    start_pc: usize,
+    lock: usize,
+    at: &HashMap<usize, &crate::native_ir::Instruction>,
+    graph: &Graph,
+    words: &[u16],
+    code: &DexCode,
+) -> Option<(Vec<usize>, usize)> {
+    let first = at.get(&start_pc)?;
+    if first.opcode != 0x0d {
+        return None;
+    }
+    let caught = usize::from(words[start_pc] >> 8);
+    if caught == lock {
+        return None;
+    }
+    let mut aliases = HashSet::from([caught]);
+    let mut pcs = vec![start_pc];
+    let mut pc = start_pc + first.width;
+    loop {
+        if pcs.len() >= 4 || pcs.contains(&pc) {
+            return None;
+        }
+        let insn = at.get(&pc)?;
+        pcs.push(pc);
+        match insn.opcode {
+            0x00 => pc += insn.width,
+            0x07..=0x09 => {
+                let (dst, src) = match insn.opcode {
+                    0x07 => (((words[pc] >> 8) & 15) as usize, (words[pc] >> 12) as usize),
+                    0x08 => ((words[pc] >> 8) as usize, words[pc + 1] as usize),
+                    _ => (words[pc + 1] as usize, words[pc + 2] as usize),
+                };
+                if dst == lock || !aliases.contains(&src) {
+                    return None;
+                }
+                aliases.insert(dst);
+                pc += insn.width;
+            }
+            0x28..=0x2a => pc = graph.targets[pc]?,
+            0x27 => {
+                if !aliases.contains(&usize::from(words[pc] >> 8)) {
+                    return None;
+                }
+                let mut target = None;
+                for region in &code.try_regions {
+                    if region.start as usize <= pc && pc < region.end as usize {
+                        if region.catches.len() != 1 {
+                            return None;
+                        }
+                        let (ty, handler_pc) = &region.catches[0];
+                        if ty.is_some() {
+                            return None;
+                        }
+                        let handler_pc = *handler_pc as usize;
+                        if handler_pc == start_pc {
+                            return None;
+                        }
+                        match target {
+                            None => target = Some(handler_pc),
+                            Some(prev) if prev == handler_pc => {}
+                            Some(_) => return None,
+                        }
+                    }
+                }
+                return Some((pcs, target?));
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// Ordinary catches can surround independent code before or after a monitor.
@@ -808,7 +950,47 @@ pub(super) fn declared_method_lock(
     let mut aliases = HashSet::new();
     let mut enter = 0;
     if method.access_flags & 8 == 0 {
-        aliases.insert(usize::from(code.registers - code.ins));
+        let this_reg = usize::from(code.registers - code.ins);
+        aliases.insert(this_reg);
+        // D8/R8 can emit register-only `move-object` aliases of `this` or
+        // constant loads before `monitor-enter` in `ACC_DECLARED_SYNCHRONIZED`
+        // instance methods. None of those have observable pre-lock effects.
+        for instruction in &ir.instructions {
+            enter = instruction.pc;
+            if instruction.opcode == 0x1d {
+                break;
+            }
+            match instruction.opcode {
+                0x00 => {}
+                0x07..=0x09 => {
+                    let (dst, src) = match instruction.opcode {
+                        0x07 => (
+                            usize::from((words[enter] >> 8) & 15),
+                            usize::from(words[enter] >> 12),
+                        ),
+                        0x08 => (
+                            usize::from(words[enter] >> 8),
+                            usize::from(words[enter + 1]),
+                        ),
+                        _ => (usize::from(words[enter + 1]), usize::from(words[enter + 2])),
+                    };
+                    if aliases.contains(&src) {
+                        aliases.insert(dst);
+                    } else {
+                        aliases.remove(&dst);
+                    }
+                }
+                0x01..=0x06 | 0x12..=0x19 if !instruction.may_throw => {
+                    for write in &instruction.writes {
+                        let first = usize::from(write.register);
+                        for reg in first..first + write.kind.word_count() {
+                            aliases.remove(&reg);
+                        }
+                    }
+                }
+                _ => bail!("effects precede declared method monitor acquisition"),
+            }
+        }
     } else {
         // Static invocation has already resolved and initialized the declaring
         // class. Its exact class literal and reference copies have no additional

@@ -62,14 +62,14 @@ pub(super) fn validate_all(code: &DexCode, plans: &[Plan]) -> bool {
 }
 pub(super) fn select_all(code: &DexCode) -> Option<Vec<Plan>> {
     if usize::from(code.tries) != code.try_regions.len()
-        || code.try_regions.len() > 4
+        || code.try_regions.len() > 8
         || code
             .try_regions
             .iter()
             .map(|region| region.catches.len())
             .sum::<usize>()
-            > 16
-        || code.instructions.len() > 2048
+            > 32
+        || code.instructions.len() > 4096
     {
         return None;
     }
@@ -79,7 +79,7 @@ pub(super) fn select_all(code: &DexCode) -> Option<Vec<Plan>> {
     }
     let ir = DecodedMethod::decode(code).ok()?;
     let cfg = ControlFlowGraph::build(code).ok()?;
-    if cfg.blocks.len() > 128 {
+    if cfg.blocks.len() > 2048 {
         return None;
     }
     let ins: BTreeMap<_, _> = ir.instructions.iter().map(|i| (i.pc, i)).collect();
@@ -132,11 +132,20 @@ pub(super) fn select_all(code: &DexCode) -> Option<Vec<Plan>> {
             .collect(),
     )?;
     let headers: BTreeSet<_> = backward.iter().map(|(_, t)| *t).collect();
+    let mut normal_pred_count: BTreeMap<usize, usize> = BTreeMap::new();
+    for targets in edges.values() {
+        for &to in targets {
+            *normal_pred_count.entry(to).or_default() += 1;
+        }
+    }
     let candidates: Vec<_> = headers
         .iter()
         .filter_map(|child| {
-            let block = cfg.blocks.get(*cfg.block_at.get(child)?)?;
-            let guard = ins.get(block.instructions.last()?)?;
+            let header = straight_line_header(*child, 4, &ins, &edges, &normal_pred_count)?;
+            if header.len() > 3 {
+                return None;
+            }
+            let guard = ins.get(header.last()?)?;
             let parent = guard.branch_target?;
             (parent < *child && headers.contains(&parent) && matches!(guard.opcode, 0x32..=0x3d))
                 .then_some((parent, *child))
@@ -145,15 +154,18 @@ pub(super) fn select_all(code: &DexCode) -> Option<Vec<Plan>> {
     if candidates.is_empty() || candidates.len() > 16 {
         return None;
     }
-    let dom = DominatorTree::compute_with_work_limit(&cfg, 100_000).ok()?;
+    let dom = DominatorTree::compute_with_work_limit(&cfg, 500_000).ok()?;
     let mut ssa_cache = None;
     let mut ssa_work = 0usize;
     let mut prove = |parent: usize, child: usize, work: &mut usize| -> Option<Plan> {
-        let child_block = &cfg.blocks[*cfg.block_at.get(&child)?];
-        let child_guard = *child_block.instructions.last()?;
+        let child_header = straight_line_header(child, 4, &ins, &edges, &normal_pred_count)?;
+        if child_header.len() > 3 {
+            return None;
+        }
+        let child_guard = *child_header.last()?;
         // Only exact invocation/result or narrow field-load headers precede the guard.
-        if child_guard != child && !narrow_field_guard(&child_block.instructions, &ins) {
-            let [call, result, test] = child_block.instructions[..] else {
+        if child_guard != child && !narrow_field_guard(&child_header, &ins) {
+            let [call, result, test] = child_header[..] else {
                 return None;
             };
             let invoke = ins[&call];
@@ -176,7 +188,7 @@ pub(super) fn select_all(code: &DexCode) -> Option<Vec<Plan>> {
             .filter(|(_, t)| *t == child)
             .map(|(f, _)| *f)
             .collect();
-        if child_latches.is_empty() || child_latches.len() > 2 {
+        if child_latches.is_empty() || child_latches.len() > 16 {
             return None;
         }
         let child_latch = *child_latches.last()?;
@@ -198,11 +210,11 @@ pub(super) fn select_all(code: &DexCode) -> Option<Vec<Plan>> {
         {
             return None;
         }
-        let parent_block = &cfg.blocks[pb];
-        if parent_block.instructions.len() > 8 {
+        let parent_header = straight_line_header(parent, 9, &ins, &edges, &normal_pred_count)?;
+        if parent_header.len() > 8 {
             return None;
         }
-        let first_guard = *parent_block.instructions.last()?;
+        let first_guard = *parent_header.last()?;
         let pg = ins[&first_guard];
         if !matches!(pg.opcode, 0x32..=0x3d) {
             return None;
@@ -332,6 +344,7 @@ pub(super) fn select_all(code: &DexCode) -> Option<Vec<Plan>> {
             &backward,
             &ins,
             &edges,
+            &normal_pred_count,
             &cfg,
             &dom,
         )?;
@@ -358,7 +371,7 @@ pub(super) fn select_all(code: &DexCode) -> Option<Vec<Plan>> {
             return None;
         }
         if ssa_cache.is_none() {
-            ssa_cache = Some(SsaMethod::build_with_work_limit(code, &ir, &cfg, 100_000).ok()?);
+            ssa_cache = Some(SsaMethod::build_with_work_limit(code, &ir, &cfg, 500_000).ok()?);
         }
         let ssa = ssa_cache.as_ref()?;
         let reads: BTreeMap<_, _> = ssa.instructions.iter().map(|i| (i.pc, i)).collect();
@@ -588,10 +601,10 @@ pub(super) fn select_all(code: &DexCode) -> Option<Vec<Plan>> {
             return None;
         }
     }
-    // The normal projection is authority only for the selected unprotected
-    // loops. Every protected instruction and handler remains in a certified
-    // terminal continuation, with its original exception edges retained for
-    // ordinary emission. Neither a suffix nor a handler can feed any loop.
+    // Every try region must either stay strictly outside the selected loops
+    // (including certified terminal continuations) or wholly enclose a selected
+    // parent/child pair with handlers outside the loops. No handler or boundary
+    // may split a selected loop.
     let loop_nodes: BTreeSet<_> = plans
         .iter()
         .flat_map(|plan| plan.parent_nodes.iter().copied())
@@ -601,21 +614,58 @@ pub(super) fn select_all(code: &DexCode) -> Option<Vec<Plan>> {
         .flat_map(|plan| plan.success_terminal_nodes.iter().copied())
         .collect();
     if !loop_nodes.is_disjoint(&terminal_nodes)
-        || exceptional
-            .iter()
-            .any(|(from, to)| loop_nodes.contains(from) || loop_nodes.contains(to))
+        || exceptional.iter().any(|(_, to)| loop_nodes.contains(to))
         || code.try_regions.iter().any(|region| {
-            region.start >= region.end
-                || !ins.contains_key(&(region.start as usize))
-                || !ins.contains_key(&(region.end as usize))
-                || ins
-                    .keys()
-                    .filter(|pc| region.start as usize <= **pc && **pc < region.end as usize)
-                    .any(|pc| !terminal_nodes.contains(pc))
+            let r_start = region.start as usize;
+            let r_end = region.end as usize;
+            if r_start >= r_end
+                || !ins.contains_key(&r_start)
+                || !ins.contains_key(&r_end)
                 || region
                     .catches
                     .iter()
-                    .any(|(_, handler)| !terminal_nodes.contains(&(*handler as usize)))
+                    .any(|(_, handler)| loop_nodes.contains(&(*handler as usize)))
+            {
+                return true;
+            }
+            let intersects_any_loop = plans.iter().any(|plan| {
+                plan.parent_nodes
+                    .iter()
+                    .any(|&pc| r_start <= pc && pc < r_end)
+            });
+            if intersects_any_loop {
+                // Every plan touched by this try region must be wholly enclosed
+                // by it (no try start/end inside a loop, and no terminal_success
+                // escaping past the try region).
+                plans.iter().any(|plan| {
+                    let any_in = plan
+                        .parent_nodes
+                        .iter()
+                        .any(|&pc| r_start <= pc && pc < r_end);
+                    let all_in = plan
+                        .parent_nodes
+                        .iter()
+                        .all(|&pc| r_start <= pc && pc < r_end);
+                    any_in && (!all_in || plan.terminal_success.is_some())
+                })
+            } else {
+                // Try regions outside the loops that do not touch terminal_nodes
+                // are handled by the outer renderer; any try region intersecting
+                // terminal_nodes must remain wholly inside terminal_nodes.
+                let touches_terminal = ins
+                    .keys()
+                    .filter(|pc| r_start <= **pc && **pc < r_end)
+                    .any(|pc| terminal_nodes.contains(pc));
+                touches_terminal
+                    && (ins
+                        .keys()
+                        .filter(|pc| r_start <= **pc && **pc < r_end)
+                        .any(|pc| !terminal_nodes.contains(pc))
+                        || region
+                            .catches
+                            .iter()
+                            .any(|(_, handler)| !terminal_nodes.contains(&(*handler as usize))))
+            }
         })
     {
         return None;
@@ -769,6 +819,7 @@ fn independent_siblings(
     backward: &[(usize, usize)],
     instructions: &BTreeMap<usize, &crate::native_ir::Instruction>,
     edges: &BTreeMap<usize, Vec<usize>>,
+    normal_pred_count: &BTreeMap<usize, usize>,
     cfg: &ControlFlowGraph,
     dom: &DominatorTree,
 ) -> Option<Vec<Sibling>> {
@@ -782,10 +833,15 @@ fn independent_siblings(
         }
         let hb = *cfg.block_at.get(&header)?;
         let block = cfg.blocks.get(hb)?;
-        if block.start != header || block.instructions.len() > 8 {
+        if block.start != header {
             return None;
         }
-        let guard = instructions.get(block.instructions.last()?)?;
+        let sibling_header =
+            straight_line_header(header, 9, instructions, edges, normal_pred_count)?;
+        if sibling_header.len() > 8 {
+            return None;
+        }
+        let guard = instructions.get(sibling_header.last()?)?;
         if !matches!(guard.opcode, 0x32..=0x3d) {
             return None;
         }
@@ -959,6 +1015,31 @@ fn has_candidate(words: &[u16]) -> bool {
         pc += width;
     }
     backedges >= 2 && conditional
+}
+
+fn straight_line_header(
+    start: usize,
+    max_len: usize,
+    ins: &BTreeMap<usize, &crate::native_ir::Instruction>,
+    edges: &BTreeMap<usize, Vec<usize>>,
+    normal_pred_count: &BTreeMap<usize, usize>,
+) -> Option<Vec<usize>> {
+    let mut pcs = Vec::new();
+    let mut pc = start;
+    while pcs.len() < max_len {
+        let instruction = ins.get(&pc)?;
+        pcs.push(pc);
+        if instruction.branch_target.is_some() || instruction.payload_target.is_some() {
+            return Some(pcs);
+        }
+        let next = pc.checked_add(instruction.width)?;
+        let succs = edges.get(&pc)?;
+        if succs.as_slice() != [next] || normal_pred_count.get(&next).copied().unwrap_or(0) != 1 {
+            return Some(pcs);
+        }
+        pc = next;
+    }
+    Some(pcs)
 }
 
 // Exactly one narrow numeric field read feeds its following guard. Rendering

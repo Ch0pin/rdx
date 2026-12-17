@@ -35,7 +35,7 @@ pub(super) fn prove(
         || code.ins > code.registers
         || !code.try_regions.is_empty()
         || code.instructions.len() > 4096
-        || !(header < switch && switch < latch)
+        || !(header <= switch && switch < latch)
     {
         return None;
     }
@@ -48,7 +48,7 @@ pub(super) fn prove(
         return None;
     }
     let cfg = ControlFlowGraph::build(code).ok()?;
-    if cfg.blocks.len() > 128 {
+    if cfg.blocks.len() > 256 {
         return None;
     }
     let dom = DominatorTree::compute_with_work_limit(&cfg, 100_000).ok()?;
@@ -63,7 +63,15 @@ pub(super) fn prove(
     }
     let guard = *cfg.blocks[hb].instructions.last()?;
     let exit = latch + at[&latch].width;
-    if !matches!(at[&guard].opcode, 0x32..=0x3d) || at[&guard].branch_target != Some(exit) {
+    let valid_guard = if guard == switch {
+        cfg.blocks[hb]
+            .successors
+            .iter()
+            .any(|e| e.kind == EdgeKind::Normal && cfg.blocks[e.target].start == exit)
+    } else {
+        matches!(at[&guard].opcode, 0x32..=0x3d) && at[&guard].branch_target == Some(exit)
+    };
+    if !valid_guard {
         return None;
     }
     let blocks: BTreeSet<_> = cfg
@@ -77,7 +85,7 @@ pub(super) fn prove(
         .iter()
         .flat_map(|b| cfg.blocks[*b].instructions.iter().copied())
         .collect();
-    if owned.len() > 256
+    if owned.len() > 512
         || !owned.contains(&switch)
         || owned.iter().any(|p| {
             matches!(at[p].opcode, 0x1d | 0x1e) || (at[p].payload_target.is_some() && *p != switch)
@@ -115,7 +123,7 @@ pub(super) fn prove(
             }
         }
     }
-    if !(2..=32).contains(&edges.len()) {
+    if !(2..=64).contains(&edges.len()) {
         return None;
     }
     // Full owned DAG, including terminal/default paths; no hidden child cycle.

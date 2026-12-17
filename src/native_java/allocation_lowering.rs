@@ -2238,18 +2238,25 @@ pub(super) fn try_lower(
                         let source_bridge = class.symbols.hierarchy.get().is_some_and(|h| {
                             h.source_constructor_bridge(&allocation_ty, owner, args)
                         });
+                        let fresh_default = owner == "Ljava/lang/Object;"
+                            && args.is_empty()
+                            && class.symbols.hierarchy.get().is_some_and(|hierarchy| {
+                                hierarchy.fresh_default_constructor(&allocation_ty)
+                            });
                         let retargeted = owner != allocation_ty
                             && class.symbols.hierarchy.get().is_some_and(|hierarchy| {
                                 hierarchy.equivalent_constructor(&allocation_ty, owner, args)
                                     || source_bridge
+                                    || fresh_default
                             });
                         ensure!(
                             kind == 0x70 && (owner == allocation_ty || retargeted) && ret == "V",
                             "allocation constructor mismatch"
                         );
-                        strict_allocation_order |= class.symbols.hierarchy.get().is_some_and(|h| {
-                            h.strict_forwarding_constructor(&allocation_ty, owner, args)
-                        });
+                        strict_allocation_order |= fresh_default
+                            || class.symbols.hierarchy.get().is_some_and(|h| {
+                                h.strict_forwarding_constructor(&allocation_ty, owner, args)
+                            });
                         if nested {
                             let binding = graph
                                 .constructor_binding(class, method, cursor)

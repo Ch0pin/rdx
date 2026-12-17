@@ -1,13 +1,14 @@
 //! Private, bounded, disposable project-session source index.
-use crate::engine::{CodeDefinition, CodeLink};
+use crate::engine::{CodeDefinition, CodeLink, DecompiledCode, SharedCode};
 use crate::search::{CachedValue, SearchDocument, SearchTarget};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     hash::{Hash, Hasher},
-    io::{Read, Seek, SeekFrom, Write},
-    path::PathBuf,
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -34,7 +35,19 @@ const RECORD_MAGIC: &[u8; 4] = b"RDX1";
 const RECORD_HEADER: usize = 12;
 const COMPRESSED_MAGIC: &[u8; 4] = b"RDXZ";
 const COMPRESSED_HEADER: usize = 8;
+const SNAPSHOT_META_MAGIC: &[u8; 4] = b"RDXM";
+const SNAPSHOT_FORMAT_VERSION_JSON: u32 = 1;
+const SNAPSHOT_FORMAT_VERSION_BIN: u32 = 2;
+pub const SNAPSHOT_PACK_FILE: &str = "source_index.rdx";
+pub const SNAPSHOT_META_FILE: &str = "source_index.meta";
 static NEXT: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotStats {
+    pub entries: usize,
+    pub payloads: usize,
+    pub store_bytes: usize,
+}
 
 /// One bounded disk index per parsed project, shared by GUI and MCP workers.
 /// Only index I/O holds this mutex; rendering and matching happen outside it.
@@ -188,6 +201,70 @@ impl SharedIndex {
     pub fn stats(&self) -> (usize, usize, usize, usize) {
         self.0.disk.lock().unwrap().stats()
     }
+    pub fn clear(&self) {
+        self.0.disk.lock().unwrap().clear();
+    }
+    pub fn has_complete_class(&self, class: &str) -> bool {
+        self.0
+            .disk
+            .lock()
+            .unwrap()
+            .has_complete(&SearchTarget::Class(class.to_owned()))
+    }
+    pub fn filter_missing_complete_classes(&self, classes: &[String]) -> Vec<String> {
+        let disk = self.0.disk.lock().unwrap();
+        classes
+            .iter()
+            .filter(|class| !disk.has_complete(&SearchTarget::Class((*class).clone())))
+            .cloned()
+            .collect()
+    }
+    pub(crate) fn insert_prepared_batch(&self, batch: Vec<(SearchTarget, PreparedEntry)>) {
+        if batch.is_empty() {
+            return;
+        }
+        self.0.disk.lock().unwrap().insert_prepared_batch(batch);
+    }
+    pub fn load_class_code(&self, class: &str) -> Option<DecompiledCode> {
+        let key = SearchTarget::Class(class.to_owned());
+        let cached = self.load(&key)??;
+        let (doc, defs, note) = cached;
+        if !doc.metadata_complete || note.is_some() {
+            return None;
+        }
+        let source_hash = doc.source_hash.clone()?;
+        Some(DecompiledCode {
+            source: doc.source.clone(),
+            source_hash,
+            links: doc.links.clone(),
+            definitions: (*defs).clone(),
+        })
+    }
+    pub fn cache_class_code(&self, class: &str, code: &SharedCode) {
+        if self.has_complete_class(class) {
+            return;
+        }
+        if let Some(prepared) = PreparedEntry::prepare_complete_class(
+            class,
+            &code.source,
+            &code.source_hash,
+            &code.links,
+            &code.definitions,
+            || false,
+        ) {
+            self.0
+                .disk
+                .lock()
+                .unwrap()
+                .insert_or_upgrade_complete(SearchTarget::Class(class.to_owned()), prepared);
+        }
+    }
+    pub fn save_snapshot(&self, dir: &Path) -> Result<SnapshotStats> {
+        self.0.disk.lock().unwrap().save_snapshot(dir)
+    }
+    pub fn load_snapshot(&self, dir: &Path) -> Result<SnapshotStats> {
+        self.0.disk.lock().unwrap().load_snapshot(dir)
+    }
     #[cfg(test)]
     pub(crate) fn truncate_payload_for_test(&self) {
         self.0.disk.lock().unwrap().truncate_payload_for_test();
@@ -241,7 +318,7 @@ impl Drop for SessionCleanup {
 // Documents exceeding that diversity keep their cached source and fail open.
 const FILTER_MAX_TRIGRAMS: usize = 64 * 1024;
 const FILTER_MAX_BYTES: usize = 128 * 1024;
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Filter {
     bits: Vec<u64>,
     ascii_fold_exception: bool,
@@ -386,6 +463,115 @@ impl DiskIndex {
     }
 }
 #[derive(Serialize, Deserialize)]
+struct SnapshotMeta {
+    format_version: u32,
+    store_len: usize,
+    free: Vec<(u64, usize)>,
+    entries: Vec<SnapshotEntry>,
+}
+#[derive(Serialize, Deserialize)]
+struct SnapshotEntry {
+    key: SearchTarget,
+    offset: u64,
+    bytes: usize,
+    digest: u64,
+    filter: Filter,
+    complete: bool,
+    partial: bool,
+}
+
+fn decode_binary_snapshot_meta(data: &[u8]) -> Result<SnapshotMeta> {
+    let mut pos = 0usize;
+    let read_exact = |pos: &mut usize, n: usize| -> Result<&[u8]> {
+        let end = pos
+            .checked_add(n)
+            .context("Truncated binary snapshot metadata")?;
+        ensure!(end <= data.len(), "Truncated binary snapshot metadata");
+        let slice = &data[*pos..end];
+        *pos = end;
+        Ok(slice)
+    };
+    let read_u8 = |pos: &mut usize| -> Result<u8> { Ok(read_exact(pos, 1)?[0]) };
+    let read_u32 = |pos: &mut usize| -> Result<u32> {
+        Ok(u32::from_le_bytes(read_exact(pos, 4)?.try_into().unwrap()))
+    };
+    let read_u64 = |pos: &mut usize| -> Result<u64> {
+        Ok(u64::from_le_bytes(read_exact(pos, 8)?.try_into().unwrap()))
+    };
+
+    let store_len = usize::try_from(read_u64(&mut pos)?).context("Snapshot store_len overflow")?;
+    let free_count = read_u32(&mut pos)? as usize;
+    let entry_count = read_u32(&mut pos)? as usize;
+    ensure!(
+        free_count <= 2_000_000 && entry_count <= 2_000_000,
+        "Snapshot metadata counts exceed bounds"
+    );
+
+    let mut free = Vec::with_capacity(free_count);
+    for _ in 0..free_count {
+        let offset = read_u64(&mut pos)?;
+        let len = usize::try_from(read_u64(&mut pos)?).context("Snapshot free len overflow")?;
+        free.push((offset, len));
+    }
+
+    let mut entries = Vec::with_capacity(entry_count);
+    for _ in 0..entry_count {
+        let kind = read_u8(&mut pos)?;
+        let key = match kind {
+            0 => {
+                let name_len = read_u32(&mut pos)? as usize;
+                let bytes = read_exact(&mut pos, name_len)?;
+                let name = std::str::from_utf8(bytes)
+                    .context("Invalid UTF-8 class name in snapshot metadata")?
+                    .to_owned();
+                SearchTarget::Class(name)
+            }
+            1 => {
+                let index =
+                    usize::try_from(read_u64(&mut pos)?).context("Resource index overflow")?;
+                SearchTarget::Resource(index)
+            }
+            _ => anyhow::bail!("Unknown target kind {kind} in snapshot metadata"),
+        };
+        let offset = read_u64(&mut pos)?;
+        let bytes = read_u32(&mut pos)? as usize;
+        let digest = read_u64(&mut pos)?;
+        let flags = read_u8(&mut pos)?;
+        let complete = (flags & 1) != 0;
+        let partial = (flags & 2) != 0;
+        let ascii_fold_exception = (flags & 4) != 0;
+        let filter_words = read_u32(&mut pos)? as usize;
+        ensure!(
+            filter_words <= FILTER_MAX_BYTES / 8 + 16,
+            "Snapshot filter size exceeds limit"
+        );
+        let raw_bits = read_exact(&mut pos, filter_words * 8)?;
+        let mut bits = Vec::with_capacity(filter_words);
+        for chunk in raw_bits.chunks_exact(8) {
+            bits.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        entries.push(SnapshotEntry {
+            key,
+            offset,
+            bytes,
+            digest,
+            filter: Filter {
+                bits,
+                ascii_fold_exception,
+            },
+            complete,
+            partial,
+        });
+    }
+
+    Ok(SnapshotMeta {
+        format_version: SNAPSHOT_FORMAT_VERSION_BIN,
+        store_len,
+        free,
+        entries,
+    })
+}
+#[derive(Serialize, Deserialize)]
 struct Stored {
     name: String,
     syntax: String,
@@ -475,7 +661,7 @@ fn decode_record(mut bytes: Vec<u8>) -> Option<(Stored, String)> {
 }
 /// CPU-only preparation owned by a render worker until coordinator admission.
 /// Cancellation drops the whole result, including negative filter evidence.
-pub(super) struct PreparedEntry {
+pub(crate) struct PreparedEntry {
     filter: Filter,
     bytes: Option<Vec<u8>>,
     digest: u64,
@@ -483,11 +669,70 @@ pub(super) struct PreparedEntry {
     partial: bool,
 }
 impl PreparedEntry {
-    pub(super) fn prepare(value: &CachedValue) -> Option<Self> {
+    pub(crate) fn prepare(value: &CachedValue) -> Option<Self> {
         Self::prepare_cancellable(value, || false)
     }
 
-    pub(super) fn prepare_cancellable(
+    pub(crate) fn prepare_complete_class(
+        name: &str,
+        source: &str,
+        source_hash: &str,
+        links: &[CodeLink],
+        definitions: &[CodeDefinition],
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Self> {
+        if cancelled() {
+            return None;
+        }
+        let numeric_aliases: Vec<_> = links
+            .iter()
+            .filter_map(crate::resource_search::link_id)
+            .flat_map(|id| [id.to_string(), format!("0x{id:08x}"), format!("0x{id:x}")])
+            .collect();
+        let filter = Filter::new(
+            std::iter::once(source)
+                .chain(definitions.iter().map(|d| d.name.as_str()))
+                .chain(numeric_aliases.iter().map(String::as_str)),
+        );
+        if cancelled() {
+            return None;
+        }
+        let stored = Stored {
+            name: name.to_owned(),
+            syntax: "java".into(),
+            source_hash: Some(source_hash.to_owned()),
+            metadata_complete: true,
+            links: links
+                .iter()
+                .map(|l| (l.start, l.end, l.label.clone()))
+                .collect(),
+            definitions: definitions
+                .iter()
+                .map(|d| (d.start, d.end, d.kind.clone(), d.name.clone()))
+                .collect(),
+            note: None,
+        };
+        if cancelled() {
+            return None;
+        }
+        let bytes = encode_storage_record(&stored, source);
+        if cancelled() {
+            return None;
+        }
+        let digest = bytes.as_deref().map(digest).unwrap_or(0);
+        if cancelled() {
+            return None;
+        }
+        Some(Self {
+            filter,
+            bytes,
+            digest,
+            complete: true,
+            partial: false,
+        })
+    }
+
+    pub(crate) fn prepare_cancellable(
         value: &CachedValue,
         cancelled: impl Fn() -> bool,
     ) -> Option<Self> {
@@ -565,6 +810,370 @@ impl DiskIndex {
     /// Membership only: avoids allocating or reading cached source during prefetch.
     pub fn contains(&self, key: &SearchTarget) -> bool {
         self.entries.get(key).is_some_and(|entry| entry.bytes != 0)
+    }
+
+    pub fn has_complete(&self, key: &SearchTarget) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|entry| entry.bytes != 0 && entry.complete && !entry.partial)
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.free.clear();
+        self.bytes = 0;
+        self.metadata = 0;
+        self.store_len = 0;
+        if let Some(store) = &mut self.store {
+            let _ = store.set_len(0);
+        }
+    }
+
+    pub(super) fn insert_or_upgrade_complete(
+        &mut self,
+        key: SearchTarget,
+        prepared: PreparedEntry,
+    ) {
+        if let Some(existing) = self.entries.get(&key) {
+            if existing.bytes != 0 && existing.complete && !existing.partial {
+                return;
+            }
+            self.remove(&key);
+        }
+        self.insert_prepared(key, prepared);
+    }
+
+    /// Batch-insert prepared entries with a single coalesced append write to minimize
+    /// mutex contention and OS syscalls during bulk pre-decompilation.
+    pub(super) fn insert_prepared_batch(&mut self, batch: Vec<(SearchTarget, PreparedEntry)>) {
+        // Fast path when no free-list holes exist: coalesce all payloads into one write.
+        if !self.free.is_empty() {
+            for (key, prepared) in batch {
+                self.insert_or_upgrade_complete(key, prepared);
+            }
+            return;
+        }
+        let mut append_buf: Vec<u8> = Vec::new();
+        let mut pending_updates: Vec<(SearchTarget, u64, usize, u64)> = Vec::new();
+        let mut virtual_store_len = self.store_len;
+        let mut virtual_bytes = self.bytes;
+
+        let mut iter = batch.into_iter();
+        while let Some((key, prepared)) = iter.next() {
+            if let Some(existing) = self.entries.get(&key) {
+                if existing.bytes != 0 && existing.complete && !existing.partial {
+                    continue;
+                }
+                if !append_buf.is_empty() {
+                    let start = pending_updates[0].1 as usize;
+                    self.flush_batch_append(start, &mut append_buf, &mut pending_updates);
+                }
+                self.insert_or_upgrade_complete(key, prepared);
+                virtual_store_len = self.store_len;
+                virtual_bytes = self.bytes;
+                if !self.free.is_empty() {
+                    for (rest_key, rest_prepared) in iter {
+                        self.insert_or_upgrade_complete(rest_key, rest_prepared);
+                    }
+                    return;
+                }
+                continue;
+            }
+            if self.entries.len() >= self.entry_limit || self.metadata >= self.meta_limit {
+                continue;
+            }
+            let PreparedEntry {
+                mut filter,
+                bytes,
+                digest,
+                complete,
+                partial,
+            } = prepared;
+            let base_metadata = ENTRY_BASE_METADATA
+                + match &key {
+                    SearchTarget::Class(name) => name.capacity(),
+                    _ => 0,
+                };
+            if self.metadata + base_metadata + filter.bytes() > self.meta_limit {
+                filter.bits = Vec::new();
+            }
+            let metadata = base_metadata + filter.bytes();
+            if self.metadata + metadata > self.meta_limit {
+                continue;
+            }
+            self.metadata += metadata;
+            self.entries.insert(
+                key.clone(),
+                Entry {
+                    offset: 0,
+                    bytes: 0,
+                    metadata,
+                    digest: 0,
+                    filter,
+                    complete,
+                    partial,
+                },
+            );
+            let Some(bytes) = bytes else {
+                continue;
+            };
+            if bytes.len() > DOC_LIMIT
+                || virtual_bytes + bytes.len() > self.disk_limit
+                || virtual_store_len + bytes.len() > self.disk_limit
+            {
+                continue;
+            }
+            let offset = virtual_store_len as u64;
+            virtual_store_len += bytes.len();
+            virtual_bytes += bytes.len();
+            append_buf.extend_from_slice(&bytes);
+            pending_updates.push((key, offset, bytes.len(), digest));
+        }
+
+        if !append_buf.is_empty() {
+            self.flush_batch_append(
+                pending_updates[0].1 as usize,
+                &mut append_buf,
+                &mut pending_updates,
+            );
+        }
+    }
+
+    fn flush_batch_append(
+        &mut self,
+        start_offset: usize,
+        append_buf: &mut Vec<u8>,
+        pending_updates: &mut Vec<(SearchTarget, u64, usize, u64)>,
+    ) {
+        if append_buf.is_empty() {
+            pending_updates.clear();
+            return;
+        }
+        let written = if let Some(store) = self.store() {
+            store
+                .seek(SeekFrom::Start(start_offset as u64))
+                .and_then(|_| store.write_all(append_buf))
+                .is_ok()
+        } else {
+            false
+        };
+        if written {
+            self.store_len = start_offset + append_buf.len();
+            for (key, offset, len, digest) in pending_updates.drain(..) {
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    entry.offset = offset;
+                    entry.bytes = len;
+                    entry.digest = digest;
+                    self.bytes += len;
+                }
+            }
+        } else {
+            pending_updates.clear();
+        }
+        append_buf.clear();
+    }
+
+    pub fn save_snapshot(&mut self, dir: &Path) -> Result<SnapshotStats> {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Cannot create snapshot directory {}", dir.display()))?;
+        let pack_tmp = dir.join(format!("{SNAPSHOT_PACK_FILE}.tmp"));
+        let pack_final = dir.join(SNAPSHOT_PACK_FILE);
+        if self.store_len > 0 {
+            if let Some(store) = self.store.as_mut() {
+                store.flush().context("Cannot flush search index store")?;
+            }
+            let src_pack = self
+                .directory
+                .as_ref()
+                .map(|d| d.join("sources.pack"))
+                .context("Search index has payloads without a backing store")?;
+            fs::copy(&src_pack, &pack_tmp)
+                .with_context(|| format!("Cannot copy source store to {}", pack_tmp.display()))?;
+            let copied = fs::OpenOptions::new()
+                .write(true)
+                .open(&pack_tmp)
+                .with_context(|| format!("Cannot open {}", pack_tmp.display()))?;
+            copied
+                .set_len(self.store_len as u64)
+                .context("Cannot trim copied source store")?;
+        } else {
+            fs::write(&pack_tmp, [])
+                .with_context(|| format!("Cannot write empty {}", pack_tmp.display()))?;
+        }
+
+        // Write compact binary metadata (v2): avoids JSON-formatting millions of bloom-filter u64s
+        // and avoids running deflate over incompressible pseudorandom filter bitmaps.
+        let meta_tmp = dir.join(format!("{SNAPSHOT_META_FILE}.tmp"));
+        let meta_final = dir.join(SNAPSHOT_META_FILE);
+        {
+            let file = fs::File::create(&meta_tmp)
+                .with_context(|| format!("Cannot create {}", meta_tmp.display()))?;
+            let mut out = BufWriter::with_capacity(256 * 1024, file);
+            out.write_all(SNAPSHOT_META_MAGIC)?;
+            out.write_all(&SNAPSHOT_FORMAT_VERSION_BIN.to_le_bytes())?;
+            out.write_all(&(self.store_len as u64).to_le_bytes())?;
+            out.write_all(&u32::try_from(self.free.len())?.to_le_bytes())?;
+            out.write_all(&u32::try_from(self.entries.len())?.to_le_bytes())?;
+            for (&offset, &len) in &self.free {
+                out.write_all(&offset.to_le_bytes())?;
+                out.write_all(&(len as u64).to_le_bytes())?;
+            }
+            for (key, entry) in &self.entries {
+                match key {
+                    SearchTarget::Class(name) => {
+                        out.write_all(&[0u8])?;
+                        out.write_all(&u32::try_from(name.len())?.to_le_bytes())?;
+                        out.write_all(name.as_bytes())?;
+                    }
+                    SearchTarget::Resource(index) => {
+                        out.write_all(&[1u8])?;
+                        out.write_all(&(*index as u64).to_le_bytes())?;
+                    }
+                }
+                out.write_all(&entry.offset.to_le_bytes())?;
+                out.write_all(&u32::try_from(entry.bytes)?.to_le_bytes())?;
+                out.write_all(&entry.digest.to_le_bytes())?;
+                let flags = u8::from(entry.complete)
+                    | (u8::from(entry.partial) << 1)
+                    | (u8::from(entry.filter.ascii_fold_exception) << 2);
+                out.write_all(&[flags])?;
+                out.write_all(&u32::try_from(entry.filter.bits.len())?.to_le_bytes())?;
+                for &word in &entry.filter.bits {
+                    out.write_all(&word.to_le_bytes())?;
+                }
+            }
+            out.flush()?;
+        }
+
+        fs::rename(&pack_tmp, &pack_final)
+            .with_context(|| format!("Cannot finalize {}", pack_final.display()))?;
+        fs::rename(&meta_tmp, &meta_final)
+            .with_context(|| format!("Cannot finalize {}", meta_final.display()))?;
+        Ok(SnapshotStats {
+            entries: self.entries.len(),
+            payloads: self.entries.values().filter(|e| e.bytes != 0).count(),
+            store_bytes: self.store_len,
+        })
+    }
+
+    pub fn load_snapshot(&mut self, dir: &Path) -> Result<SnapshotStats> {
+        let meta_path = dir.join(SNAPSHOT_META_FILE);
+        let pack_path = dir.join(SNAPSHOT_PACK_FILE);
+        let raw_meta =
+            fs::read(&meta_path).with_context(|| format!("Cannot read {}", meta_path.display()))?;
+        ensure!(
+            raw_meta.len() >= 8 && &raw_meta[..4] == SNAPSHOT_META_MAGIC,
+            "Invalid source index metadata header"
+        );
+        let version = u32::from_le_bytes(raw_meta[4..8].try_into().unwrap());
+        let meta = match version {
+            SNAPSHOT_FORMAT_VERSION_BIN => decode_binary_snapshot_meta(&raw_meta[8..])?,
+            SNAPSHOT_FORMAT_VERSION_JSON => {
+                let mut decoder = flate2::read::DeflateDecoder::new(&raw_meta[8..]);
+                let mut json_bytes = Vec::new();
+                decoder
+                    .read_to_end(&mut json_bytes)
+                    .context("Corrupt source index metadata stream")?;
+                let parsed: SnapshotMeta = serde_json::from_slice(&json_bytes)
+                    .context("Corrupt source index metadata JSON")?;
+                ensure!(
+                    parsed.format_version == SNAPSHOT_FORMAT_VERSION_JSON,
+                    "Unsupported source index snapshot format {}",
+                    parsed.format_version
+                );
+                parsed
+            }
+            _ => anyhow::bail!("Unsupported source index metadata version {version}"),
+        };
+        let pack_file_len = fs::metadata(&pack_path)
+            .with_context(|| format!("Cannot read {}", pack_path.display()))?
+            .len();
+        ensure!(
+            pack_file_len >= meta.store_len as u64,
+            "Truncated source index store ({pack_file_len} < {})",
+            meta.store_len
+        );
+
+        self.clear();
+        // Close any previous store before replacing the backing file in our temp session dir.
+        self.store.take();
+        if meta.store_len > 0 {
+            let session_dir = self
+                .directory()
+                .context("Cannot allocate session cache directory")?
+                .clone();
+            let dst_pack = session_dir.join("sources.pack");
+            fs::copy(&pack_path, &dst_pack)
+                .with_context(|| format!("Cannot stage {}", pack_path.display()))?;
+            let mut options = fs::OpenOptions::new();
+            options.read(true).write(true);
+            let file = options
+                .open(&dst_pack)
+                .with_context(|| format!("Cannot open staged {}", dst_pack.display()))?;
+            if pack_file_len > meta.store_len as u64 {
+                file.set_len(meta.store_len as u64)?;
+            }
+            self.store = Some(file);
+        }
+
+        let mut total_bytes = 0usize;
+        let mut total_metadata = 0usize;
+        let mut entries = HashMap::with_capacity(meta.entries.len());
+        for item in meta.entries {
+            let valid_payload = item.bytes == 0
+                || (item.bytes <= DOC_LIMIT
+                    && item
+                        .offset
+                        .checked_add(item.bytes as u64)
+                        .is_some_and(|end| end <= meta.store_len as u64));
+            if !valid_payload {
+                continue;
+            }
+            let base_metadata = ENTRY_BASE_METADATA
+                + match &item.key {
+                    SearchTarget::Class(name) => name.capacity(),
+                    _ => 0,
+                };
+            let entry_metadata = base_metadata + item.filter.bytes();
+            total_bytes = total_bytes.saturating_add(item.bytes);
+            total_metadata = total_metadata.saturating_add(entry_metadata);
+            entries.insert(
+                item.key,
+                Entry {
+                    offset: item.offset,
+                    bytes: item.bytes,
+                    metadata: entry_metadata,
+                    digest: item.digest,
+                    filter: item.filter,
+                    complete: item.complete,
+                    partial: item.partial,
+                },
+            );
+        }
+
+        self.disk_limit = self.disk_limit.max(meta.store_len);
+        self.meta_limit = self.meta_limit.max(total_metadata);
+        self.entry_limit = self.entry_limit.max(entries.len());
+        self.store_len = meta.store_len;
+        self.bytes = total_bytes;
+        self.metadata = total_metadata;
+        self.entries = entries;
+        self.free = meta
+            .free
+            .into_iter()
+            .filter(|&(off, len)| {
+                len > 0
+                    && off
+                        .checked_add(len as u64)
+                        .is_some_and(|end| end <= meta.store_len as u64)
+            })
+            .collect();
+
+        Ok(SnapshotStats {
+            entries: self.entries.len(),
+            payloads: self.entries.values().filter(|e| e.bytes != 0).count(),
+            store_bytes: self.store_len,
+        })
     }
 
     /// Bounded-cache coverage for profiling: retained filters, payloads,
@@ -1454,5 +2063,62 @@ mod tests {
         let independent = SharedIndex::default();
         assert_eq!(first.identity().unwrap(), clone.identity().unwrap());
         assert_ne!(first.identity().unwrap(), independent.identity().unwrap());
+    }
+    #[test]
+    fn snapshot_round_trip_preserves_payloads_filters_links_and_definitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = SharedIndex::for_project(16);
+        let code = SharedCode::from(DecompiledCode {
+            source: "public class Demo { void hello() { /* marker_xyz */ } }\n".repeat(40),
+            source_hash: "sha-demo-1".into(),
+            links: vec![CodeLink {
+                start: 13,
+                end: 17,
+                label: "Demo".into(),
+            }],
+            definitions: vec![CodeDefinition {
+                start: 25,
+                end: 30,
+                kind: "method".into(),
+                name: "hello".into(),
+            }],
+        });
+        first.cache_class_code("com.example.Demo", &code);
+        assert!(first.has_complete_class("com.example.Demo"));
+        let saved = first.save_snapshot(dir.path()).unwrap();
+        assert_eq!(saved.entries, 1);
+        assert_eq!(saved.payloads, 1);
+        assert!(saved.store_bytes > 0);
+
+        let second = SharedIndex::for_project(16);
+        let loaded = second.load_snapshot(dir.path()).unwrap();
+        assert_eq!(loaded, saved);
+        assert!(second.has_complete_class("com.example.Demo"));
+        assert!(second.rejects(
+            &SearchTarget::Class("com.example.Demo".into()),
+            "definitely_not_present_token",
+            true,
+            false,
+            true
+        ));
+        assert!(!second.rejects(
+            &SearchTarget::Class("com.example.Demo".into()),
+            "marker_xyz",
+            true,
+            false,
+            true
+        ));
+        let restored = second.load_class_code("com.example.Demo").unwrap();
+        assert_eq!(restored.source, *code.source);
+        assert_eq!(restored.source_hash, "sha-demo-1");
+        assert_eq!(restored.links.len(), 1);
+        assert_eq!(restored.links[0].label, "Demo");
+        assert_eq!(restored.definitions.len(), 1);
+        assert_eq!(restored.definitions[0].name, "hello");
+
+        // Truncated pack file is rejected cleanly.
+        fs::write(dir.path().join(SNAPSHOT_PACK_FILE), b"").unwrap();
+        let third = SharedIndex::for_project(16);
+        assert!(third.load_snapshot(dir.path()).is_err());
     }
 }

@@ -20,13 +20,16 @@ use rdx::{
         SharedNavigationResult as NavigationResult,
     },
     plugin::Plugin,
+    project_file::{
+        LoadedProject, ProjectManifest, SaveProjectOptions, SaveProjectSummary, SavedTab,
+    },
     project_snapshot::ProjectSnapshot,
 };
 use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -114,6 +117,19 @@ enum Event {
     ),
     UsagesUpdate(u64, u64, UsageUpdate),
     UsagesDone(u64, u64, NativeEngine, UsageSummary),
+    ProjectSaved(u64, Result<SaveProjectSummary, String>),
+}
+
+struct SaveProjectModal {
+    copy_apk: bool,
+    pre_decompile_all: bool,
+    save_as: bool,
+}
+
+struct ProjectSaveTask {
+    cancel: Arc<AtomicBool>,
+    progress: Arc<(AtomicUsize, AtomicUsize)>,
+    pre_decompile_all: bool,
 }
 
 struct PluginExportRequest {
@@ -128,6 +144,9 @@ struct PluginExportTask {
 
 enum DialogResult {
     Open(Option<PathBuf>),
+    OpenProject(Option<PathBuf>),
+    SaveProjectDir(SaveProjectOptions, Option<PathBuf>),
+    LocateProjectApk(PathBuf, Option<PathBuf>),
     Export(Target, Option<PathBuf>),
     Plugin(Option<PathBuf>),
     PluginExport(Box<PluginExportRequest>, Option<PathBuf>),
@@ -648,6 +667,13 @@ pub struct App {
     screenshot_remapped_primary: bool,
     memory_bytes: Option<u64>,
     memory_sampled_at: std::time::Instant,
+    project_dir: Option<PathBuf>,
+    project_copy_apk: bool,
+    project_version_notice: Option<String>,
+    pending_project_restore: Option<LoadedProject>,
+    missing_project_apk: Option<(PathBuf, String)>,
+    save_project_modal: Option<SaveProjectModal>,
+    project_save_task: Option<ProjectSaveTask>,
 }
 
 impl App {
@@ -805,6 +831,13 @@ impl App {
             screenshot_remapped_primary: false,
             memory_bytes: process_memory_bytes(),
             memory_sampled_at: std::time::Instant::now(),
+            project_dir: None,
+            project_copy_apk: true,
+            project_version_notice: None,
+            pending_project_restore: None,
+            missing_project_apk: None,
+            save_project_modal: None,
+            project_save_task: None,
         }
     }
     fn start_mcp(&mut self) {
@@ -959,6 +992,13 @@ impl App {
         self.load_retry = None;
         self.asset_busy = false;
         self.export_busy = false;
+        if let Some(task) = self.project_save_task.take() {
+            task.cancel.store(true, Ordering::Relaxed);
+        }
+        self.project_dir = None;
+        self.project_version_notice = None;
+        self.pending_project_restore = None;
+        self.save_project_modal = None;
     }
     fn limits_for_path(&self, path: &std::path::Path) -> rdx::load_limits::LoadLimits {
         if self.path.as_deref() == Some(path) {
@@ -968,14 +1008,368 @@ impl App {
         }
     }
     fn open(&mut self, path: PathBuf, ctx: &egui::Context) {
+        if let Some(dir) = rdx::project_file::resolve_project_dir(&path) {
+            self.open_project_dir(dir, None, ctx);
+            return;
+        }
+        self.missing_project_apk = None;
         let limits = self.limits_for_path(&path);
         self.open_with_limits(path, ctx, limits);
+    }
+    fn open_project_dir(
+        &mut self,
+        dir: PathBuf,
+        apk_override: Option<PathBuf>,
+        ctx: &egui::Context,
+    ) {
+        match rdx::project_file::read_project_manifest(&dir, apk_override.as_deref()) {
+            Ok(loaded) => {
+                self.missing_project_apk = None;
+                let limits = self.limits_for_path(&loaded.resolved_apk);
+                self.open_with_limits_and_project(
+                    loaded.resolved_apk.clone(),
+                    ctx,
+                    limits,
+                    Some(loaded),
+                );
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                if message.contains("APK_MISSING:") {
+                    self.missing_project_apk = Some((dir, message.clone()));
+                    self.status = "Saved project APK not found — locate the APK to open".into();
+                } else {
+                    self.missing_project_apk = None;
+                    self.error(format!("Cannot open RDX project: {message}"));
+                }
+            }
+        }
+    }
+    fn collect_saved_tabs(&self) -> Vec<SavedTab> {
+        self.tabs
+            .iter()
+            .filter_map(|tab| match &tab.target {
+                Target::Class(name) => Some(SavedTab::Class {
+                    name: name.clone(),
+                    pinned: tab.pinned,
+                    bookmarked: tab.bookmarked,
+                }),
+                Target::File(index) => self.entry_name(*index).map(|path| SavedTab::File {
+                    path,
+                    pinned: tab.pinned,
+                    bookmarked: tab.bookmarked,
+                }),
+                Target::ManifestSummary(index) => {
+                    self.entry_name(*index)
+                        .map(|path| SavedTab::ManifestSummary {
+                            path,
+                            pinned: tab.pinned,
+                            bookmarked: tab.bookmarked,
+                        })
+                }
+            })
+            .collect()
+    }
+    fn begin_save_project(
+        &mut self,
+        dir: PathBuf,
+        options: SaveProjectOptions,
+        ctx: &egui::Context,
+    ) {
+        if self.project_save_task.is_some() {
+            self.status = "A project save is already in progress".into();
+            return;
+        }
+        let (Some(snapshot), Some(source_apk)) = (self.shared_project.clone(), self.path.clone())
+        else {
+            self.error("Open an APK, XAPK, APKS, or DEX before saving a project".into());
+            return;
+        };
+        let dir = rdx::project_file::normalize_project_dir(&dir);
+        let apk_display_name = source_apk
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "app.apk".into());
+        let open_tabs = self.collect_saved_tabs();
+        let active_tab = (!open_tabs.is_empty()).then_some(self.selected.min(open_tabs.len() - 1));
+        let plugin_analyses = self.project_plugins.export_completed(snapshot.apk_sha256());
+        let active_plugin_analysis = self
+            .plugin_analysis_id
+            .clone()
+            .filter(|id| plugin_analyses.iter().any(|saved| saved.analysis_id == *id));
+        let total_classes = snapshot.project().classes.len();
+        let mut manifest = ProjectManifest {
+            format_version: rdx::project_file::PROJECT_FORMAT_VERSION,
+            rdx_version: env!("CARGO_PKG_VERSION").to_owned(),
+            apk_sha256: snapshot.apk_sha256().to_owned(),
+            apk_display_name,
+            apk_path: None,
+            embedded_apk: None,
+            open_tabs,
+            active_tab,
+            plugin_analyses,
+            active_plugin_analysis,
+            cached_classes: 0,
+            total_classes,
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new((AtomicUsize::new(0), AtomicUsize::new(total_classes)));
+        self.project_copy_apk = options.copy_apk;
+        self.project_save_task = Some(ProjectSaveTask {
+            cancel: cancel.clone(),
+            progress: progress.clone(),
+            pre_decompile_all: options.pre_decompile_all,
+        });
+        self.status = if options.pre_decompile_all {
+            format!("Pre-decompiling {total_classes} classes before saving project…")
+        } else {
+            format!("Saving project to {}…", dir.display())
+        };
+
+        let (tx, generation, ctx) = (self.tx.clone(), self.generation, ctx.clone());
+        thread::spawn(move || {
+            let engine = snapshot.engine().clone();
+            let index = engine.search_index();
+            let classes = &snapshot.project().classes;
+            let pre_arg = options
+                .pre_decompile_all
+                .then_some((&engine, classes.as_slice()));
+            let result = rdx::project_file::save_project(
+                &dir,
+                &options,
+                &mut manifest,
+                &index,
+                &source_apk,
+                pre_arg,
+                &cancel,
+                |done, total| {
+                    progress.0.store(done, Ordering::Relaxed);
+                    progress.1.store(total, Ordering::Relaxed);
+                },
+            )
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Event::ProjectSaved(generation, result));
+            ctx.request_repaint();
+        });
+    }
+    fn pick_save_project_dir(&mut self, options: SaveProjectOptions, ctx: &egui::Context) {
+        let Some(id) = self.begin_dialog() else {
+            self.status = "Another dialog is already open".into();
+            return;
+        };
+        let default_name = self
+            .project_dir
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .or_else(|| {
+                self.path.as_ref().and_then(|p| p.file_stem()).map(|s| {
+                    format!(
+                        "{}.{}",
+                        s.to_string_lossy(),
+                        rdx::project_file::PROJECT_EXTENSION
+                    )
+                })
+            })
+            .unwrap_or_else(|| format!("project.{}", rdx::project_file::PROJECT_EXTENSION));
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title("Save RDX Project (.rdxproj)")
+            .set_file_name(default_name);
+        if let Some(parent) = self
+            .project_dir
+            .as_deref()
+            .or(self.path.as_deref())
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+        {
+            dialog = dialog.set_directory(parent);
+        }
+        let future = dialog.save_file();
+        let (tx, generation, ctx) = (self.tx.clone(), self.generation, ctx.clone());
+        thread::spawn(move || {
+            let path = pollster::block_on(future).map(|handle| handle.path().to_owned());
+            let _ = tx.send(Event::Dialog(
+                generation,
+                id,
+                DialogResult::SaveProjectDir(options, path),
+            ));
+            ctx.request_repaint();
+        });
+    }
+    fn pick_open_project_dir(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.begin_dialog() else {
+            self.status = "Another dialog is already open".into();
+            return;
+        };
+        let future = rfd::AsyncFileDialog::new()
+            .set_title("Open RDX Project (.rdxproj folder)")
+            .pick_folder();
+        let (tx, generation, ctx) = (self.tx.clone(), self.generation, ctx.clone());
+        thread::spawn(move || {
+            let path = pollster::block_on(future).map(|handle| handle.path().to_owned());
+            let _ = tx.send(Event::Dialog(
+                generation,
+                id,
+                DialogResult::OpenProject(path),
+            ));
+            ctx.request_repaint();
+        });
+    }
+    fn trigger_save_project(&mut self, save_as: bool, ctx: &egui::Context) {
+        if self.shared_project.is_none() || self.loading_project {
+            return;
+        }
+        if self.project_save_task.is_some() {
+            self.status = "A project save is already in progress".into();
+            return;
+        }
+        if !save_as && let Some(dir) = self.project_dir.clone() {
+            self.begin_save_project(
+                dir,
+                SaveProjectOptions {
+                    copy_apk: self.project_copy_apk,
+                    pre_decompile_all: false,
+                },
+                ctx,
+            );
+            return;
+        }
+        self.save_project_modal = Some(SaveProjectModal {
+            copy_apk: self.project_copy_apk,
+            pre_decompile_all: false,
+            save_as,
+        });
+    }
+    fn restore_saved_project(&mut self, loaded: LoadedProject, ctx: &egui::Context) {
+        let Some(snapshot) = self.shared_project.clone() else {
+            return;
+        };
+        let index = snapshot.engine().search_index();
+        let (_, restored_payloads, _, _) = index.stats();
+
+        let restored_plugins = self.project_plugins.restore_completed(
+            snapshot.apk_sha256(),
+            loaded.manifest.plugin_analyses.clone(),
+        );
+        if let Some(active) = loaded.manifest.active_plugin_analysis.clone()
+            && restored_plugins.contains(&active)
+        {
+            self.plugin_analysis_id = Some(active);
+        } else if let Some(last) = restored_plugins.last().cloned() {
+            self.plugin_analysis_id = Some(last);
+        }
+
+        let desired_active_index = loaded.manifest.active_tab;
+        let mut active_restored_pos = None;
+        let mut deferred_active_target = None;
+        for (orig_idx, saved_tab) in loaded.manifest.open_tabs.iter().enumerate() {
+            let is_active = desired_active_index == Some(orig_idx);
+            match saved_tab {
+                SavedTab::Class {
+                    name,
+                    pinned,
+                    bookmarked,
+                } => {
+                    if let Some(code) = index.load_class_code(name) {
+                        if self.display_code(name.clone(), code, None).is_ok()
+                            && let Some(tab) = self.tabs.last_mut()
+                        {
+                            tab.pinned = *pinned;
+                            tab.bookmarked = *bookmarked;
+                            if is_active {
+                                active_restored_pos = Some(self.tabs.len() - 1);
+                            }
+                        }
+                    } else if is_active {
+                        deferred_active_target = Some(Target::Class(name.clone()));
+                    }
+                }
+                SavedTab::File { path, .. } => {
+                    if is_active
+                        && let Some(idx) = self.archive.as_ref().and_then(|a| {
+                            a.entries.iter().find(|e| e.path == *path).map(|e| e.index)
+                        })
+                    {
+                        deferred_active_target = Some(Target::File(idx));
+                    }
+                }
+                SavedTab::ManifestSummary { path, .. } => {
+                    if is_active
+                        && let Some(idx) = self.archive.as_ref().and_then(|a| {
+                            a.entries.iter().find(|e| e.path == *path).map(|e| e.index)
+                        })
+                    {
+                        deferred_active_target = Some(Target::ManifestSummary(idx));
+                    }
+                }
+            }
+        }
+        if let Some(pos) = active_restored_pos {
+            self.selected = pos;
+        } else if let Some(target) = deferred_active_target {
+            self.choose_target(target, ctx);
+        }
+
+        if loaded.version_mismatch {
+            self.project_version_notice = Some(format!(
+                "Project saved with RDX {} (current {}) — using cached Java.",
+                loaded.manifest.rdx_version,
+                env!("CARGO_PKG_VERSION")
+            ));
+        }
+
+        let total = snapshot.project().classes.len();
+        let plugin_suffix = if restored_plugins.is_empty() {
+            String::new()
+        } else {
+            format!(" · {} saved plugin result(s)", restored_plugins.len())
+        };
+        self.status =
+            format!("Opened project · {restored_payloads}/{total} cached classes{plugin_suffix}");
+    }
+    fn refresh_project_cache(&mut self, ctx: &egui::Context) {
+        if let Some(engine) = &mut self.engine {
+            engine.clear_source_caches();
+        } else if let Some(snapshot) = &self.shared_project {
+            snapshot.engine().search_index().clear();
+        }
+        self.search_cache = Arc::new(Mutex::new(search::SearchCache::default()));
+        self.project_version_notice = None;
+        self.status = format!(
+            "Decompiler cache cleared — classes will re-decompile with RDX {}",
+            env!("CARGO_PKG_VERSION")
+        );
+        let active_class = self
+            .tabs
+            .get(self.selected)
+            .and_then(|tab| match &tab.target {
+                Target::Class(name)
+                    if !name.starts_with("dex://")
+                        && !name.starts_with(rdx::resource_table::PREFIX) =>
+                {
+                    Some(name.clone())
+                }
+                _ => None,
+            });
+        if let Some(class) = active_class {
+            self.decompile(class, None, ctx);
+        }
     }
     fn open_with_limits(
         &mut self,
         path: PathBuf,
         ctx: &egui::Context,
         limits: rdx::load_limits::LoadLimits,
+    ) {
+        self.open_with_limits_and_project(path, ctx, limits, None);
+    }
+    fn open_with_limits_and_project(
+        &mut self,
+        path: PathBuf,
+        ctx: &egui::Context,
+        limits: rdx::load_limits::LoadLimits,
+        saved_project: Option<LoadedProject>,
     ) {
         self.stop();
         self.loading_limits = limits;
@@ -1002,8 +1396,17 @@ impl App {
         self.busy = true;
         self.loading_project = true;
         self.loading_started = Some(std::time::Instant::now());
-        self.loading_stage = "Opening package…";
-        self.status = "Indexing Android package or DEX with native Rust…".into();
+        if let Some(loaded) = &saved_project {
+            self.project_dir = Some(loaded.dir.clone());
+            self.project_copy_apk = loaded.manifest.embedded_apk.is_some();
+            self.pending_project_restore = Some(loaded.clone());
+            self.loading_stage = "Opening saved project…";
+            self.status = "Opening saved RDX project…".into();
+        } else {
+            self.loading_stage = "Opening package…";
+            self.status = "Indexing Android package or DEX with native Rust…".into();
+        }
+        let saved_check = saved_project.map(|loaded| (loaded.dir, loaded.manifest.apk_sha256));
         let (tx, generation, ctx) = (self.tx.clone(), self.generation, ctx.clone());
         thread::spawn(move || {
             let result = ProjectSnapshot::open_with(&path, |engine| {
@@ -1048,6 +1451,25 @@ impl App {
                 ));
                 ctx.request_repaint();
                 Ok(project)
+            })
+            .and_then(|snapshot| {
+                if let Some((project_dir, expected_sha)) = &saved_check {
+                    anyhow::ensure!(
+                        snapshot.apk_sha256().eq_ignore_ascii_case(expected_sha),
+                        "APK SHA-256 mismatch for {}: expected {}, got {}",
+                        path.display(),
+                        expected_sha,
+                        snapshot.apk_sha256()
+                    );
+                    let _ = tx.send(Event::IndexingStage(
+                        generation,
+                        "Restoring cached Java source…",
+                    ));
+                    ctx.request_repaint();
+                    // Load snapshot in the background so the UI thread never blocks.
+                    let _ = snapshot.engine().search_index().load_snapshot(project_dir);
+                }
+                Ok(snapshot)
             })
             .map_err(|e: anyhow::Error| {
                 if limits == rdx::load_limits::LoadLimits::Standard
@@ -2649,6 +3071,15 @@ impl App {
                     }
                     match result {
                         DialogResult::Open(Some(path)) => self.open(path, ctx),
+                        DialogResult::OpenProject(Some(dir)) => {
+                            self.open_project_dir(dir, None, ctx)
+                        }
+                        DialogResult::SaveProjectDir(options, Some(dir)) => {
+                            self.begin_save_project(dir, options, ctx);
+                        }
+                        DialogResult::LocateProjectApk(dir, Some(apk)) => {
+                            self.open_project_dir(dir, Some(apk), ctx);
+                        }
                         DialogResult::Export(target, Some(directory)) => {
                             self.export_to_directory(target, directory, ctx);
                         }
@@ -2736,8 +3167,12 @@ impl App {
                             self.project = Some(project);
                             self.refresh_manifest_links();
                             self.rebuild_tree();
+                            if let Some(loaded) = self.pending_project_restore.take() {
+                                self.restore_saved_project(loaded, ctx);
+                            }
                         }
                         Err(error) => {
+                            self.pending_project_restore = None;
                             self.error(error);
                         }
                     }
@@ -3094,6 +3529,43 @@ impl App {
                     self.usages.finish(summary.status, summary.errors);
                     self.status = self.usages.status.clone();
                 }
+                Event::ProjectSaved(generation, result) if generation == self.generation => {
+                    self.project_save_task = None;
+                    match result {
+                        Ok(summary) => {
+                            self.project_dir = Some(summary.dir.clone());
+                            self.project_version_notice = None;
+                            let mut detail = format!(
+                                "Saved project {} ({} cached classes",
+                                summary.dir.display(),
+                                summary.snapshot.payloads
+                            );
+                            if summary.pre_decompiled > 0 {
+                                detail.push_str(&format!(
+                                    ", {} newly decompiled",
+                                    summary.pre_decompiled
+                                ));
+                            }
+                            if summary.pre_decompile_errors > 0 {
+                                detail.push_str(&format!(
+                                    ", {} errors",
+                                    summary.pre_decompile_errors
+                                ));
+                            }
+                            if summary.copied_apk {
+                                detail.push_str(", APK embedded");
+                            }
+                            detail.push(')');
+                            self.status = detail;
+                        }
+                        Err(error) if error.contains("CANCELLED") => {
+                            self.status = "Project save cancelled".into();
+                        }
+                        Err(error) => {
+                            self.error(format!("Project save failed: {error}"));
+                        }
+                    }
+                }
                 Event::SearchUpdate(generation, id, update)
                     if generation == self.generation && id == self.search_id =>
                 {
@@ -3337,6 +3809,187 @@ impl App {
                 });
             });
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+
+    fn project_banners_and_modals(&mut self, ctx: &egui::Context) {
+        if let Some(task) = &self.project_save_task {
+            let done = task.progress.0.load(Ordering::Relaxed);
+            let total = task.progress.1.load(Ordering::Relaxed);
+            let pre_decompile = task.pre_decompile_all;
+            let mut cancel_clicked = false;
+            egui::TopBottomPanel::top("project_save_banner")
+                .frame(
+                    egui::Frame::default()
+                        .fill(ctx.style().visuals.selection.bg_fill)
+                        .inner_margin(8.0),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        if pre_decompile && total > 0 {
+                            let pct = (done as f32 / total as f32).clamp(0.0, 1.0);
+                            ui.strong(format!(
+                                "Saving RDX project · pre-decompiling {done} / {total} classes ({:.0}%)",
+                                pct * 100.0
+                            ));
+                            ui.add(
+                                egui::ProgressBar::new(pct)
+                                    .desired_width(180.0),
+                            );
+                        } else {
+                            ui.strong("Saving RDX project snapshot…");
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel_clicked = true;
+                        }
+                    });
+                });
+            if cancel_clicked && let Some(task) = &self.project_save_task {
+                task.cancel.store(true, Ordering::Relaxed);
+                self.status = "Cancelling project save…".into();
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+
+        if let Some(notice) = self.project_version_notice.clone() {
+            let mut refresh = false;
+            let mut dismiss = false;
+            egui::TopBottomPanel::top("project_version_notice_banner")
+                .frame(
+                    egui::Frame::default()
+                        .fill(ctx.style().visuals.extreme_bg_color)
+                        .inner_margin(8.0),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(ui.visuals().warn_fg_color, notice);
+                        if ui.button("Refresh Cache").clicked() {
+                            refresh = true;
+                        }
+                        if ui.button("Dismiss").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            if refresh {
+                self.refresh_project_cache(ctx);
+            } else if dismiss {
+                self.project_version_notice = None;
+            }
+        }
+
+        if let Some(mut modal) = self.save_project_modal.take() {
+            let mut keep_open = true;
+            let mut confirm = false;
+            let (cached, total) = self.shared_project.as_ref().map_or((0, 0), |snap| {
+                let (_, payloads, _, _) = snap.engine().search_index().stats();
+                (payloads, snap.project().classes.len())
+            });
+            let existing_dir = if modal.save_as {
+                None
+            } else {
+                self.project_dir.clone()
+            };
+            egui::Window::new(if modal.save_as {
+                "Save Project As…"
+            } else {
+                "Save Project"
+            })
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.label(format!(
+                    "Currently cached: {cached} of {total} classes (plus open tabs and plugin results)."
+                ));
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut modal.pre_decompile_all,
+                    "Pre-decompile all classes before saving",
+                );
+                ui.weak("Decompiles remaining classes in parallel so reopening and searching are instant. Leave unchecked for an immediate save of already-cached classes.");
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut modal.copy_apk,
+                    "Copy APK into .rdxproj folder (standalone)",
+                );
+                ui.weak("Embeds a copy of the APK inside the project folder so it can be moved or shared without breaking references.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let action_label = if existing_dir.is_some() {
+                        "Save Project"
+                    } else {
+                        "Choose Location & Save…"
+                    };
+                    if ui.button(action_label).clicked() {
+                        confirm = true;
+                        keep_open = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        keep_open = false;
+                    }
+                });
+            });
+            if confirm {
+                let options = SaveProjectOptions {
+                    copy_apk: modal.copy_apk,
+                    pre_decompile_all: modal.pre_decompile_all,
+                };
+                if let Some(dir) = existing_dir {
+                    self.begin_save_project(dir, options, ctx);
+                } else {
+                    self.pick_save_project_dir(options, ctx);
+                }
+            } else if keep_open {
+                self.save_project_modal = Some(modal);
+            }
+        }
+
+        if let Some((dir, message)) = self.missing_project_apk.clone() {
+            let mut locate = false;
+            let mut dismiss = false;
+            egui::Window::new("Locate Project APK")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(420.0);
+                    ui.label(message.trim_start_matches("APK_MISSING:").trim());
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Locate APK…").clicked() {
+                            locate = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            if locate {
+                if let Some(id) = self.begin_dialog() {
+                    let future = rfd::AsyncFileDialog::new()
+                        .set_title("Locate APK/DEX for saved RDX project")
+                        .add_filter(
+                            "Android packages and bytecode",
+                            &["apk", "xapk", "apks", "dex"],
+                        )
+                        .pick_file();
+                    let (tx, generation, ctx) = (self.tx.clone(), self.generation, ctx.clone());
+                    thread::spawn(move || {
+                        let path = pollster::block_on(future).map(|h| h.path().to_owned());
+                        let _ = tx.send(Event::Dialog(
+                            generation,
+                            id,
+                            DialogResult::LocateProjectApk(dir, path),
+                        ));
+                        ctx.request_repaint();
+                    });
+                }
+            } else if dismiss {
+                self.missing_project_apk = None;
+            }
+        }
     }
 
     fn open_plugins(&mut self, ctx: &egui::Context) {
@@ -4292,6 +4945,24 @@ impl eframe::App for App {
         }
         let mut choose_file =
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O));
+        let mut choose_project = ctx.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::O,
+            )
+        });
+        let mut trigger_save = false;
+        let mut trigger_save_as = false;
+        if ctx.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::S,
+            )
+        }) {
+            trigger_save_as = true;
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+            trigger_save = true;
+        }
         let screen = ctx.screen_rect();
         let reveal = egui::Rect::from_min_size(
             screen.min,
@@ -4366,8 +5037,21 @@ impl eframe::App for App {
                                 ui.close_menu();
                             }
                             ui.separator();
-                            if ui.button("Open…").clicked() {
+                            if ui
+                                .add(egui::Button::new("Open…").shortcut_text("Cmd/Ctrl+O"))
+                                .clicked()
+                            {
                                 choose_file = true;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new("Open Project…")
+                                        .shortcut_text("Cmd/Ctrl+Shift+O"),
+                                )
+                                .clicked()
+                            {
+                                choose_project = true;
                                 ui.close_menu();
                             }
                             if ui
@@ -4377,7 +5061,37 @@ impl eframe::App for App {
                                 )
                                 .clicked()
                             {
-                                self.open(self.path.clone().unwrap(), ctx);
+                                let target = self
+                                    .project_dir
+                                    .clone()
+                                    .or_else(|| self.path.clone())
+                                    .unwrap();
+                                self.open(target, ctx);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            let can_save = self.shared_project.is_some()
+                                && !self.loading_project
+                                && self.project_save_task.is_none();
+                            if ui
+                                .add_enabled(
+                                    can_save,
+                                    egui::Button::new("Save Project").shortcut_text("Cmd/Ctrl+S"),
+                                )
+                                .clicked()
+                            {
+                                trigger_save = true;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(
+                                    can_save,
+                                    egui::Button::new("Save Project As…")
+                                        .shortcut_text("Cmd/Ctrl+Shift+S"),
+                                )
+                                .clicked()
+                            {
+                                trigger_save_as = true;
                                 ui.close_menu();
                             }
                         });
@@ -4626,7 +5340,16 @@ impl eframe::App for App {
                 ctx.request_repaint();
             });
         }
+        if choose_project {
+            self.pick_open_project_dir(ctx);
+        }
+        if trigger_save {
+            self.trigger_save_project(false, ctx);
+        } else if trigger_save_as {
+            self.trigger_save_project(true, ctx);
+        }
         self.indexing_banner(ctx);
+        self.project_banners_and_modals(ctx);
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             status_row(
                 ui,
@@ -5718,6 +6441,13 @@ mod settings_tests {
             screenshot_remapped_primary: false,
             memory_bytes: None,
             memory_sampled_at: std::time::Instant::now(),
+            project_dir: None,
+            project_copy_apk: true,
+            project_version_notice: None,
+            pending_project_restore: None,
+            missing_project_apk: None,
+            save_project_modal: None,
+            project_save_task: None,
         }
     }
 

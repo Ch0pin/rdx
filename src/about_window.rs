@@ -1,7 +1,7 @@
 //! Application identity in an independent About window.
 use eframe::egui;
 
-const BUILD_LABEL: &str = "Build 1.1.5 (dev)";
+const BUILD_LABEL: &str = "Build 1.1.6 (dev)";
 const REPOSITORY: &str = "https://github.com/Ch0pin/rdx";
 
 pub fn viewport_id() -> egui::ViewportId {

@@ -27,6 +27,7 @@ pub mod transport;
 
 pub mod native_method;
 pub mod package_container;
+pub mod project_file;
 pub mod project_snapshot;
 
 pub mod resource_search;

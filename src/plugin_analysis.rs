@@ -1,6 +1,7 @@
 //! Session-local plugin catalog and bounded analysis jobs shared by GUI/MCP.
 use crate::{plugin::Plugin, project_snapshot::ProjectSnapshot, transport::Transport};
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -18,10 +19,17 @@ mod catalog;
 mod export;
 pub use export::{ExportPlan, ExportProgress, ExportScope, ExportSummary};
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SavedPluginAnalysis {
+    pub analysis_id: String,
+    pub plugin_id: String,
+    pub state: Value,
+}
+
 #[derive(Clone)]
 struct Job {
     plugin_id: String,
-    plugin: Arc<Plugin>,
+    plugin: Option<Arc<Plugin>>,
     apk_sha256: String,
     cancel: Arc<AtomicBool>,
     state: Arc<Mutex<Value>>,
@@ -84,6 +92,81 @@ impl Controller {
         for job in self.jobs.lock().unwrap().values() {
             job.cancel.store(true, Ordering::Relaxed);
         }
+    }
+    /// Export completed analyses belonging to `apk_sha256` for `.rdxproj` persistence.
+    pub fn export_completed(&self, apk_sha256: &str) -> Vec<SavedPluginAnalysis> {
+        self.jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, job)| {
+                if job.apk_sha256 != apk_sha256 {
+                    return None;
+                }
+                let state = job.state.lock().unwrap().clone();
+                if state["status"] != "complete"
+                    || !state.get("result").is_some_and(Value::is_object)
+                {
+                    return None;
+                }
+                Some(SavedPluginAnalysis {
+                    analysis_id: id.clone(),
+                    plugin_id: job.plugin_id.clone(),
+                    state,
+                })
+            })
+            .collect()
+    }
+    /// Restore previously saved completed analyses into this session controller.
+    /// Returns the restored analysis IDs in order.
+    pub fn restore_completed(
+        &self,
+        apk_sha256: &str,
+        saved: Vec<SavedPluginAnalysis>,
+    ) -> Vec<String> {
+        let mut catalog = self.catalog.lock().unwrap();
+        catalog.ensure_loaded();
+        let mut jobs = self.jobs.lock().unwrap();
+        let mut restored = Vec::new();
+        for item in saved.into_iter().take(4) {
+            if item.analysis_id.is_empty()
+                || item.plugin_id.is_empty()
+                || item.state["status"] != "complete"
+                || !item.state.get("result").is_some_and(Value::is_object)
+            {
+                continue;
+            }
+            if let Some(hex) = item.analysis_id.strip_prefix("analysis-")
+                && let Ok(parsed) = u64::from_str_radix(hex, 16)
+            {
+                let next = parsed.saturating_add(1);
+                let _ = self.serial.fetch_max(next, Ordering::Relaxed);
+            }
+            let mut state = item.state;
+            if let Some(obj) = state.as_object_mut() {
+                obj.insert("analysis_id".into(), json!(item.analysis_id));
+                obj.insert("plugin_id".into(), json!(item.plugin_id));
+                obj.insert("apk_sha256".into(), json!(apk_sha256));
+                obj.insert("status".into(), json!("complete"));
+            }
+            let plugin = catalog.entries.get(&item.plugin_id).cloned();
+            while jobs.len() >= 4 {
+                let key = jobs.keys().next().unwrap().clone();
+                jobs.remove(&key);
+            }
+            jobs.insert(
+                item.analysis_id.clone(),
+                Job {
+                    plugin_id: item.plugin_id,
+                    plugin,
+                    apk_sha256: apk_sha256.to_owned(),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    state: Arc::new(Mutex::new(state)),
+                },
+            );
+            restored.push(item.analysis_id);
+        }
+        restored
     }
     pub fn start(
         &self,
@@ -151,7 +234,7 @@ impl Controller {
         let cancel = Arc::new(AtomicBool::new(false));
         let job = Job {
             plugin_id: plugin_id.into(),
-            plugin: plugin.clone(),
+            plugin: Some(plugin.clone()),
             apk_sha256: snapshot.identity.hash.clone(),
             cancel: cancel.clone(),
             state: state.clone(),

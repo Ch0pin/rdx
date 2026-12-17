@@ -720,6 +720,10 @@ impl NativeEngine {
     pub fn trim_source_cache(&mut self, bytes: usize) {
         self.source_cache.trim(bytes);
     }
+    pub fn clear_source_caches(&mut self) {
+        self.source_cache.trim(0);
+        self.search_index.clear();
+    }
     pub fn source_cache_bytes(&self) -> usize {
         self.source_cache.bytes()
     }
@@ -744,6 +748,22 @@ impl NativeEngine {
         if let Some(code) = self.source_cache.get(&key) {
             return Ok(code);
         }
+        let native_class = !alternate_engine.enabled()
+            && !class.starts_with("dex://")
+            && !class.starts_with(crate::resource_table::PREFIX);
+        if native_class && let Some(cached) = self.search_index.load_class_code(class) {
+            let mut code = SharedCode::from(cached);
+            code.retention = self.retained_budget.reserve(code.retained_bytes());
+            if code.retention.is_none() {
+                self.source_cache.trim(0);
+                code.retention = self.retained_budget.reserve(code.retained_bytes());
+            }
+            let code = std::sync::Arc::new(code);
+            if code.retention.is_some() {
+                self.source_cache.insert(&key, code.clone());
+            }
+            return Ok(code);
+        }
         let mut cacheable = true;
         let mut code = SharedCode::from(
             if !alternate_engine.enabled()
@@ -763,6 +783,9 @@ impl NativeEngine {
                 code
             },
         );
+        if native_class {
+            self.search_index.cache_class_code(class, &code);
+        }
         code.retention = self.retained_budget.reserve(code.retained_bytes());
         if code.retention.is_none() {
             self.source_cache.trim(0);

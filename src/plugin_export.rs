@@ -78,9 +78,13 @@ impl Controller {
             .filter(|(k, _)| *k != "result")
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        metadata.insert("plugin_name".into(), json!(job.plugin.name));
-        metadata.insert("plugin_protocol".into(), json!(job.plugin.protocol));
-        metadata.insert("capability".into(), json!(job.plugin.capability));
+        if let Some(plugin) = &job.plugin {
+            metadata.insert("plugin_name".into(), json!(plugin.name));
+            metadata.insert("plugin_protocol".into(), json!(plugin.protocol));
+            metadata.insert("capability".into(), json!(plugin.capability));
+        } else {
+            metadata.insert("plugin_name".into(), json!(job.plugin_id));
+        }
         metadata.insert(
             "result_scope".into(),
             json!(if paged {
@@ -97,8 +101,8 @@ impl Controller {
             name: job.plugin_id.clone(),
             metadata: json!(metadata),
             result,
-            plugin: Some(job.plugin.clone()),
-            all_query_pages: paged && scope == ExportScope::AllResults,
+            plugin: job.plugin.clone(),
+            all_query_pages: paged && scope == ExportScope::AllResults && job.plugin.is_some(),
         })
     }
 

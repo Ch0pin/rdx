@@ -181,7 +181,7 @@ pub fn normalize_exclusion(input: &str) -> Option<String> {
     }
     Some(format!("{root}.*"))
 }
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SearchTarget {
     Class(String),
     Resource(usize),

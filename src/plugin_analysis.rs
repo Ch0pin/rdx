@@ -572,6 +572,36 @@ print(json.dumps(dict(protocol=2,id=r['id'],result={'items':[{'value':1},{'value
             .to_string()
             .contains("PLUGIN_QUERY_TOO_LARGE")
         );
+        assert!(
+            crate::mcp::plugin_query(
+                &snapshot,
+                "find_type_references",
+                &json!({"class_name":"sample.Hello","projection":"full"}),
+                &cancel
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("PLUGIN_QUERY_DENIED")
+        );
+        assert!(
+            crate::mcp::plugin_query(
+                &snapshot,
+                "find_type_references",
+                &json!({"class_name":"sample.Hello","projection":"compact","limit":41}),
+                &cancel
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("PLUGIN_QUERY_TOO_LARGE")
+        );
+        let type_refs = crate::mcp::plugin_query(
+            &snapshot,
+            "find_type_references",
+            &json!({"class_name":"sample.Hello","projection":"compact"}),
+            &cancel,
+        )
+        .unwrap();
+        assert!(type_refs["items"].is_array());
         // Manifest component lookup and navigation deep-link inventory are read-only and allowed.
         for tool in ["get_manifest_components", "list_nav_deeplinks"] {
             if let Err(err) = crate::mcp::plugin_query(&snapshot, tool, &json!({}), &cancel) {
@@ -832,6 +862,19 @@ print(json.dumps(dict(protocol=2,id=r['id'],result=result)),flush=True)
             assert!(cov["exported_components_indexed"].is_u64(), "{cov}");
             assert!(cov["nav_deeplinks_indexed"].is_u64(), "{cov}");
         }
+        let job = controller
+            .start(
+                snapshot,
+                "dependency-confusion-auditor",
+                json!({"check_registries": false}),
+            )
+            .unwrap();
+        let id = job["analysis_id"].as_str().unwrap();
+        let status = done(&controller, id, &hash);
+        assert_eq!(status["status"], "complete", "deps: {status}");
+        let page = controller.get(id, &hash, 0, 50, false).unwrap();
+        assert!(page["result"]["items"].is_array(), "{page}");
+        assert!(page["result"]["frameworks"].is_array(), "{page}");
     }
     #[test]
     fn project_plugin_rejects_wrong_protocol() {

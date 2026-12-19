@@ -636,10 +636,13 @@ impl NativeEngine {
             .resource_reader())
     }
     fn resource_bytes(&self, name: &str) -> Result<Vec<u8>> {
+        self.read_archive_bytes(name, crate::native_resources::MAX_XML_BYTES as u64)
+    }
+    pub fn read_archive_bytes(&self, name: &str, max_bytes: u64) -> Result<Vec<u8>> {
         self.prepared
             .as_ref()
             .context("Open an APK first")?
-            .read_path(name, crate::native_resources::MAX_XML_BYTES as u64)
+            .read_path(name, max_bytes)
     }
     pub fn resource_error(&self) -> Option<&str> {
         self.resource_error.as_deref()

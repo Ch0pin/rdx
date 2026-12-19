@@ -36,6 +36,7 @@ pub mod resource_table;
 pub mod native_xrefs;
 pub mod usage_index;
 
+pub mod framework_assets;
 pub mod frida_snippet;
 pub mod mcp;
 

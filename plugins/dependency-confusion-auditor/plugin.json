@@ -1,0 +1,64 @@
+{
+  "protocol": 2,
+  "id": "dependency-confusion-auditor",
+  "name": "Plugin & dependency confusion auditor",
+  "executable": "python3",
+  "args": [
+    "analyzer.py"
+  ],
+  "capability": "project.analyze",
+  "description": "Identify plugins and SDK dependencies across Flutter, React Native, Cordova, Capacitor, and Android Maven metadata. Flags code-orphaned plugins (missing or unregistered native bridges) as well as upstream-orphaned, deprecated, discontinued, or unclaimed packages vulnerable to dependency confusion.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "check_registries": {
+        "type": "boolean",
+        "default": true,
+        "description": "Perform read-only lookups against npm, pub.dev, and Maven Central to detect unclaimed (dependency confusion), deprecated/discontinued, and unmaintained packages."
+      },
+      "stale_years": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 10,
+        "default": 2,
+        "description": "Years since last upstream release before flagging a dependency as unmaintained/orphaned."
+      },
+      "only_flagged": {
+        "type": "boolean",
+        "default": false,
+        "description": "When true, return only plugins/dependencies with a dependency-confusion, unmaintained, deprecated, or code-orphaned finding."
+      },
+      "include_android_maven": {
+        "type": "boolean",
+        "default": false,
+        "description": "Also include native Android SDK libraries extracted from META-INF/*.version and META-INF/maven/*/pom.properties (off by default to focus on Flutter/RN/Expo/Cordova/Capacitor plugins)."
+      },
+      "max_registry_checks": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 300,
+        "default": 120,
+        "description": "Maximum number of upstream registry requests to perform per run."
+      }
+    },
+    "additionalProperties": false
+  },
+  "examples": [
+    {
+      "label": "Full audit (Flutter, RN, Cordova, Capacitor, Maven + live registry checks)",
+      "arguments": {}
+    },
+    {
+      "label": "Flagged risks only (dependency confusion, unmaintained, deprecated, code-orphaned)",
+      "arguments": {
+        "only_flagged": true
+      }
+    },
+    {
+      "label": "Offline-only audit (APK static analysis + built-in EOL catalog, no network)",
+      "arguments": {
+        "check_registries": false
+      }
+    }
+  ]
+}

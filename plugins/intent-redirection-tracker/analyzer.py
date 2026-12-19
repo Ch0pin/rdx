@@ -1055,6 +1055,26 @@ def extract_filter_routes(intent_filters):
     return routes[:4]
 
 
+def extract_nav_scalar(value):
+    if isinstance(value, dict):
+        val = value.get("value")
+        if isinstance(val, str):
+            return val
+        raw = value.get("raw")
+        return raw if isinstance(raw, str) else ""
+    if isinstance(value, str):
+        return value
+    return ""
+
+
+def _should_replace_entrypoint(existing, candidate):
+    if existing is None:
+        return True
+    return bool(existing.get("initially_disabled")) and not bool(
+        candidate.get("initially_disabled")
+    )
+
+
 def load_external_entrypoints(host, diagnostics):
     exported = {}
     nav_deeplinks = {}
@@ -1081,8 +1101,7 @@ def load_external_entrypoints(host, diagnostics):
         for rec in res.get("items") or []:
             if not isinstance(rec, dict):
                 continue
-            if str(rec.get("enabled", "")).lower() == "false":
-                continue
+            initially_disabled = str(rec.get("enabled", "")).lower() == "false"
             state = rec.get("exported_state")
             if isinstance(state, dict) and state.get("effective") is not True:
                 continue
@@ -1094,58 +1113,75 @@ def load_external_entrypoints(host, diagnostics):
             if sig_only:
                 continue
             routes = extract_filter_routes(rec.get("intent_filters"))
-            exported[name] = dict(
+            entry = dict(
                 kind="exported_component",
                 component_type=comp_type,
                 component=name,
                 via_alias=None,
                 permission=permission,
                 routes=routes,
+                initially_disabled=initially_disabled,
             )
+            if _should_replace_entrypoint(exported.get(name), entry):
+                exported[name] = entry
             target = rec.get("target") or ""
-            if comp_type == "activity-alias" and target and target not in exported:
-                exported[target] = dict(
+            if comp_type == "activity-alias" and target:
+                alias_entry = dict(
                     kind="exported_alias",
                     component_type="activity",
                     component=target,
                     via_alias=name,
                     permission=permission,
                     routes=routes,
+                    initially_disabled=initially_disabled,
                 )
+                if _should_replace_entrypoint(exported.get(target), alias_entry):
+                    exported[target] = alias_entry
         next_offset = res.get("next_offset")
         if next_offset is None:
             break
         offset = next_offset
 
-    if host.remaining() > 0:
+    nav_offset = 0
+    for _ in range(4):
+        if host.remaining() <= 0:
+            break
         try:
-            nav_res = host.query("list_nav_deeplinks", dict(limit=500))
+            nav_res = host.query("list_nav_deeplinks", dict(limit=500, offset=nav_offset))
         except BudgetExceeded as err:
             diagnostics.append(dict(tool="list_nav_deeplinks", error=str(err)))
-            nav_res = None
+            break
         except ValueError:
-            nav_res = None
-        if isinstance(nav_res, dict):
-            for row in nav_res.get("items") or []:
-                if not isinstance(row, dict) or row.get("kind") != "deep_link":
-                    continue
-                dest_cls = row.get("destination_class") or ""
-                route = row.get("uri_pattern") or row.get("action") or ""
-                if not dest_cls or not route:
-                    continue
-                entry = nav_deeplinks.setdefault(
-                    dest_cls,
-                    dict(
-                        kind="nav_deeplink",
-                        component_type=row.get("destination_tag") or "destination",
-                        component=dest_cls,
-                        via_alias=None,
-                        permission=None,
-                        routes=[],
-                    ),
-                )
-                if route not in entry["routes"] and len(entry["routes"]) < 4:
-                    entry["routes"].append(route)
+            break
+        if not isinstance(nav_res, dict):
+            break
+        for row in nav_res.get("items") or []:
+            if not isinstance(row, dict) or row.get("kind") != "deep_link":
+                continue
+            dest_cls = extract_nav_scalar(row.get("destination_class"))
+            route = extract_nav_scalar(row.get("uri_pattern")) or extract_nav_scalar(
+                row.get("action")
+            )
+            if not dest_cls or not route:
+                continue
+            entry = nav_deeplinks.setdefault(
+                dest_cls,
+                dict(
+                    kind="nav_deeplink",
+                    component_type=row.get("destination_tag") or "destination",
+                    component=dest_cls,
+                    via_alias=None,
+                    permission=None,
+                    routes=[],
+                    initially_disabled=False,
+                ),
+            )
+            if route not in entry["routes"] and len(entry["routes"]) < 4:
+                entry["routes"].append(route)
+        next_nav = nav_res.get("next_offset")
+        if next_nav is None:
+            break
+        nav_offset = next_nav
 
     return exported, nav_deeplinks
 
@@ -1162,6 +1198,10 @@ def format_exposure_summary(exposure):
         text = f"Navigation deep-link {comp_type} {comp}"
     elif reason == "exported_subclass":
         text = f"Inherited by exported {comp_type} {comp} (subclass of {exposure.get('base_class')})"
+    elif reason == "launched_from_exported":
+        entry = exposure.get("entry_method")
+        via = f" via {short_method(entry)}" if entry else ""
+        text = f"Launched via Intent/const-class from exported {comp_type} {comp}{via}"
     elif reason == "reachable_from_exported":
         entry = exposure.get("entry_method")
         via = f" via {short_method(entry)}" if entry else ""
@@ -1172,6 +1212,8 @@ def format_exposure_summary(exposure):
         text += f" [{', '.join(exposure['routes'][:2])}]"
     if exposure.get("permission"):
         text += f" (permission: {exposure['permission']})"
+    if exposure.get("initially_disabled"):
+        text += " (initially disabled in manifest — verify if enabled at runtime)"
     return text
 
 
@@ -1248,8 +1290,66 @@ def track_redirections(host, arguments, project):
     caller_cache = {}
     class_methods_cache = {}
     impl_cache = {}
+    instantiation_cache = {}
+    type_ref_cache = {}
 
     exported_map, nav_deeplinks = load_external_entrypoints(host, diagnostics)
+    exposure_reserve = min(90, host.budget // 5) if (exported_map or nav_deeplinks) else 0
+    trace_budget_paused = False
+
+    def get_instantiations(class_name):
+        if class_name in instantiation_cache:
+            return instantiation_cache[class_name]
+        if not class_name or class_name.startswith(FRAMEWORK_PREFIXES) or host.remaining() <= 0:
+            return []
+        try:
+            res = host.query("find_instantiations", {"class_id": class_name, "limit": 10})
+        except BudgetExceeded as err:
+            diagnostics.append(dict(tool="find_instantiations", class_id=class_name, error=str(err)))
+            return []
+        except ValueError:
+            instantiation_cache[class_name] = []
+            return []
+        rows = res.get("items") or []
+        instantiation_cache[class_name] = rows
+        return rows
+
+    def get_type_launchers(class_name):
+        if class_name in type_ref_cache:
+            return type_ref_cache[class_name]
+        if not class_name or class_name.startswith(FRAMEWORK_PREFIXES) or host.remaining() <= 0:
+            return []
+        try:
+            res = host.query(
+                "find_type_references",
+                dict(class_name=class_name, projection="compact", limit=40),
+            )
+        except BudgetExceeded as err:
+            diagnostics.append(dict(tool="find_type_references", class_name=class_name, error=str(err)))
+            return []
+        except ValueError:
+            type_ref_cache[class_name] = []
+            return []
+        launchers = []
+        seen_launchers = set()
+        for row in res.get("items") or []:
+            if not isinstance(row, dict):
+                continue
+            if row.get("reference_kind") != "instruction":
+                continue
+            op_val = row.get("opcode_value")
+            op_name = row.get("opcode")
+            if op_val != 28 and op_name != "const-class":
+                continue
+            mid = row.get("method_id") or ""
+            if not mid or owner(mid) == class_name or mid in seen_launchers:
+                continue
+            seen_launchers.add(mid)
+            launchers.append(mid)
+            if len(launchers) >= 12:
+                break
+        type_ref_cache[class_name] = launchers
+        return launchers
 
     def get_subclasses(class_name):
         if class_name in impl_cache:
@@ -1275,20 +1375,24 @@ def track_redirections(host, arguments, project):
     def direct_entrypoint(class_name):
         if not class_name:
             return None
-        if class_name in exported_map:
-            return exported_map[class_name]
+        candidates = []
         outer = enclosing_class(class_name)
-        if outer != class_name and outer in exported_map:
-            return exported_map[outer]
-        if class_name in nav_deeplinks:
-            return nav_deeplinks[class_name]
-        if outer != class_name and outer in nav_deeplinks:
-            return nav_deeplinks[outer]
-        return None
+        for cls in (class_name, outer) if outer != class_name else (class_name,):
+            if cls in exported_map:
+                candidates.append(exported_map[cls])
+            if cls in nav_deeplinks:
+                candidates.append(nav_deeplinks[cls])
+        if not candidates:
+            return None
+        for info in candidates:
+            if not info.get("initially_disabled"):
+                return info
+        return candidates[0]
 
     def resolve_external_exposure(primary_method, candidate_methods, bfs_seeds, max_hops):
         not_exposed = dict(
             externally_reachable=False,
+            initially_disabled=False,
             reason="not_exported",
             badge=None,
             component=None,
@@ -1303,8 +1407,19 @@ def track_redirections(host, arguments, project):
             return not_exposed
 
         def build_result(info, reason, badge, entry_method=None, base_class=None):
+            disabled = bool(info.get("initially_disabled", False))
+            if disabled:
+                if badge == "EXPORTED":
+                    badge = "EXPORTED (DISABLED)"
+                elif badge == "EXPORTED (ALIAS)":
+                    badge = "EXPORTED ALIAS (DISABLED)"
+                elif badge == "EXPORTED SUBCLASS":
+                    badge = "EXPORTED SUBCLASS (DISABLED)"
+                else:
+                    badge = "REACHABLE (DISABLED)"
             return dict(
                 externally_reachable=True,
+                initially_disabled=disabled,
                 reason=reason,
                 badge=badge,
                 component=info["component"],
@@ -1316,6 +1431,16 @@ def track_redirections(host, arguments, project):
                 entry_method=entry_method,
             )
 
+        fallback_disabled = None
+
+        def record_or_return(res):
+            nonlocal fallback_disabled
+            if not res["initially_disabled"]:
+                return res
+            if fallback_disabled is None:
+                fallback_disabled = res
+            return None
+
         # 1. Direct / enclosing / nav-deeplink match on fetch, URI sources, hops, or sinks.
         for role, m in candidate_methods:
             if not m:
@@ -1324,12 +1449,15 @@ def track_redirections(host, arguments, project):
             if info is None:
                 continue
             if info["kind"] == "exported_alias":
-                return build_result(info, "exported_alias", "EXPORTED (ALIAS)", entry_method=m)
-            if info["kind"] == "nav_deeplink":
-                return build_result(info, "nav_deeplink", "EXTERNALLY REACHABLE", entry_method=m)
-            if m == primary_method or role in ("fetch", "uri_source"):
-                return build_result(info, "exported_component", "EXPORTED", entry_method=m)
-            return build_result(info, "reachable_from_exported", "EXTERNALLY REACHABLE", entry_method=m)
+                hit = record_or_return(build_result(info, "exported_alias", "EXPORTED (ALIAS)", entry_method=m))
+            elif info["kind"] == "nav_deeplink":
+                hit = record_or_return(build_result(info, "nav_deeplink", "EXTERNALLY REACHABLE", entry_method=m))
+            elif m == primary_method or role in ("fetch", "uri_source"):
+                hit = record_or_return(build_result(info, "exported_component", "EXPORTED", entry_method=m))
+            else:
+                hit = record_or_return(build_result(info, "reachable_from_exported", "EXTERNALLY REACHABLE", entry_method=m))
+            if hit is not None:
+                return hit
 
         # 2. Subclass check: is any candidate class a base class of an exported component?
         checked_classes = set()
@@ -1343,54 +1471,93 @@ def track_redirections(host, arguments, project):
                 for sub in get_subclasses(cls):
                     info = direct_entrypoint(sub)
                     if info is not None:
-                        return build_result(
-                            info,
-                            "exported_subclass",
-                            "EXPORTED SUBCLASS",
-                            entry_method=m,
-                            base_class=cls,
+                        hit = record_or_return(
+                            build_result(
+                                info,
+                                "exported_subclass",
+                                "EXPORTED SUBCLASS",
+                                entry_method=m,
+                                base_class=cls,
+                            )
                         )
+                        if hit is not None:
+                            return hit
 
-        # 3. Bounded caller BFS from fetch & URI source methods to find an exported caller.
+        # 3. Bounded caller / instantiation / const-class BFS from fetch & URI source methods.
         if max_hops > 0:
             visited = set(bfs_seeds)
-            queue = deque((m, 0) for m in bfs_seeds if m)
+            queue = deque((m, 0, False) for m in bfs_seeds if m)
             bfs_sub_checks = 0
+            bfs_expand_checks = 0
+            expanded_classes = set()
             while queue and len(visited) < 25 and host.remaining() > 0:
-                cur, depth = queue.popleft()
+                cur, depth, cur_via_launch = queue.popleft()
                 if depth >= max_hops:
                     continue
-                for site in get_callers(cur):
-                    caller_id = site.get("caller_method_id")
+                direct_callers = [
+                    site.get("caller_method_id")
+                    for site in get_callers(cur)
+                    if site.get("caller_method_id")
+                ]
+                next_edges = [(cid, cur_via_launch) for cid in direct_callers]
+                cur_owner = owner(cur)
+                has_external_caller = any(owner(cid) != cur_owner for cid in direct_callers)
+                if (
+                    cur_owner
+                    and not cur_owner.startswith(FRAMEWORK_PREFIXES)
+                    and not has_external_caller
+                    and cur_owner not in expanded_classes
+                    and bfs_expand_checks < 4
+                ):
+                    expanded_classes.add(cur_owner)
+                    bfs_expand_checks += 1
+                    allocs = get_instantiations(cur_owner)
+                    for a in allocs:
+                        mid = a.get("method_id")
+                        if mid and owner(mid) != cur_owner:
+                            next_edges.append((mid, cur_via_launch))
+                    for launcher_id in get_type_launchers(cur_owner):
+                        next_edges.append((launcher_id, True))
+
+                for caller_id, via_launch in next_edges:
                     if not caller_id:
                         continue
                     c_owner = owner(caller_id)
+                    reason = "launched_from_exported" if via_launch else "reachable_from_exported"
                     info = direct_entrypoint(c_owner)
                     if info is not None:
-                        return build_result(
-                            info,
-                            "reachable_from_exported",
-                            "EXTERNALLY REACHABLE",
-                            entry_method=caller_id,
+                        hit = record_or_return(
+                            build_result(
+                                info,
+                                reason,
+                                "EXTERNALLY REACHABLE",
+                                entry_method=caller_id,
+                            )
                         )
+                        if hit is not None:
+                            return hit
                     if bfs_sub_checks < 4 and c_owner not in checked_classes and not c_owner.startswith(FRAMEWORK_PREFIXES):
                         checked_classes.add(c_owner)
                         bfs_sub_checks += 1
                         for sub in get_subclasses(c_owner):
                             sub_info = direct_entrypoint(sub)
                             if sub_info is not None:
-                                return build_result(
-                                    sub_info,
-                                    "reachable_from_exported",
-                                    "EXTERNALLY REACHABLE",
-                                    entry_method=caller_id,
-                                    base_class=c_owner,
+                                hit = record_or_return(
+                                    build_result(
+                                        sub_info,
+                                        reason,
+                                        "EXTERNALLY REACHABLE",
+                                        entry_method=caller_id,
+                                        base_class=c_owner,
+                                    )
                                 )
+                                if hit is not None:
+                                    return hit
                     if caller_id not in visited and len(visited) < 25:
                         visited.add(caller_id)
-                        queue.append((caller_id, depth + 1))
+                        queue.append((caller_id, depth + 1, via_launch))
 
-        return not_exposed
+        return fallback_disabled if fallback_disabled is not None else not_exposed
 
     def get_dex(method_id):
         if method_id in dex_cache:
@@ -1486,13 +1653,20 @@ def track_redirections(host, arguments, project):
         return methods
 
     def trace_uri_param_in_callers(callee_method, param_index, depth_left, visited, out_sources, out_literals, out_hops):
+        nonlocal trace_budget_paused
         if depth_left <= 0 or host.remaining() <= 0:
+            return
+        if host.remaining() <= exposure_reserve:
+            trace_budget_paused = True
             return
         visit_key = (callee_method, param_index)
         if visit_key in visited:
             return
         visited.add(visit_key)
         for site in get_callers(callee_method):
+            if host.remaining() <= exposure_reserve:
+                trace_budget_paused = True
+                break
             caller_id = site["caller_method_id"]
             call_pc = site["call_site_offset"]
             caller_an = get_base_analysis(caller_id)
@@ -1535,6 +1709,7 @@ def track_redirections(host, arguments, project):
         out_hops,
         out_guards,
     ):
+        nonlocal trace_budget_paused
         for hit in current_analysis["sinks_hit"]:
             if fetch_id in hit["fetches"] and hit not in out_sinks:
                 out_sinks.append(hit)
@@ -1542,6 +1717,9 @@ def track_redirections(host, arguments, project):
             if g not in out_guards:
                 out_guards.append(g)
         if depth_left <= 0 or host.remaining() <= 0:
+            return
+        if host.remaining() <= exposure_reserve:
+            trace_budget_paused = True
             return
 
         # 1. Trace into called app helper methods receiving the fetched Intent as an argument.
@@ -1733,7 +1911,7 @@ def track_redirections(host, arguments, project):
             call["arg_states"] = new_args
         return an
 
-    items = []
+    pending_items = []
     seen_fetches = set()
     skipped_non_intent = 0
 
@@ -1745,6 +1923,9 @@ def track_redirections(host, arguments, project):
             continue
         seen_fetches.add(fetch_key)
 
+        if method_id not in base_analysis_cache and host.remaining() <= exposure_reserve // 2:
+            trace_budget_paused = True
+            continue
         analysis = get_base_analysis(method_id)
         if not analysis:
             continue
@@ -1830,19 +2011,13 @@ def track_redirections(host, arguments, project):
         for s in sinks_found:
             candidate_methods.append(("sink", s["method_id"]))
         bfs_seeds = [method_id] + [src["method_id"] for src in formatted_uri_sources if src.get("method_id")]
-        exposure = resolve_external_exposure(
-            method_id,
-            candidate_methods,
-            bfs_seeds,
-            max(2, trace_depth),
-        )
 
         item = dict(
             group_id=gid,
             label=f"{obs['label']} · {short_method(method_id)} @ {hex(pc)}",
             method_id=method_id,
             classification=classification,
-            external_exposure=exposure,
+            external_exposure=None,
             fetch=dict(
                 kind=obs["kind"],
                 label=obs["label"],
@@ -1874,9 +2049,15 @@ def track_redirections(host, arguments, project):
             sanitization_hints=guards[:10],
             method_analysis_status=analysis["status"],
         )
-        item["human"] = build_human_card(item)
-        item["description"] = item["human"]["explanation"]
-        items.append(item)
+        pending_items.append((item, candidate_methods, bfs_seeds))
+
+    if trace_budget_paused:
+        diagnostics.append(
+            dict(
+                tool="budget_reserve",
+                error=f"Deep fetch tracing paused with {exposure_reserve} queries reserved for external exposure resolution",
+            )
+        )
 
     priority = {
         "parse_uri_tainted_to_sink": 0,
@@ -1885,9 +2066,31 @@ def track_redirections(host, arguments, project):
         "parse_uri_unresolved_sink": 3,
         "parcelable_intent_unresolved_sink": 4,
     }
+    pending_items.sort(
+        key=lambda entry: (
+            priority.get(entry[0]["classification"], 9),
+            entry[0]["method_id"],
+            entry[0]["fetch"]["offset"],
+        )
+    )
+
+    items = []
+    exposure_hops = max(3, trace_depth + 1)
+    for item, candidate_methods, bfs_seeds in pending_items:
+        item["external_exposure"] = resolve_external_exposure(
+            item["method_id"],
+            candidate_methods,
+            bfs_seeds,
+            exposure_hops,
+        )
+        item["human"] = build_human_card(item)
+        item["description"] = item["human"]["explanation"]
+        items.append(item)
+
+    highlight_rank = {"red": 0, "amber": 1}
     items.sort(
         key=lambda x: (
-            0 if x["human"].get("highlight") == "red" else 1,
+            highlight_rank.get(x["human"].get("highlight"), 2),
             priority.get(x["classification"], 9),
             x["method_id"],
             x["fetch"]["offset"],
@@ -1899,7 +2102,9 @@ def track_redirections(host, arguments, project):
         1 for i in items if i["classification"] in ("parse_uri_tainted_to_sink", "parse_uri_to_sink")
     )
     unresolved_count = len(items) - confirmed_parcelable - confirmed_parse_uri
-    highlighted_exposed = sum(1 for i in items if i["human"].get("highlight") == "red")
+    highlighted_red = sum(1 for i in items if i["human"].get("highlight") == "red")
+    highlighted_amber = sum(1 for i in items if i["human"].get("highlight") == "amber")
+    highlighted_exposed = highlighted_red + highlighted_amber
 
     complete = (
         not diagnostics
@@ -1916,18 +2121,23 @@ def track_redirections(host, arguments, project):
         if complete
         else "Some fetch sites or trace hops hit analysis limits. Open Scan details for coverage and diagnostics."
     )
+    amber_part = (
+        f" ({highlighted_red} red, {highlighted_amber} amber)"
+        if highlighted_amber
+        else ""
+    )
     summary = (
         f"Inspected {len(raw_sites)} fetch site(s) ({skipped_non_intent} non-Intent Parcelables skipped): "
         f"{confirmed_parcelable} Parcelable Intent → sink flow(s), "
         f"{confirmed_parse_uri} Intent.parseUri → sink flow(s), "
-        f"{highlighted_exposed} in exported/externally reachable component(s), "
+        f"{highlighted_exposed} in exported/externally reachable component(s){amber_part}, "
         f"{unresolved_count} Intent-typed fetch(es) with unresolved sink."
     )
 
     return dict(
         title="Intent redirection tracker",
         summary=summary,
-        human_note="Confirmed flows in exported or externally reachable components are highlighted in red and ranked first. Presence of a sanitization hint (setComponent/setPackage/resolveActivity) does not guarantee protection; verify each path directly.",
+        human_note="Confirmed flows in enabled exported or externally reachable components are highlighted in red and ranked first; externally reachable unresolved-sink fetches and initially-disabled exported components are highlighted in amber. Presence of a sanitization hint (setComponent/setPackage/resolveActivity) does not guarantee protection; verify each path directly.",
         scan_note=scan_note,
         items=items,
         coverage=dict(
@@ -1941,6 +2151,8 @@ def track_redirections(host, arguments, project):
             exported_components_indexed=len(exported_map),
             nav_deeplinks_indexed=len(nav_deeplinks),
             externally_reachable_findings=highlighted_exposed,
+            externally_reachable_red=highlighted_red,
+            externally_reachable_amber=highlighted_amber,
             host_queries_used=host.serial,
             host_query_budget=host.budget,
             budget_exhausted=host.budget_exhausted,
@@ -1996,12 +2208,17 @@ def build_human_card(item):
 
     observations = []
     exposure = item.get("external_exposure") or {}
-    highlight_red = bool(exposure.get("externally_reachable") and sinks)
+    highlight_tier = None
+    if exposure.get("externally_reachable"):
+        if sinks and not exposure.get("initially_disabled"):
+            highlight_tier = "red"
+        else:
+            highlight_tier = "amber"
     exposure_text = format_exposure_summary(exposure)
     if exposure_text:
         obs_entry = dict(label="External exposure:", value=exposure_text)
-        if highlight_red:
-            obs_entry["highlight"] = "red"
+        if highlight_tier:
+            obs_entry["highlight"] = highlight_tier
         observations.append(obs_entry)
     observations.append(
         dict(
@@ -2097,8 +2314,8 @@ def build_human_card(item):
         observations=observations,
         locations=locations,
     )
-    if highlight_red:
-        card["highlight"] = "red"
+    if highlight_tier:
+        card["highlight"] = highlight_tier
         card["badge"] = exposure.get("badge") or "EXPORTED"
     return card
 

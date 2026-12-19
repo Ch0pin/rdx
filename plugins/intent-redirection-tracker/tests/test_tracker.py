@@ -18,6 +18,9 @@ class FakeHost:
         exported_components=None,
         nav_deeplinks=None,
         implementations=None,
+        instantiations=None,
+        type_references=None,
+        nav_page_size=500,
         budget=450,
     ):
         self.call_sites = call_sites
@@ -26,6 +29,9 @@ class FakeHost:
         self.exported_components = exported_components or []
         self.nav_deeplinks = nav_deeplinks or []
         self.implementations = implementations or {}
+        self.instantiations = instantiations or {}
+        self.type_references = type_references or {}
+        self.nav_page_size = nav_page_size
         self.budget = budget
         self.serial = 0
         self.budget_exhausted = False
@@ -72,11 +78,27 @@ class FakeHost:
         if tool == "get_manifest_components":
             return dict(items=list(self.exported_components), next_offset=None)
         if tool == "list_nav_deeplinks":
-            return dict(items=list(self.nav_deeplinks), next_offset=None)
+            offset = arguments.get("offset", 0)
+            limit = min(arguments.get("limit", 500), self.nav_page_size)
+            page = self.nav_deeplinks[offset : offset + limit]
+            next_offset = offset + len(page) if offset + len(page) < len(self.nav_deeplinks) else None
+            return dict(items=page, next_offset=next_offset)
         if tool == "find_implementations":
             cls = arguments["class_id"]
             return dict(
                 items=[dict(class_id=c) for c in self.implementations.get(cls, [])],
+                next_offset=None,
+            )
+        if tool == "find_instantiations":
+            cls = arguments["class_id"]
+            return dict(
+                items=self.instantiations.get(cls, [])[: arguments.get("limit", 10)],
+                next_offset=None,
+            )
+        if tool == "find_type_references":
+            cls = arguments["class_name"]
+            return dict(
+                items=self.type_references.get(cls, [])[: arguments.get("limit", 40)],
                 next_offset=None,
             )
         raise ValueError(f"Unsupported tool: {tool}")
@@ -570,6 +592,110 @@ class IntentRedirectionTrackerTests(unittest.TestCase):
         self.assertNotIn("highlight", by_key["k_internal"]["human"])
         self.assertEqual(result["items"][-1]["fetch"]["extra_key"], "k_internal")
         self.assertEqual(result["coverage"]["externally_reachable_findings"], 5)
+
+    def test_disabled_exported_const_class_launch_nav_dicts_and_amber_unresolved(self):
+        m_disabled = "com.example.DisabledReceiver.onReceive(Landroid/content/Context;Landroid/content/Intent;)V"
+        m_launched = "com.example.HiddenTrampoline.onCreate(Landroid/os/Bundle;)V"
+        m_exported_launcher = "com.example.ExportedLauncher.onCreate(Landroid/os/Bundle;)V"
+        m_nav_unresolved = "com.example.DeepFrag.onCreate(Landroid/os/Bundle;)V"
+
+        dex_map = {
+            m_disabled: """
+            .method public onReceive(Landroid/content/Context;Landroid/content/Intent;)V // access=0x0001
+            .registers 6 // inputs=3
+            0000: const-string v0, "k_disabled"
+            0002: invoke-virtual {v5, v0}, android.content.Intent.getParcelableExtra(Ljava/lang/String;)Landroid/os/Parcelable;
+            0005: move-result-object v1
+            0006: check-cast v1, Landroid/content/Intent;
+            0008: invoke-virtual {v4, v1}, android.content.Context.startActivity(Landroid/content/Intent;)V
+            000b: return-void
+            """,
+            m_launched: """
+            .method public onCreate(Landroid/os/Bundle;)V // access=0x0001
+            .registers 6 // inputs=2
+            0000: invoke-virtual {v4}, com.example.HiddenTrampoline.getIntent()Landroid/content/Intent;
+            0003: move-result-object v0
+            0004: const-string v1, "k_launched"
+            0006: invoke-virtual {v0, v1}, android.content.Intent.getParcelableExtra(Ljava/lang/String;)Landroid/os/Parcelable;
+            0009: move-result-object v2
+            000a: check-cast v2, Landroid/content/Intent;
+            000c: invoke-virtual {v4, v2}, com.example.HiddenTrampoline.startActivity(Landroid/content/Intent;)V
+            000f: return-void
+            """,
+            m_nav_unresolved: """
+            .method public onCreate(Landroid/os/Bundle;)V // access=0x0001
+            .registers 6 // inputs=2
+            0000: invoke-virtual {v4}, com.example.DeepFrag.getIntent()Landroid/content/Intent;
+            0003: move-result-object v0
+            0004: const-string v1, "k_unresolved"
+            0006: invoke-virtual {v0, v1}, android.content.Intent.getParcelableExtra(Ljava/lang/String;)Landroid/os/Parcelable;
+            0009: move-result-object v2
+            000a: check-cast v2, Landroid/content/Intent;
+            000c: return-void
+            """,
+        }
+
+        host = FakeHost(
+            call_sites={
+                "android.content.Intent.getParcelableExtra(Ljava/lang/String;)Landroid/os/Parcelable;": [
+                    dict(caller_method_id=m_disabled, call_site_offset=0x0002, dex_entry="classes.dex"),
+                    dict(caller_method_id=m_launched, call_site_offset=0x0006, dex_entry="classes.dex"),
+                    dict(caller_method_id=m_nav_unresolved, call_site_offset=0x0006, dex_entry="classes.dex"),
+                ],
+            },
+            dex_by_method=dex_map,
+            exported_components=[
+                dict(
+                    component_type="receiver",
+                    name="com.example.DisabledReceiver",
+                    exported_state=dict(effective=True),
+                    enabled="false",
+                ),
+                dict(
+                    component_type="activity",
+                    name="com.example.ExportedLauncher",
+                    exported_state=dict(effective=True),
+                    enabled="true",
+                ),
+            ],
+            nav_deeplinks=[
+                dict(kind="other", destination_class=dict(value="com.example.Other"), uri_pattern=None),
+                dict(
+                    kind="deep_link",
+                    destination_tag="fragment",
+                    destination_class=dict(raw="com.example.DeepFrag", status="literal", value="com.example.DeepFrag"),
+                    uri_pattern=dict(raw="@0x7f150009", status="resolved", value="myapp://deep/{x}"),
+                ),
+            ],
+            nav_page_size=1,
+            type_references={
+                "com.example.HiddenTrampoline": [
+                    dict(reference_kind="instruction", opcode_value=28, method_id=m_exported_launcher),
+                ],
+            },
+        )
+
+        result = analyzer.track_redirections(host, {}, PROJECT)
+        by_key = {item["fetch"]["extra_key"]: item for item in result["items"]}
+
+        # 1. Cross-activity const-class launch -> RED + launched_from_exported
+        self.assertEqual(by_key["k_launched"]["external_exposure"]["reason"], "launched_from_exported")
+        self.assertEqual(by_key["k_launched"]["human"].get("highlight"), "red")
+
+        # 2. Initially disabled exported component -> AMBER + EXPORTED (DISABLED)
+        self.assertTrue(by_key["k_disabled"]["external_exposure"]["initially_disabled"])
+        self.assertEqual(by_key["k_disabled"]["human"].get("highlight"), "amber")
+        self.assertEqual(by_key["k_disabled"]["human"].get("badge"), "EXPORTED (DISABLED)")
+
+        # 3. Paginated dict-shaped nav deeplink with unresolved sink -> AMBER
+        self.assertEqual(by_key["k_unresolved"]["external_exposure"]["reason"], "nav_deeplink")
+        self.assertIn("myapp://deep/{x}", by_key["k_unresolved"]["external_exposure"]["routes"])
+        self.assertEqual(by_key["k_unresolved"]["human"].get("highlight"), "amber")
+
+        self.assertEqual(result["items"][0]["fetch"]["extra_key"], "k_launched")
+        self.assertEqual(result["coverage"]["externally_reachable_red"], 1)
+        self.assertEqual(result["coverage"]["externally_reachable_amber"], 2)
+        self.assertEqual(result["coverage"]["externally_reachable_findings"], 3)
 
 
 if __name__ == "__main__":

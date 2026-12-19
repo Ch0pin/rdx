@@ -269,6 +269,21 @@ mod tests {
         ] {
             assert!(intents.validate_arguments(&args).is_err(), "{args}");
         }
+        let deps =
+            Plugin::load(&root.join("plugins/dependency-confusion-auditor/plugin.json")).unwrap();
+        deps.validate_arguments(&json!({})).unwrap();
+        assert_eq!(deps.metadata()["defaults"]["check_registries"], true);
+        assert_eq!(deps.metadata()["defaults"]["stale_years"], 2);
+        assert_eq!(deps.metadata()["options_required"], false);
+        for args in [
+            json!({"stale_years": 0}),
+            json!({"stale_years": 11}),
+            json!({"max_registry_checks": 301}),
+            json!({"check_registries": "true"}),
+            json!({"unknown_flag": true}),
+        ] {
+            assert!(deps.validate_arguments(&args).is_err(), "{args}");
+        }
         let discovered = discover(&root.join("plugins"));
         assert!(discovered.complete);
         assert!(
@@ -288,7 +303,13 @@ mod tests {
                 .iter()
                 .any(|p| p.id == "intent-redirection-tracker")
         );
-        for plugin in [&web, &guard, &sinks, &intents] {
+        assert!(
+            discovered
+                .plugins
+                .iter()
+                .any(|p| p.id == "dependency-confusion-auditor")
+        );
+        for plugin in [&web, &guard, &sinks, &intents, &deps] {
             for example in &plugin.examples {
                 plugin.validate_arguments(&example.arguments).unwrap();
             }

@@ -5377,17 +5377,38 @@ pub(crate) fn plugin_query(
                 | "get_class_hierarchy"
                 | "find_implementations"
                 | "find_instantiations"
+                | "find_type_references"
                 | "get_guard_summary"
                 | "find_annotation_usages"
                 | "find_network_stacks"
                 | "get_manifest_components"
                 | "list_nav_deeplinks"
+                | "get_all_resource_file_names"
+                | "get_resource_file"
+                | "get_android_manifest"
+                | "get_dex_strings"
+                | "search_classes_by_keyword"
+                | "inspect_archive_asset"
         ),
         "PLUGIN_QUERY_DENIED: unsupported read-only tool {name}"
     );
     ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
     let mut args = args.clone();
     ensure!(args.is_object(), "Query arguments must be an object");
+    if name == "inspect_archive_asset" {
+        let path = required(&args, "resource_path")?;
+        ensure!(
+            snapshot.project.resources.iter().any(|r| r == path),
+            "RESOURCE_NOT_FOUND"
+        );
+        let engine = snapshot.engine.clone();
+        let result = crate::framework_assets::inspect_asset(&engine, path)?;
+        ensure!(
+            serde_json::to_vec(&result)?.len() <= 2 * 1024 * 1024,
+            "PLUGIN_QUERY_TOO_LARGE: asset inspection output exceeded limit"
+        );
+        return Ok(result);
+    }
     args["instance_id"] = json!("plugin-host");
     args["project_id"] = json!(snapshot.identity.hash);
     if name == "get_call_graph" {
@@ -5404,7 +5425,17 @@ pub(crate) fn plugin_query(
         );
         args["projection"] = json!("services");
     }
-    if matches!(name, "find_annotation_usages" | "find_network_stacks") {
+    if name == "find_type_references" {
+        ensure!(
+            args.get("projection").is_none() || args["projection"] == "compact",
+            "PLUGIN_QUERY_DENIED: only the compact projection is available to plugins"
+        );
+        args["projection"] = json!("compact");
+    }
+    if matches!(
+        name,
+        "find_annotation_usages" | "find_network_stacks" | "find_type_references"
+    ) {
         ensure!(
             args["limit"].as_u64().unwrap_or(40) <= 40,
             "PLUGIN_QUERY_TOO_LARGE: metadata queries allow at most 40 rows per page"

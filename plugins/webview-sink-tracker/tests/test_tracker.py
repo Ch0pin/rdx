@@ -30,6 +30,8 @@ class FakeHost:
         exported_components=None,
         nav_deeplinks=None,
         implementations=None,
+        type_references=None,
+        nav_page_size=500,
         budget=450,
     ):
         self.call_sites_by_method = call_sites_by_method
@@ -39,6 +41,8 @@ class FakeHost:
         self.exported_components = exported_components or []
         self.nav_deeplinks = nav_deeplinks or []
         self.implementations = implementations or {}
+        self.type_references = type_references or {}
+        self.nav_page_size = nav_page_size
         self.serial = 0
         self.budget = budget
         self.budget_exhausted = False
@@ -74,10 +78,17 @@ class FakeHost:
         if tool == "get_manifest_components":
             return {"items": list(self.exported_components), "next_offset": None}
         if tool == "list_nav_deeplinks":
-            return {"items": list(self.nav_deeplinks), "next_offset": None}
+            offset = args.get("offset", 0)
+            limit = min(args.get("limit", 500), self.nav_page_size)
+            page = self.nav_deeplinks[offset : offset + limit]
+            next_offset = offset + len(page) if offset + len(page) < len(self.nav_deeplinks) else None
+            return {"items": page, "next_offset": next_offset}
         if tool == "find_implementations":
             rows = [{"class_id": c} for c in self.implementations.get(args["class_id"], [])]
             return {"items": rows, "next_offset": None}
+        if tool == "find_type_references":
+            rows = self.type_references.get(args["class_name"], [])
+            return {"items": rows[: args.get("limit", 40)], "next_offset": None}
         raise ValueError(f"unexpected tool {tool}")
 
 
@@ -727,6 +738,148 @@ class WebViewSinkTrackerTests(unittest.TestCase):
         self.assertEqual(res["coverage"]["externally_reachable_findings"], 2)
         self.assertEqual(res["items"][0]["human"].get("highlight"), "red")
         self.assertEqual(res["items"][1]["human"].get("highlight"), "red")
+
+    def test_disabled_exported_const_class_launch_instantiation_nav_dicts_and_amber_dynamic(self):
+        m_disabled = "demo.DisabledExportedWeb.onCreate(Landroid/os/Bundle;)V"
+        m_launched = "demo.SsoWebViewActivity.onCreate(Landroid/os/Bundle;)V"
+        m_router = "demo.AuthRouter.openWeb(Landroid/content/Context;Landroid/net/Uri;)V"
+        m_exported_entry = "demo.ExportedDeepLink.onCreate(Landroid/os/Bundle;)V"
+        m_client = "demo.CustomWebClient.shouldOverrideUrlLoading(Landroid/webkit/WebView;Ljava/lang/String;)Z"
+        m_nav_frag = "demo.NavWebFragment.onViewCreated()V"
+
+        dex_map = {
+            m_disabled: dex_method(
+                m_disabled,
+                '''
+0000: invoke-virtual {v6}, demo.DisabledExportedWeb.getIntent()Landroid/content/Intent;
+0003: move-result-object v0
+0004: const-string v1, "u"
+0006: invoke-virtual {v0, v1}, android.content.Intent.getStringExtra(Ljava/lang/String;)Ljava/lang/String;
+0009: move-result-object v2
+000a: iget-object v3, v6, demo.DisabledExportedWeb.wv:Landroid/webkit/WebView;
+000c: invoke-virtual {v3, v2}, android.webkit.WebView.loadUrl(Ljava/lang/String;)V
+000f: return-void
+''',
+                registers=8,
+                inputs=2,
+            ),
+            m_launched: dex_method(
+                m_launched,
+                '''
+0000: invoke-virtual {v6}, demo.SsoWebViewActivity.getIntent()Landroid/content/Intent;
+0003: move-result-object v0
+0004: const-string v1, "target"
+0006: invoke-virtual {v0, v1}, android.content.Intent.getStringExtra(Ljava/lang/String;)Ljava/lang/String;
+0009: move-result-object v2
+000a: iget-object v3, v6, demo.SsoWebViewActivity.wv:Landroid/webkit/WebView;
+000c: invoke-virtual {v3, v2}, android.webkit.WebView.loadUrl(Ljava/lang/String;)V
+000f: return-void
+''',
+                registers=8,
+                inputs=2,
+            ),
+            m_client: dex_method(
+                m_client,
+                '''
+0000: invoke-virtual {v3, v4}, android.webkit.WebView.loadUrl(Ljava/lang/String;)V
+0003: return-void
+''',
+                registers=5,
+                inputs=3,
+            ),
+            m_nav_frag: dex_method(
+                m_nav_frag,
+                '''
+0000: iget-object v0, v2, demo.NavWebFragment.wv:Landroid/webkit/WebView;
+0002: iget-object v1, v2, demo.NavWebFragment.url:Ljava/lang/String;
+0004: invoke-virtual {v0, v1}, android.webkit.WebView.loadUrl(Ljava/lang/String;)V
+0007: return-void
+''',
+                registers=3,
+                inputs=1,
+            ),
+        }
+
+        host = FakeHost(
+            call_sites_by_method={
+                "android.webkit.WebView.loadUrl(Ljava/lang/String;)V": [
+                    {"caller_method_id": m_disabled, "call_site_offset": 0x0C, "callee_method_id": "android.webkit.WebView.loadUrl(Ljava/lang/String;)V"},
+                    {"caller_method_id": m_launched, "call_site_offset": 0x0C, "callee_method_id": "android.webkit.WebView.loadUrl(Ljava/lang/String;)V"},
+                    {"caller_method_id": m_client, "call_site_offset": 0x00, "callee_method_id": "android.webkit.WebView.loadUrl(Ljava/lang/String;)V"},
+                    {"caller_method_id": m_nav_frag, "call_site_offset": 0x04, "callee_method_id": "android.webkit.WebView.loadUrl(Ljava/lang/String;)V"},
+                ],
+                m_router: [
+                    {"caller_method_id": m_exported_entry, "call_site_offset": 0x10, "callee_method_id": m_router},
+                ],
+            },
+            dex_by_method=dex_map,
+            exported_components=[
+                {
+                    "component_type": "activity",
+                    "name": "demo.DisabledExportedWeb",
+                    "exported_state": {"effective": True},
+                    "enabled": "false",
+                },
+                {
+                    "component_type": "activity",
+                    "name": "demo.ExportedDeepLink",
+                    "exported_state": {"effective": True},
+                    "enabled": "true",
+                },
+            ],
+            nav_deeplinks=[
+                {"kind": "graph_entry", "destination_class": {"value": "demo.IgnoreMe"}, "uri_pattern": None},
+                {
+                    "kind": "deep_link",
+                    "destination_tag": "fragment",
+                    "destination_class": {"raw": "demo.NavWebFragment", "status": "literal", "value": "demo.NavWebFragment"},
+                    "uri_pattern": {"raw": "@0x7f150001", "status": "resolved", "value": "demo://web/{url}"},
+                },
+            ],
+            nav_page_size=1,
+            instantiations={
+                "demo.CustomWebClient": [
+                    {"method_id": m_exported_entry, "call_site_offset": 0x08},
+                ],
+            },
+            type_references={
+                "demo.SsoWebViewActivity": [
+                    {"reference_kind": "instruction", "opcode_value": 28, "method_id": m_router},
+                ],
+            },
+        )
+
+        res = tracker.track_sinks(host, {"include_js_interfaces": False}, {"apk_sha256": "abc"})
+        by_method = {item["method_id"]: item for item in res["items"]}
+
+        # 1. Cross-activity const-class launch -> RED + launched_from_exported
+        self.assertEqual(by_method[m_launched]["external_exposure"]["reason"], "launched_from_exported")
+        self.assertEqual(by_method[m_launched]["external_exposure"]["component"], "demo.ExportedDeepLink")
+        self.assertEqual(by_method[m_launched]["human"].get("highlight"), "red")
+
+        # 2. Initially disabled exported component -> AMBER + EXPORTED (DISABLED)
+        self.assertTrue(by_method[m_disabled]["external_exposure"]["initially_disabled"])
+        self.assertEqual(by_method[m_disabled]["human"].get("highlight"), "amber")
+        self.assertEqual(by_method[m_disabled]["human"].get("badge"), "EXPORTED (DISABLED)")
+        obs_vals = " ".join(o["value"] for o in by_method[m_disabled]["human"]["observations"])
+        self.assertIn("initially disabled in manifest", obs_vals)
+
+        # 3. WebViewClient instantiated by exported Activity -> AMBER [DYNAMIC]
+        self.assertEqual(by_method[m_client]["flow_classification"], "dynamic_unresolved")
+        self.assertTrue(by_method[m_client]["external_exposure"]["externally_reachable"])
+        self.assertEqual(by_method[m_client]["external_exposure"]["component"], "demo.ExportedDeepLink")
+        self.assertEqual(by_method[m_client]["human"].get("highlight"), "amber")
+
+        # 4. Paginated dict-shaped list_nav_deeplinks -> AMBER [DYNAMIC] without TypeError crash
+        self.assertEqual(by_method[m_nav_frag]["external_exposure"]["reason"], "nav_deeplink")
+        self.assertIn("demo://web/{url}", by_method[m_nav_frag]["external_exposure"]["routes"])
+        self.assertEqual(by_method[m_nav_frag]["human"].get("highlight"), "amber")
+
+        # Ranking: red first, then amber
+        self.assertEqual(res["items"][0]["method_id"], m_launched)
+        self.assertEqual(res["coverage"]["externally_reachable_red"], 1)
+        self.assertEqual(res["coverage"]["externally_reachable_amber"], 3)
+        self.assertEqual(res["coverage"]["externally_reachable_findings"], 4)
 
 
 if __name__ == "__main__":

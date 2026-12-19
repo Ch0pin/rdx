@@ -78,7 +78,7 @@ impl State {
         let _frame_resp = egui::Frame::new()
             .fill(ui.visuals().faint_bg_color)
             .stroke(egui::Stroke::new(
-                1.0,
+                1.0_f32,
                 if dark {
                     egui::Color32::from_rgb(56, 66, 82)
                 } else {
@@ -159,7 +159,7 @@ fn tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
         ui.painter().rect_stroke(
             rect,
             rounding,
-            egui::Stroke::new(1.0, accent.gamma_multiply(0.35)),
+            egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.35_f32)),
             egui::StrokeKind::Inside,
         );
     } else if response.hovered() {

@@ -1,6 +1,6 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Icon {
     Search,
     Open,
@@ -993,91 +993,100 @@ pub fn paint(ui: &egui::Ui, rect: Rect, icon: Icon) {
             sphere_3d(center.0, center.1, 4.9, tint);
         }
         Icon::ThemeDark => {
-            // 3D crescent moon built from convex quad/triangle slices (no background cutout hack)
-            // plus a tiny companion star glint.
-            const STEPS: usize = 12;
-            let cx = 12.0_f32;
-            let cy = 12.2_f32;
-            let r = 7.2_f32;
-            let a_start = 42.0_f32.to_radians();
-            let a_end = 292.0_f32.to_radians();
-            let bite_dir = (0.84_f32, -0.54_f32);
-            let mut outer = Vec::with_capacity(STEPS + 1);
-            let mut inner = Vec::with_capacity(STEPS + 1);
-            for i in 0..=STEPS {
-                let u = i as f32 / STEPS as f32;
-                let a = a_start + u * (a_end - a_start);
-                let (s, c) = a.sin_cos();
-                let ox = cx + c * r;
-                let oy = cy + s * r;
-                let thickness = 4.6 * (std::f32::consts::PI * u).sin().powf(0.85);
-                outer.push((ox, oy));
-                inner.push((ox + bite_dir.0 * thickness, oy + bite_dir.1 * thickness));
-            }
-            let slice_pts = |i: usize| -> Vec<Pos2> {
-                if i == 0 {
-                    vec![
-                        point(outer[0].0, outer[0].1),
-                        point(outer[1].0, outer[1].1),
-                        point(inner[1].0, inner[1].1),
-                    ]
-                } else if i + 1 == STEPS {
-                    vec![
-                        point(outer[i].0, outer[i].1),
-                        point(outer[i + 1].0, outer[i + 1].1),
-                        point(inner[i].0, inner[i].1),
-                    ]
-                } else {
-                    vec![
-                        point(outer[i].0, outer[i].1),
-                        point(outer[i + 1].0, outer[i + 1].1),
-                        point(inner[i + 1].0, inner[i + 1].1),
-                        point(inner[i].0, inner[i].1),
-                    ]
-                }
-            };
-            // Two-stage drop shadow + 3D extrusion.
-            for i in 0..STEPS {
-                let pts = slice_pts(i);
-                painter.add(Shape::convex_polygon(
-                    pts.iter().map(|p| *p + shadow_far).collect(),
-                    shadow_far_col,
-                    Stroke::NONE,
-                ));
-                painter.add(Shape::convex_polygon(
-                    pts.iter().map(|p| *p + shadow_near).collect(),
-                    shadow_near_col,
-                    Stroke::NONE,
-                ));
-                painter.add(Shape::convex_polygon(
-                    pts.iter().map(|p| *p + extrude_off).collect(),
-                    extrude_color(tint),
-                    Stroke::NONE,
-                ));
-            }
-            // Shaded body from darker lower crescent to bright upper horn.
-            for i in 0..STEPS {
-                let u = (i as f32 + 0.5) / STEPS as f32;
-                let col = if u < 0.45 {
-                    darken(tint, (0.45 - u) * 0.45)
-                } else {
-                    lighten(tint, (u - 0.45) * 0.52)
-                };
-                painter.add(Shape::convex_polygon(slice_pts(i), col, Stroke::NONE));
-            }
-            // Crisp rim along outer and inner arcs.
-            let rim = Stroke::new(rim_width, rim_color(tint));
-            painter.add(Shape::line(
-                outer.iter().map(|(x, y)| point(*x, *y)).collect(),
-                rim,
-            ));
-            painter.add(Shape::line(
-                inner.iter().map(|(x, y)| point(*x, *y)).collect(),
-                rim,
-            ));
-            // Tiny companion star glint upper-right.
-            sphere_3d(17.6, 7.6, 1.45, lighten(tint, 0.25));
+            // Raw egui meshes are not anti-aliased and offset shadow copies fork at the horns,
+            // so the crescent is rasterized from an exact signed-distance field instead.
+            paint_moon_sdf(ui, rect, tint, dark, enabled);
         }
+    }
+}
+
+/// Anti-aliased 3D crescent moon rasterized from a signed-distance field and cached as a
+/// texture per (pixel size, tint, theme, enabled) so it costs nothing after the first frame.
+fn paint_moon_sdf(ui: &egui::Ui, rect: Rect, tint: Color32, dark: bool, enabled: bool) {
+    let ctx = ui.ctx();
+    let side = rect.width().min(rect.height());
+    let n = ((side * ctx.pixels_per_point()).round() as usize).clamp(8, 256);
+    let key = egui::Id::new(("rdx_moon_icon", n, tint.to_array(), dark, enabled));
+    let texture = ctx
+        .data(|d| d.get_temp::<egui::TextureHandle>(key))
+        .unwrap_or_else(|| {
+            let image = rasterize_moon(n, tint, dark, enabled);
+            let handle = ctx.load_texture("rdx_moon_icon", image, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(key, handle.clone()));
+            handle
+        });
+    let square = Rect::from_center_size(rect.center(), Vec2::splat(side));
+    ui.painter().image(
+        texture.id(),
+        square,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+fn rasterize_moon(n: usize, tint: Color32, dark: bool, enabled: bool) -> egui::ColorImage {
+    // Same 25.5-unit design space as the vector icons.
+    let (o1x, o1y, r1) = (12.2_f32, 12.2_f32, 7.3_f32);
+    let (o2x, o2y, r2) = (16.0_f32, 9.6_f32, 5.7_f32);
+    let sdf = |x: f32, y: f32| {
+        let outer = (x - o1x).hypot(y - o1y) - r1;
+        let bite = r2 - (x - o2x).hypot(y - o2y);
+        outer.max(bite)
+    };
+    let px_world = 25.5 / n as f32;
+    let coverage = |d: f32| (0.5 - d / px_world).clamp(0.0, 1.0);
+    let shadow_alpha = if !enabled {
+        0.08
+    } else if dark {
+        0.45
+    } else {
+        0.24
+    };
+    let rim = darken(tint, if dark { 0.42 } else { 0.34 });
+    let mut pixels = Vec::with_capacity(n * n);
+    for py in 0..n {
+        for px in 0..n {
+            let x = (px as f32 + 0.5) * px_world - 0.2;
+            let y = (py as f32 + 0.5) * px_world;
+            // Soft drop shadow toward the bottom-right.
+            let sd_shadow = sdf(x - 0.85, y - 1.35);
+            let mut a = ((1.6 - sd_shadow) / 2.6).clamp(0.0, 1.0) * shadow_alpha;
+            let mut rgb = [0.0_f32; 3];
+            // Body: directional top-left light + darker rim near the silhouette.
+            let d = sdf(x, y);
+            let body_a = coverage(d);
+            if body_a > 0.0 {
+                let t = (((x - 5.2) * 0.55 + (y - 5.2) * 0.85) / 13.5).clamp(0.0, 1.0);
+                let mut col = if t < 0.45 {
+                    lighten(tint, (0.45 - t) * 0.72)
+                } else {
+                    darken(tint, (t - 0.45) * 0.48)
+                };
+                if d > -0.65 {
+                    col = mix_color(col, rim, ((d + 0.65) / 0.65).clamp(0.0, 1.0) * 0.7);
+                }
+                let src = [col.r() as f32, col.g() as f32, col.b() as f32];
+                let out_a = body_a + a * (1.0 - body_a);
+                for c in 0..3 {
+                    rgb[c] = if out_a > 0.0 {
+                        src[c] * body_a / out_a
+                    } else {
+                        0.0
+                    };
+                }
+                a = out_a;
+            }
+            pixels.push(Color32::from_rgba_unmultiplied(
+                rgb[0].round() as u8,
+                rgb[1].round() as u8,
+                rgb[2].round() as u8,
+                (a * 255.0).round() as u8,
+            ));
+        }
+    }
+    egui::ColorImage {
+        size: [n, n],
+        pixels,
     }
 }
 
@@ -1111,7 +1120,7 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, enabled: bool) -> eg
             let border = if response.has_focus() {
                 visuals.bg_stroke
             } else {
-                Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color)
+                Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color)
             };
             ui.painter()
                 .rect_stroke(rect, 5.0, border, egui::StrokeKind::Inside);
@@ -1188,6 +1197,38 @@ mod tests {
                     !output.shapes.is_empty(),
                     "expected painted icon shapes for dark={dark}, enabled={enabled}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn all_3d_icons_stay_within_bounds_without_tessellation_spikes() {
+        let icon_rect = Rect::from_min_size(Pos2::new(40.0, 40.0), Vec2::splat(20.0));
+        let allowed = icon_rect.expand(4.0);
+        for icon in ALL_ICONS {
+            let ctx = egui::Context::default();
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint(ui, icon_rect, icon);
+                });
+            });
+            let primitives = ctx.tessellate(output.shapes, 2.0);
+            for clipped in primitives {
+                if let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive {
+                    // Skip full-panel background rect.
+                    let bounds = mesh.calc_bounds();
+                    if bounds.width() > 200.0 && bounds.height() > 200.0 {
+                        continue;
+                    }
+                    for v in &mesh.vertices {
+                        assert!(
+                            allowed.contains(v.pos),
+                            "icon {icon:?} produced out-of-bounds vertex {:?} outside {:?}",
+                            v.pos,
+                            allowed
+                        );
+                    }
+                }
             }
         }
     }

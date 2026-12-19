@@ -3107,7 +3107,7 @@ impl App {
                                             };
                                             let c = close_rect.center();
                                             let d = 3.1;
-                                            let x_stroke = egui::Stroke::new(1.35, x_color);
+                                            let x_stroke = egui::Stroke::new(1.35_f32, x_color);
                                             ui.painter().line_segment(
                                                 [c + egui::vec2(-d, -d), c + egui::vec2(d, d)],
                                                 x_stroke,
@@ -3143,7 +3143,7 @@ impl App {
                                     bg_shapes.push(egui::Shape::rect_stroke(
                                         pill_rect,
                                         rounding,
-                                        egui::Stroke::new(1.0, accent.gamma_multiply(0.32)),
+                                        egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.32_f32)),
                                         egui::StrokeKind::Inside,
                                     ));
                                     // Crisp bottom active accent bar across the unified pill.
@@ -3152,7 +3152,7 @@ impl App {
                                             pill_rect.left_bottom() + egui::vec2(8.0, -1.2),
                                             pill_rect.right_bottom() + egui::vec2(-8.0, -1.2),
                                         ],
-                                        egui::Stroke::new(2.2, accent),
+                                        egui::Stroke::new(2.2_f32, accent),
                                     ));
                                 } else if pill_hovered {
                                     bg_shapes.push(egui::Shape::rect_filled(
@@ -3164,7 +3164,7 @@ impl App {
                                         pill_rect,
                                         rounding,
                                         egui::Stroke::new(
-                                            1.0,
+                                            1.0_f32,
                                             ui.visuals()
                                                 .widgets
                                                 .noninteractive
@@ -3182,7 +3182,7 @@ impl App {
                                             pill_rect.right_bottom() + egui::vec2(2.0, -6.0),
                                         ],
                                         egui::Stroke::new(
-                                            1.0,
+                                            1.0_f32,
                                             ui.visuals()
                                                 .widgets
                                                 .noninteractive
@@ -4859,7 +4859,7 @@ fn tree_entry(
             ui.painter().rect_stroke(
                 pill_rect,
                 pill_h / 2.0,
-                egui::Stroke::new(1.0, pill_border),
+                egui::Stroke::new(1.0_f32, pill_border),
                 egui::StrokeKind::Inside,
             );
             ui.painter().galley(
@@ -5734,7 +5734,10 @@ impl eframe::App for App {
                     ui.painter().rect_stroke(
                         cr,
                         egui::CornerRadius::same(8),
-                        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+                        egui::Stroke::new(
+                            1.0_f32,
+                            ui.visuals().widgets.noninteractive.bg_stroke.color,
+                        ),
                         egui::StrokeKind::Inside,
                     );
                     let inner_rect = cr.shrink2(egui::vec2(9.0, 6.0));
@@ -5832,7 +5835,7 @@ impl eframe::App for App {
                     let xc = clr_rect.center();
                     let xd = 3.0;
                     let x_stroke = egui::Stroke::new(
-                        1.35,
+                        1.35_f32,
                         if clr_resp.hovered() {
                             ui.visuals().text_color()
                         } else {
@@ -5868,7 +5871,10 @@ impl eframe::App for App {
                         egui::Shape::rect_stroke(
                             sr,
                             egui::CornerRadius::same(6),
-                            egui::Stroke::new(if filter_focused { 1.4 } else { 1.0 }, border_col),
+                            egui::Stroke::new(
+                                if filter_focused { 1.4_f32 } else { 1.0_f32 },
+                                border_col,
+                            ),
                             egui::StrokeKind::Inside,
                         ),
                     ]),
@@ -6360,7 +6366,7 @@ fn welcome_action_tile(
     ui.painter().rect_stroke(
         rect,
         rounding,
-        egui::Stroke::new(1.0, border_col),
+        egui::Stroke::new(1.0_f32, border_col),
         egui::StrokeKind::Inside,
     );
     let y_shift = if pressed { 0.8 } else { 0.0 };
@@ -6368,44 +6374,47 @@ fn welcome_action_tile(
         egui::pos2(rect.left() + 22.0, rect.center().y + y_shift),
         egui::vec2(22.0, 22.0),
     );
-    ui.add_enabled_ui(enabled, |ui| {
-        icons::paint(ui, icon_rect, icon);
-    });
+    let mut icon_ui = ui.new_child(egui::UiBuilder::new().max_rect(icon_rect));
+    if !enabled {
+        icon_ui.disable();
+    }
+    icons::paint(&icon_ui, icon_rect, icon);
     let text_rect = egui::Rect::from_min_max(
         egui::pos2(rect.left() + 42.0, rect.top() + 9.0 + y_shift),
         egui::pos2(rect.right() - 10.0, rect.bottom() - 8.0 + y_shift),
     );
-    ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
-        ui.set_clip_rect(text_rect);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            let title_col = if enabled {
-                ui.visuals().text_color()
-            } else {
-                ui.visuals().weak_text_color().gamma_multiply(0.6)
-            };
-            let sub_col = if enabled {
-                ui.visuals().weak_text_color()
-            } else {
-                ui.visuals().weak_text_color().gamma_multiply(0.5)
-            };
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(title)
-                        .strong()
-                        .size(13.0)
-                        .color(title_col),
-                )
-                .selectable(false)
-                .truncate(),
-            );
-            ui.add(
-                egui::Label::new(egui::RichText::new(subtitle).size(11.0).color(sub_col))
-                    .selectable(false)
-                    .truncate(),
-            );
-        });
-    });
+    let mut text_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    text_ui.set_clip_rect(text_rect);
+    text_ui.spacing_mut().item_spacing.y = 2.0;
+    let title_col = if enabled {
+        text_ui.visuals().text_color()
+    } else {
+        text_ui.visuals().weak_text_color().gamma_multiply(0.6)
+    };
+    let sub_col = if enabled {
+        text_ui.visuals().weak_text_color()
+    } else {
+        text_ui.visuals().weak_text_color().gamma_multiply(0.5)
+    };
+    text_ui.add(
+        egui::Label::new(
+            egui::RichText::new(title)
+                .strong()
+                .size(13.0)
+                .color(title_col),
+        )
+        .selectable(false)
+        .truncate(),
+    );
+    text_ui.add(
+        egui::Label::new(egui::RichText::new(subtitle).size(11.0).color(sub_col))
+            .selectable(false)
+            .truncate(),
+    );
     enabled && response.clicked()
 }
 
@@ -6413,7 +6422,7 @@ fn welcome_stat_pill(ui: &mut egui::Ui, icon: Icon, count: usize, label: &str) {
     let (fill, border, text_col) = crate::ui_style::pill_colors(ui);
     let frame = egui::Frame::new()
         .fill(fill)
-        .stroke(egui::Stroke::new(1.0, border))
+        .stroke(egui::Stroke::new(1.0_f32, border))
         .corner_radius(egui::CornerRadius::same(12))
         .inner_margin(egui::Margin::symmetric(9, 4));
     frame.show(ui, |ui| {
@@ -6439,7 +6448,7 @@ fn shortcut_chip(ui: &mut egui::Ui, keys: &str, label: &str) {
         egui::Frame::new()
             .fill(ui.visuals().panel_fill)
             .stroke(egui::Stroke::new(
-                1.0,
+                1.0_f32,
                 ui.visuals().widgets.noninteractive.bg_stroke.color,
             ))
             .corner_radius(egui::CornerRadius::same(4))
@@ -6747,7 +6756,7 @@ fn render_welcome_state(
                             cr,
                             rounding,
                             egui::Stroke::new(
-                                1.0,
+                                1.0_f32,
                                 ui.visuals().widgets.noninteractive.bg_stroke.color,
                             ),
                             egui::StrokeKind::Inside,
@@ -10237,6 +10246,31 @@ mod settings_tests {
                         (200.0..=520.0).contains(&card_rect.height()),
                         "welcome card height out of bounds: {card_rect:?} (width={width}, loaded={loaded})"
                     );
+                    // Verify action tiles never overlap each other.
+                    let tile_rects: Vec<egui::Rect> = output
+                        .shapes
+                        .iter()
+                        .filter_map(|clipped| match &clipped.shape {
+                            egui::Shape::Rect(r)
+                                if (r.rect.height() - 56.0).abs() < 0.5
+                                    && r.fill != egui::Color32::TRANSPARENT =>
+                            {
+                                Some(r.rect)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(tile_rects.len(), 4, "expected 4 welcome action tiles");
+                    for i in 0..tile_rects.len() {
+                        for j in (i + 1)..tile_rects.len() {
+                            assert!(
+                                !tile_rects[i].intersects(tile_rects[j]),
+                                "welcome action tiles overlap: {:?} vs {:?}",
+                                tile_rects[i],
+                                tile_rects[j]
+                            );
+                        }
+                    }
                 }
             }
         }

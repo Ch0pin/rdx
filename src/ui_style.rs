@@ -118,7 +118,7 @@ pub fn action_group(ui: &egui::Ui) -> egui::Frame {
     egui::Frame::new()
         .fill(ui.visuals().faint_bg_color)
         .stroke(egui::Stroke::new(
-            1.0,
+            1.0_f32,
             if dark {
                 Color32::from_rgb(56, 66, 82)
             } else {
@@ -154,7 +154,7 @@ pub fn paint_bottom_shadow(painter: &egui::Painter, x_range: egui::Rangef, y: f3
         painter.hline(
             x_range,
             y + offset,
-            Stroke::new(1.0, Color32::from_black_alpha(alpha)),
+            Stroke::new(1.0_f32, Color32::from_black_alpha(alpha)),
         );
     }
 }
@@ -167,7 +167,7 @@ pub fn paint_right_shadow(painter: &egui::Painter, x: f32, y_range: egui::Rangef
         painter.vline(
             x + offset,
             y_range,
-            Stroke::new(1.0, Color32::from_black_alpha(alpha)),
+            Stroke::new(1.0_f32, Color32::from_black_alpha(alpha)),
         );
     }
 }

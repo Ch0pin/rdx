@@ -485,6 +485,7 @@ fn render_node(
     match node.tag.as_str() {
         "vector" => vector(node, package, table, Some(container), budget),
         "shape" => shape(node, package, table),
+        "inset" => layers::inset(node, package, table, container, depth, budget, [SIZE, SIZE]),
         "layer-list" => {
             layers::render(node, package, table, container, depth, budget, [SIZE, SIZE])
         }

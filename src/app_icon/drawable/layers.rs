@@ -93,6 +93,80 @@ fn intrinsic(node: &Node, name: &str) -> Option<Option<i32>> {
     }
 }
 
+/// InsetDrawable percentages apply independently to the width and height
+/// of the containing layer. Explicit edges override the shared inset.
+pub(super) fn inset(
+    node: &Node,
+    package: &str,
+    table: &ResourceTable,
+    container: &PackageContainer,
+    depth: usize,
+    budget: &mut usize,
+    bounds: [u32; 2],
+) -> Option<RgbaImage> {
+    if depth >= 8 || *budget == 0 || bounds.iter().any(|&v| v == 0 || v > 512) {
+        return None;
+    }
+    *budget -= 1;
+    let edge = |key, span: u32| {
+        let value = node.attr(key).or_else(|| node.attr("inset")).unwrap_or("0");
+        if let Some(percent) = value.strip_suffix('%').or_else(|| value.strip_suffix("%p")) {
+            let percent = percent.parse::<f32>().ok()?;
+            (0.0..100.0)
+                .contains(&percent)
+                .then(|| (span as f32 * percent / 100.0) as u32)
+        } else {
+            dimension(value).map(|px| px as u32)
+        }
+    };
+    let [w, h] = bounds;
+    let left = edge("insetLeft", w)?;
+    let top = edge("insetTop", h)?;
+    let width = w.checked_sub(left + edge("insetRight", w)?)?;
+    let height = h.checked_sub(top + edge("insetBottom", h)?)?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let pixels = match (node.attr("drawable"), node.children.as_slice()) {
+        (Some(raw), []) => load_reference(raw, package, table, container, depth + 1, budget)?,
+        (None, [child]) => child_image(
+            child,
+            package,
+            table,
+            container,
+            depth + 1,
+            budget,
+            [width, height],
+        )?,
+        _ => return None,
+    };
+    let pixels = image::imageops::resize(
+        &pixels,
+        width,
+        height,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let mut canvas = RgbaImage::new(w, h);
+    image::imageops::overlay(&mut canvas, &pixels, left.into(), top.into());
+    Some(canvas)
+}
+
+fn child_image(
+    node: &Node,
+    package: &str,
+    table: &ResourceTable,
+    container: &PackageContainer,
+    depth: usize,
+    budget: &mut usize,
+    bounds: [u32; 2],
+) -> Option<RgbaImage> {
+    match node.tag.as_str() {
+        "layer-list" => render(node, package, table, container, depth, budget, bounds),
+        "inset" => inset(node, package, table, container, depth, budget, bounds),
+        _ => render_node(node, package, table, container, depth, budget),
+    }
+}
+
 pub(super) fn render(
     node: &Node,
     package: &str,
@@ -177,42 +251,32 @@ pub(super) fn render(
         if width == 0 || height == 0 {
             continue;
         }
-        let image = if let Some(child) = inline {
-            if child.tag == "layer-list" {
-                render(
-                    child,
-                    package,
-                    table,
-                    container,
-                    depth + 1,
-                    budget,
-                    [width, height],
-                )?
-            } else {
-                let pixels = render_node(child, package, table, container, depth + 1, budget)?;
-                image::imageops::resize(
-                    &pixels,
-                    width,
-                    height,
-                    image::imageops::FilterType::Lanczos3,
-                )
-            }
+        let pixels = if let Some(child) = inline {
+            child_image(
+                child,
+                package,
+                table,
+                container,
+                depth + 1,
+                budget,
+                [width, height],
+            )?
         } else {
-            let pixels = load_reference(
+            load_reference(
                 item.attr("drawable")?,
                 package,
                 table,
                 container,
                 depth + 1,
                 budget,
-            )?;
-            image::imageops::resize(
-                &pixels,
-                width,
-                height,
-                image::imageops::FilterType::Lanczos3,
-            )
+            )?
         };
+        let image = image::imageops::resize(
+            &pixels,
+            width,
+            height,
+            image::imageops::FilterType::Lanczos3,
+        );
         image::imageops::overlay(&mut canvas, &image, i64::from(x), i64::from(y));
     }
     Some(canvas)
@@ -221,6 +285,29 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inset_foreground_handles_percentages_edge_overrides_and_invalid_bounds() {
+        let container = PackageContainer::open(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/navigation.apk"),
+        )
+        .unwrap();
+        let table = ResourceTable::default();
+        let adaptive = r##"<adaptive-icon xmlns:a="http://schemas.android.com/apk/res/android"><background a:drawable="@0x0106000b"/><foreground><inset a:drawable="#0066ff" a:inset="25%"/></foreground></adaptive-icon>"##;
+        let draw = |xml: &str| render_node(&parse(xml)?, "demo", &table, &container, 0, &mut 64);
+        let icon = draw(adaptive).unwrap();
+        assert_eq!(icon.get_pixel(24, 24).0, [0, 102, 255, 255]);
+        // Lanczos filtering can change a white channel by one near the inset.
+        assert!(icon.get_pixel(24, 3).0.iter().all(|&c| c >= 254));
+        assert_eq!(icon.get_pixel(0, 0).0[3], 0);
+        let inline = r##"<inset xmlns:a="http://schemas.android.com/apk/res/android" a:inset="10dp" a:insetLeft="25%"><shape><solid a:color="#ff0000"/></shape></inset>"##;
+        let image = draw(inline).unwrap();
+        assert_eq!(image.get_pixel(26, 10).0, [0; 4]);
+        assert_eq!(image.get_pixel(27, 10).0, [255, 0, 0, 255]);
+        for invalid in ["50%", "NaN%", "-2dp", "600dp"] {
+            assert!(draw(&adaptive.replace("25%", invalid)).is_none());
+        }
+    }
 
     #[test]
     fn layer_list_preserves_insets_gravity_intrinsic_size_and_order() {

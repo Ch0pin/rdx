@@ -227,6 +227,7 @@ pub(super) fn search_hits_with_progress(
             };
         }
     }
+    let mut resource_scan = archive.as_ref().map(crate::search::ResourceScan::new);
     while position >= classes.len()
         && position < end
         && hits.len() < hit_limit
@@ -241,7 +242,7 @@ pub(super) fn search_hits_with_progress(
         let from = if position == offset { source_offset } else { 0 };
         let result = crate::search::source_resource(
             engine,
-            archive.as_ref().expect("resource archive"),
+            resource_scan.as_mut().expect("resource archive"),
             entry,
             &compiled,
             cancel,
@@ -1139,6 +1140,7 @@ mod tests {
             "assets/oversized.txt",
             "assets/oversized.unknown",
             "assets/oversized.png",
+            "assets/bundle.js.hbc",
         ] {
             zip.start_file(name, options).unwrap();
             zip.write_all(large.as_bytes()).unwrap();
@@ -1170,15 +1172,17 @@ mod tests {
                 "{error}"
             );
         }
-        let binary = search_hits(
-            &mut engine,
-            &project,
-            &json!({"query":"absent","scope":"resources","resource_prefix":"assets/oversized.png"}),
-            &cancel,
-        )
-        .unwrap();
-        assert_eq!(binary["skipped_binary_resources"], 1);
-        assert_eq!(binary["page_error_count"], 0);
+        for prefix in ["assets/oversized.png", "assets/bundle.js.hbc"] {
+            let binary = search_hits(
+                &mut engine,
+                &project,
+                &json!({"query":"absent","scope":"resources","resource_prefix":prefix}),
+                &cancel,
+            )
+            .unwrap();
+            assert_eq!(binary["skipped_binary_resources"], 1);
+            assert_eq!(binary["page_error_count"], 0);
+        }
         let xml=search_hits(&mut engine,&project,&json!({"query":"absent","scope":"resources","resource_prefix":"res/xml/oversized.xml"}),&cancel).unwrap();
         assert_eq!(
             xml["page_status"]["complete"], true,

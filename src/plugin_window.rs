@@ -166,45 +166,92 @@ impl ResultsWindow {
                         if columns.is_some() && self.selected_row!=Some(index){continue;}
                         ui.push_id(item["group_id"].as_str().unwrap_or("item"),|ui| {
                             let human=&item["human"];
-                            let highlight_red=matches!(
-                                human["highlight"].as_str().or_else(||item["highlight"].as_str()),
-                                Some("red"|"danger")
-                            );
-                            let dark=ui.visuals().dark_mode;
-                            let red_title=if dark {
-                                egui::Color32::from_rgb(255,105,105)
-                            } else {
-                                egui::Color32::from_rgb(185,28,28)
-                            };
-                            let mut frame=egui::Frame::group(ui.style());
-                            if highlight_red {
-                                frame=frame
-                                    .fill(if dark {
-                                        egui::Color32::from_rgba_unmultiplied(170,32,32,36)
-                                    } else {
-                                        egui::Color32::from_rgb(255,241,242)
-                                    })
-                                    .stroke(egui::Stroke::new(
-                                        1.5_f32,
+                            let highlight_kind = human["highlight"]
+                                .as_str()
+                                .or_else(|| item["highlight"].as_str());
+                            let dark = ui.visuals().dark_mode;
+                            let highlight_palette = |kind: Option<&str>| -> Option<(
+                                egui::Color32,
+                                egui::Color32,
+                                egui::Color32,
+                                egui::Color32,
+                            )> {
+                                match kind {
+                                    Some("red" | "danger" | "high") => Some((
                                         if dark {
-                                            egui::Color32::from_rgb(220,68,68)
+                                            egui::Color32::from_rgb(255, 105, 105)
                                         } else {
-                                            egui::Color32::from_rgb(205,42,42)
+                                            egui::Color32::from_rgb(185, 28, 28)
                                         },
-                                    ));
+                                        if dark {
+                                            egui::Color32::from_rgba_unmultiplied(170, 32, 32, 36)
+                                        } else {
+                                            egui::Color32::from_rgb(255, 241, 242)
+                                        },
+                                        if dark {
+                                            egui::Color32::from_rgb(220, 68, 68)
+                                        } else {
+                                            egui::Color32::from_rgb(205, 42, 42)
+                                        },
+                                        egui::Color32::from_rgb(198, 40, 40),
+                                    )),
+                                    Some("amber" | "yellow" | "warning" | "medium") => Some((
+                                        if dark {
+                                            egui::Color32::from_rgb(245, 185, 66)
+                                        } else {
+                                            egui::Color32::from_rgb(146, 84, 10)
+                                        },
+                                        if dark {
+                                            egui::Color32::from_rgba_unmultiplied(180, 120, 20, 34)
+                                        } else {
+                                            egui::Color32::from_rgb(255, 250, 235)
+                                        },
+                                        if dark {
+                                            egui::Color32::from_rgb(217, 148, 36)
+                                        } else {
+                                            egui::Color32::from_rgb(202, 138, 4)
+                                        },
+                                        egui::Color32::from_rgb(180, 105, 14),
+                                    )),
+                                    Some("green" | "ok" | "low") => Some((
+                                        if dark {
+                                            egui::Color32::from_rgb(96, 214, 142)
+                                        } else {
+                                            egui::Color32::from_rgb(21, 128, 61)
+                                        },
+                                        if dark {
+                                            egui::Color32::from_rgba_unmultiplied(24, 132, 74, 28)
+                                        } else {
+                                            egui::Color32::from_rgb(240, 253, 244)
+                                        },
+                                        if dark {
+                                            egui::Color32::from_rgb(52, 168, 102)
+                                        } else {
+                                            egui::Color32::from_rgb(34, 160, 88)
+                                        },
+                                        egui::Color32::from_rgb(22, 130, 68),
+                                    )),
+                                    _ => None,
+                                }
+                            };
+                            let card_palette = highlight_palette(highlight_kind);
+                            let mut frame = egui::Frame::group(ui.style());
+                            if let Some((_, fill, stroke, _)) = card_palette {
+                                frame = frame.fill(fill).stroke(egui::Stroke::new(1.5_f32, stroke));
                             }
                             frame.show(ui,|ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
+                                    let title_color = card_palette
+                                        .map(|(title, _, _, _)| title)
+                                        .unwrap_or_else(|| ui.visuals().hyperlink_color);
                                     ui.label(egui::RichText::new(format!("{}. {}",page["query_page"]["offset"].as_u64().unwrap_or(0)+page["offset"].as_u64().unwrap_or(0)+index as u64+1,
                                         human["title"].as_str().or_else(||item["label"].as_str()).unwrap_or("Analysis item")))
-                                        .strong().color(if highlight_red {red_title} else {ui.visuals().hyperlink_color}));
+                                        .strong().color(title_color));
                                     if let Some(badge)=human["badge"].as_str().filter(|b|!b.is_empty()) {
-                                        let badge_fill=if highlight_red {
-                                            egui::Color32::from_rgb(198,40,40)
-                                        } else {
-                                            ui.visuals().selection.bg_fill
-                                        };
+                                        let badge_fill = card_palette
+                                            .map(|(_, _, _, fill)| fill)
+                                            .unwrap_or_else(|| ui.visuals().selection.bg_fill);
                                         egui::Frame::new()
                                             .fill(badge_fill)
                                             .corner_radius(egui::CornerRadius::same(4))
@@ -218,13 +265,14 @@ impl ResultsWindow {
                                 ui.add_space(5.0);
                                 if let Some(facts)=human["observations"].as_array().or_else(||item["facts"].as_array()) {
                                     for fact in facts {
-                                        let fact_red=matches!(fact["highlight"].as_str(),Some("red"|"danger"));
+                                        let fact_color = highlight_palette(fact["highlight"].as_str())
+                                            .map(|(title, _, _, _)| title);
                                         ui.horizontal_wrapped(|ui| {
                                             let label_text=fact["label"].as_str().unwrap_or("");
                                             let value_text=fact["value"].as_str().unwrap_or("");
-                                            if fact_red {
-                                                ui.label(egui::RichText::new(label_text).strong().color(red_title));
-                                                ui.label(egui::RichText::new(value_text).strong().color(red_title));
+                                            if let Some(color) = fact_color {
+                                                ui.label(egui::RichText::new(label_text).strong().color(color));
+                                                ui.label(egui::RichText::new(value_text).strong().color(color));
                                             } else {
                                                 ui.strong(label_text);
                                                 ui.label(value_text);

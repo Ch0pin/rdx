@@ -349,7 +349,7 @@ pub(crate) fn source_page(
 /// Resource preview/decode rules and query-independent snapshots shared with GUI.
 pub(crate) fn source_resource(
     engine: &mut NativeEngine,
-    archive: &Archive,
+    scan: &mut ResourceScan<'_>,
     entry: &crate::apk::Entry,
     query: &CompiledQuery,
     cancel: &AtomicBool,
@@ -364,7 +364,7 @@ pub(crate) fn source_resource(
     let value = if let Some(value) = index.load(&key) {
         value
     } else {
-        let value = resource_document(engine, archive, entry)?
+        let value = resource_document(engine, scan, entry)?
             .map(|(document, definitions, note)| (Arc::new(document), Arc::new(definitions), note));
         if cancel.load(Ordering::Relaxed) {
             return Err("Search cancelled".into());
@@ -1114,41 +1114,95 @@ fn definition_candidates(
     Ok(candidates)
 }
 
+/// One reader per GUI scan or MCP page. Reopening ZipArchive for every XML
+/// file would repeatedly parse the entire central directory of a large APK.
+pub(crate) struct ResourceScan<'a> {
+    archive: &'a Archive,
+    reader: Option<crate::package_container::ResourceReader<'a>>,
+}
+
+impl<'a> ResourceScan<'a> {
+    pub(crate) fn new(archive: &'a Archive) -> Self {
+        Self {
+            archive,
+            reader: archive.resource_reader(),
+        }
+    }
+
+    fn preview(
+        &mut self,
+        engine: &mut NativeEngine,
+        entry: &crate::apk::Entry,
+    ) -> anyhow::Result<Preview> {
+        let xml = entry.path == "AndroidManifest.xml"
+            || (entry.path.starts_with("res/") && entry.path.ends_with(".xml"));
+        if !xml && entry.size > crate::apk::MAX_PREVIEW_BYTES {
+            anyhow::bail!(
+                "Resource text coverage incomplete: entry is {} bytes, exceeding the {}-byte archive preview limit",
+                entry.size,
+                crate::apk::MAX_PREVIEW_BYTES
+            );
+        }
+        let text = if let Some(reader) = &mut self.reader {
+            let limit = if xml {
+                crate::native_resources::MAX_XML_BYTES as u64
+            } else {
+                crate::apk::MAX_PREVIEW_BYTES
+            };
+            let bytes = reader.read_path(&entry.path, limit)?;
+            if !xml {
+                return crate::apk::preview_bytes(&entry.path, &bytes);
+            }
+            // Match NativeEngine::read_resource, including application attribute
+            // names. Reuse these bytes for the plain-text fallback as well.
+            match crate::native_resources::decode_with_attribute_resolver(&bytes, &|id| {
+                engine
+                    .resource_table()
+                    .entries
+                    .get(&id)
+                    .filter(|r| r.kind == "attr")
+                    .map(|r| r.name.as_str())
+            }) {
+                Ok((text, _)) => text,
+                Err(error) => {
+                    if entry.size <= crate::apk::MAX_PREVIEW_BYTES
+                        && let Ok(preview @ Preview::Text { .. }) =
+                            crate::apk::preview_bytes(&entry.path, &bytes)
+                    {
+                        return Ok(preview);
+                    }
+                    return Err(error);
+                }
+            }
+        } else if xml {
+            match engine.read_resource(&entry.path) {
+                Ok(text) => text,
+                Err(error) => match self.archive.preview(entry.index) {
+                    Ok(preview @ Preview::Text { .. }) => return Ok(preview),
+                    _ => return Err(error),
+                },
+            }
+        } else {
+            return self.archive.preview(entry.index);
+        };
+        Ok(Preview::Text {
+            text,
+            syntax: "xml".into(),
+            note: None,
+        })
+    }
+}
+
 /// Text preview of one archive entry as a search document; `None` for binary entries.
 fn resource_document(
     engine: &mut NativeEngine,
-    archive: &Archive,
+    scan: &mut ResourceScan<'_>,
     entry: &crate::apk::Entry,
 ) -> LoadedDocument {
-    let decoded_xml = entry.path == "AndroidManifest.xml"
-        || (entry.path.starts_with("res/") && entry.path.ends_with(".xml"));
-    let preview = if decoded_xml {
-        engine
-            .read_resource(&entry.path)
-            .map(|text| Preview::Text {
-                text,
-                syntax: "xml".into(),
-                note: None,
-            })
-            .or_else(|error| match archive.preview(entry.index) {
-                Ok(preview @ Preview::Text { .. }) => Ok(preview),
-                _ => Err(error),
-            })
-    } else if is_binary_path(&entry.path) {
-        Ok(Preview::Binary {
-            text: String::new(),
-            note: String::new(),
-        })
-    } else if entry.size > crate::apk::MAX_PREVIEW_BYTES {
-        Err(anyhow::anyhow!(
-            "Resource text coverage incomplete: entry is {} bytes, exceeding the {}-byte archive preview limit",
-            entry.size,
-            crate::apk::MAX_PREVIEW_BYTES
-        ))
-    } else {
-        archive.preview(entry.index)
-    };
-    preview
+    if is_binary_path(&entry.path) {
+        return Ok(None);
+    }
+    scan.preview(engine, entry)
         .and_then(|preview| match preview {
             Preview::Text { text, syntax, note } => Ok(Some((
                 SearchDocument {
@@ -1214,7 +1268,7 @@ pub fn hit_source(
                 .iter()
                 .find(|entry| entry.index == *index)
                 .ok_or_else(|| format!("{}: archive entry is unavailable", origin.name))?;
-            resource_document(engine, archive, entry)
+            resource_document(engine, &mut ResourceScan::new(archive), entry)
         }
     }?;
     let value = loaded
@@ -1415,6 +1469,7 @@ pub fn run_search_interactive(
         _ => Vec::new(),
     };
     let mut summary = class_summary.unwrap_or_default();
+    let mut resource_scan = archive.map(ResourceScan::new);
     summary.total = summary.scanned + selected.len() + entries.len();
     let mut last_progress = std::time::Instant::now();
     let mut prefetched = HashMap::new();
@@ -1545,7 +1600,11 @@ pub fn run_search_interactive(
                 }
             } else {
                 let entry = entries[index - selected.len()];
-                resource_document(engine, archive.expect("entry archive"), entry)
+                resource_document(
+                    engine,
+                    resource_scan.as_mut().expect("entry archive"),
+                    entry,
+                )
             };
             let loaded = loaded
                 .map(|entry| entry.map(|(doc, defs, note)| (Arc::new(doc), Arc::new(defs), note)));
@@ -1675,6 +1734,7 @@ fn is_binary_path(path: &str) -> bool {
     matches!(
         extension.as_str(),
         "dex"
+            | "hbc"
             | "so"
             | "arsc"
             | "png"
@@ -2204,6 +2264,44 @@ class Target {
             ]
         );
     }
+    #[test]
+    fn prepared_resource_scan_keeps_archive_checks_across_entries() {
+        use std::io::Write;
+        let file = tempfile::Builder::new().suffix(".apk").tempfile().unwrap();
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/navigation.apk");
+        std::fs::copy(path, file.path()).unwrap();
+        let mut zip = zip::ZipWriter::new_append(file.reopen().unwrap()).unwrap();
+        for (path, text) in [
+            ("res/xml/one.xml", "<root>one</root>"),
+            ("assets/example.txt", "two"),
+            ("assets/bundle.js.HBC", "binary"),
+            ("res/xml/last.xml", "<root>last</root>"),
+        ] {
+            zip.start_file(path, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let mut engine = NativeEngine::start().unwrap();
+        engine.open(file.path()).unwrap();
+        let archive = Archive::from_prepared(engine.prepared_container().unwrap());
+        let mut scan = ResourceScan::new(&archive);
+        let mut read = |name: &str| {
+            let entry = archive.entries.iter().find(|e| e.path == name).unwrap();
+            resource_document(&mut engine, &mut scan, entry)
+                .map(|doc| doc.map(|(doc, _, _)| doc.source))
+        };
+        assert_eq!(
+            read("res/xml/one.xml").unwrap().as_deref(),
+            Some("<root>one</root>")
+        );
+        assert_eq!(read("assets/example.txt").unwrap().as_deref(), Some("two"));
+        assert!(read("assets/bundle.js.HBC").unwrap().is_none());
+        file.as_file().set_len(0).unwrap();
+        assert!(read("res/xml/last.xml").unwrap_err().contains("changed"));
+    }
+
     #[test]
     fn limited_scan_spans_classes_and_resources_and_resumes_in_order() {
         let path =

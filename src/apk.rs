@@ -51,6 +51,13 @@ pub enum Preview {
 }
 
 impl Archive {
+    /// Keep a single ZIP directory open for one scan of a prepared package.
+    pub(crate) fn resource_reader(&self) -> Option<crate::package_container::ResourceReader<'_>> {
+        self.prepared
+            .as_ref()
+            .map(|source| source.resource_reader())
+    }
+
     /// Share the exact source set selected by the native engine.
     pub fn from_prepared(source: std::sync::Arc<PackageContainer>) -> Self {
         let entries = source
@@ -217,7 +224,7 @@ impl Archive {
     }
 }
 
-fn preview_bytes(path: &str, bytes: &[u8]) -> Result<Preview> {
+pub(crate) fn preview_bytes(path: &str, bytes: &[u8]) -> Result<Preview> {
     let ext = Path::new(path)
         .extension()
         .and_then(|x| x.to_str())

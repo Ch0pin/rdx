@@ -112,12 +112,64 @@ pub fn result_header(ui: &egui::Ui, rect: egui::Rect) {
         .rect_filled(rect, 4.0, ui.visuals().faint_bg_color);
 }
 
-/// Flat grouping around toolbar actions; no state or extra repaint work.
+/// Subtle recessed grouping around toolbar actions.
 pub fn action_group(ui: &egui::Ui) -> egui::Frame {
+    let dark = ui.visuals().dark_mode;
     egui::Frame::new()
         .fill(ui.visuals().faint_bg_color)
+        .stroke(egui::Stroke::new(
+            1.0,
+            if dark {
+                Color32::from_rgb(56, 66, 82)
+            } else {
+                Color32::from_rgb(212, 220, 232)
+            },
+        ))
         .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(4, 2))
+}
+
+/// High-contrast theme-aware colors `(fill, border, text)` for compact count/stat pills.
+pub fn pill_colors(ui: &egui::Ui) -> (Color32, Color32, Color32) {
+    if ui.visuals().dark_mode {
+        (
+            Color32::from_rgb(36, 44, 56),
+            Color32::from_rgb(58, 69, 86),
+            Color32::from_rgb(192, 204, 224),
+        )
+    } else {
+        (
+            Color32::from_rgb(232, 238, 247),
+            Color32::from_rgb(208, 218, 232),
+            Color32::from_rgb(72, 86, 108),
+        )
+    }
+}
+
+/// Paint a soft 3-step fading shadow directly beneath a horizontal edge (e.g. top toolbar).
+pub fn paint_bottom_shadow(painter: &egui::Painter, x_range: egui::Rangef, y: f32, dark: bool) {
+    let alphas: [u8; 3] = if dark { [48, 24, 9] } else { [18, 9, 4] };
+    for (idx, alpha) in alphas.into_iter().enumerate() {
+        let offset = idx as f32 + 0.5;
+        painter.hline(
+            x_range,
+            y + offset,
+            Stroke::new(1.0, Color32::from_black_alpha(alpha)),
+        );
+    }
+}
+
+/// Paint a soft 3-step fading shadow directly to the right of a vertical edge (e.g. left sidebar).
+pub fn paint_right_shadow(painter: &egui::Painter, x: f32, y_range: egui::Rangef, dark: bool) {
+    let alphas: [u8; 3] = if dark { [44, 22, 8] } else { [16, 8, 3] };
+    for (idx, alpha) in alphas.into_iter().enumerate() {
+        let offset = idx as f32 + 0.5;
+        painter.vline(
+            x + offset,
+            y_range,
+            Stroke::new(1.0, Color32::from_black_alpha(alpha)),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -161,6 +213,17 @@ mod tests {
                     v.widgets.hovered.bg_fill
                 ) >= 4.5
             );
+            let ctx = egui::Context::default();
+            ctx.set_style(style);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (pill_fill, _pill_border, pill_text) = pill_colors(ui);
+                    assert!(
+                        contrast(pill_text, pill_fill) >= 4.5,
+                        "pill text contrast too low"
+                    );
+                });
+            });
         }
     }
 

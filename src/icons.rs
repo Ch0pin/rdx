@@ -26,307 +26,1057 @@ pub enum Icon {
     Copy,
     Tip,
     Memory,
+    ThemeLight,
+    ThemeDark,
 }
 
-/// A compact, font-independent icon drawn in a shared 24-unit coordinate space.
-pub fn paint(ui: &egui::Ui, rect: Rect, icon: Icon) {
-    let painter = ui.painter();
-    let scale = rect.width().min(rect.height()) / 24.0;
-    let origin = rect.center() - Vec2::splat(12.0 * scale);
-    let point = |x: f32, y: f32| origin + Vec2::new(x, y) * scale;
-    let accent = match icon {
-        Icon::Classes | Icon::Code => (91, 153, 220),
-        Icon::Dex => (111, 190, 84),
-        Icon::Assets | Icon::Image => (61, 173, 150),
-        Icon::Resources | Icon::Folder | Icon::Open => (201, 157, 72),
-        Icon::Manifest | Icon::Signature => (104, 166, 109),
-        Icon::Libraries | Icon::Plugin => (165, 133, 209),
-        _ => (135, 150, 169),
-    };
-    let tint = if !ui.is_enabled() {
-        ui.visuals().weak_text_color().gamma_multiply(0.45)
-    } else if matches!(
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    (f32::from(a) + (f32::from(b) - f32::from(a)) * t.clamp(0.0, 1.0)).round() as u8
+}
+
+fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        lerp_u8(a.r(), b.r(), t),
+        lerp_u8(a.g(), b.g(), t),
+        lerp_u8(a.b(), b.b(), t),
+        lerp_u8(a.a(), b.a(), t),
+    )
+}
+
+fn lighten(c: Color32, amount: f32) -> Color32 {
+    mix_color(c, Color32::WHITE, amount)
+}
+
+fn darken(c: Color32, amount: f32) -> Color32 {
+    mix_color(c, Color32::BLACK, amount)
+}
+
+fn with_alpha(c: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+}
+
+fn is_steel_toolbar(icon: Icon) -> bool {
+    matches!(
         icon,
-        Icon::Search
-            | Icon::Open
+        Icon::Open
             | Icon::Reload
             | Icon::Back
             | Icon::Forward
             | Icon::Plugin
+            | Icon::Search
             | Icon::Copy
             | Icon::Settings
-            | Icon::Pin
-            | Icon::Bookmark
-    ) {
-        ui.visuals().text_color()
-    } else if ui.visuals().dark_mode {
-        Color32::from_rgb(accent.0, accent.1, accent.2)
-    } else {
-        Color32::from_rgb(
-            (f32::from(accent.0) * 0.72) as u8,
-            (f32::from(accent.1) * 0.72) as u8,
-            (f32::from(accent.2) * 0.72) as u8,
-        )
-    };
-    let stroke = Stroke::new((1.65 * scale).max(1.0), tint);
-    let line = |a: (f32, f32), b: (f32, f32)| {
-        painter.line_segment([point(a.0, a.1), point(b.0, b.1)], stroke);
-    };
-    let path = |coords: &[(f32, f32)], closed: bool, filled: bool| {
-        let points: Vec<Pos2> = coords.iter().map(|&(x, y)| point(x, y)).collect();
-        if filled {
-            painter.add(Shape::convex_polygon(
-                points,
-                tint.gamma_multiply(0.12),
-                stroke,
-            ));
-        } else if closed {
-            painter.add(Shape::closed_line(points, stroke));
+            | Icon::File
+    )
+}
+
+fn base_palette(icon: Icon, dark: bool) -> Color32 {
+    if is_steel_toolbar(icon) {
+        // Polished cool steel-slate (brighter metallic contrast, not flat mud gray).
+        return if dark {
+            Color32::from_rgb(162, 178, 198)
         } else {
-            painter.add(Shape::line(points, stroke));
+            Color32::from_rgb(104, 120, 144)
+        };
+    }
+    // Tasteful muted accents for project tree items & small status/tab badges.
+    let rgb = match icon {
+        Icon::Classes | Icon::Code => (91, 153, 220),
+        Icon::Dex => (108, 188, 86),
+        Icon::Assets | Icon::Image => (61, 173, 150),
+        Icon::Resources | Icon::Folder | Icon::Package => (202, 158, 76),
+        Icon::Manifest | Icon::Signature => (100, 168, 110),
+        Icon::Libraries => (162, 130, 206),
+        Icon::Pin => (210, 102, 102),
+        Icon::Bookmark => (218, 156, 74),
+        Icon::Tip => (232, 188, 72),
+        Icon::Memory => (84, 168, 116),
+        Icon::ThemeLight => (240, 192, 68),
+        Icon::ThemeDark => (138, 166, 214),
+        _ => (135, 150, 169),
+    };
+    let raw = Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+    if dark { raw } else { darken(raw, 0.14) }
+}
+
+/// A compact, font-independent 3D vector icon drawn in a shared 24-unit coordinate space
+/// with extruded thickness, two-stage cast shadows, bevel lighting, and specular highlights.
+pub fn paint(ui: &egui::Ui, rect: Rect, icon: Icon) {
+    let painter = ui.painter();
+    let dark = ui.visuals().dark_mode;
+    let enabled = ui.is_enabled();
+    // Slight inset + upper-left bias reserves room for deeper bottom-right 3D extrusion & shadow.
+    let scale = rect.width().min(rect.height()) / 25.5;
+    let origin = rect.center() - Vec2::new(12.55, 12.75) * scale;
+    let point = |x: f32, y: f32| origin + Vec2::new(x, y) * scale;
+
+    // 3D depth vectors: solid extruded side wall -> crisp contact shadow -> soft ambient bloom.
+    let extrude_off = Vec2::new(0.65, 1.15) * scale;
+    let shadow_near = Vec2::new(1.35, 2.05) * scale;
+    let shadow_far = Vec2::new(2.15, 3.05) * scale;
+
+    let base_raw = base_palette(icon, dark);
+    let tint = if enabled {
+        base_raw
+    } else {
+        let muted = ui.visuals().weak_text_color();
+        mix_color(muted, base_raw, 0.15).gamma_multiply(0.45)
+    };
+
+    let shadow_near_col = if enabled {
+        Color32::from_black_alpha(if dark { 155 } else { 96 })
+    } else {
+        Color32::from_black_alpha(26)
+    };
+    let shadow_far_col = if enabled {
+        Color32::from_black_alpha(if dark { 78 } else { 44 })
+    } else {
+        Color32::from_black_alpha(12)
+    };
+    let spec_color = if enabled {
+        Color32::from_white_alpha(if dark { 168 } else { 195 })
+    } else {
+        Color32::from_white_alpha(30)
+    };
+    let rim_width = (1.1 * scale).max(0.85);
+    let bold_width = (1.85 * scale).max(1.1);
+    let rim_color = |c: Color32| darken(c, if dark { 0.50 } else { 0.42 });
+    let extrude_color = |c: Color32| darken(c, if dark { 0.46 } else { 0.38 });
+
+    let pts =
+        |coords: &[(f32, f32)]| -> Vec<Pos2> { coords.iter().map(|&(x, y)| point(x, y)).collect() };
+    let pts_off = |coords: &[(f32, f32)], off: Vec2| -> Vec<Pos2> {
+        coords.iter().map(|&(x, y)| point(x, y) + off).collect()
+    };
+
+    // Two-stage soft cast drop shadow + optional solid 3D extruded underside wall.
+    let poly_depth = |coords: &[(f32, f32)], wall_color: Option<Color32>| {
+        painter.add(Shape::convex_polygon(
+            pts_off(coords, shadow_far),
+            shadow_far_col,
+            Stroke::NONE,
+        ));
+        painter.add(Shape::convex_polygon(
+            pts_off(coords, shadow_near),
+            shadow_near_col,
+            Stroke::NONE,
+        ));
+        if let Some(wall) = wall_color {
+            painter.add(Shape::convex_polygon(
+                pts_off(coords, extrude_off),
+                wall,
+                Stroke::NONE,
+            ));
         }
     };
-    let box_at = |x: f32, y: f32, w: f32, h: f32| {
-        let r = Rect::from_min_size(point(x, y), Vec2::new(w, h) * scale);
-        painter.rect_filled(r, 2.0 * scale, tint.gamma_multiply(0.10));
-        painter.rect_stroke(r, 2.0 * scale, stroke, egui::StrokeKind::Inside);
+
+    let poly_fill = |coords: &[(f32, f32)], fill: Color32, stroke: Stroke| {
+        painter.add(Shape::convex_polygon(pts(coords), fill, stroke));
     };
-    let document = || {
-        path(
-            &[(5., 3.), (14., 3.), (19., 8.), (19., 21.), (5., 21.)],
-            true,
-            false,
+
+    // Chunky 3D extruded rounded block with dual cast shadow, visible thickness wall,
+    // 3-step vertical sheen, bright upper bevel, and crisp darkened rim.
+    let box_3d = |x: f32, y: f32, w: f32, h: f32, rounding: f32, color: Color32| {
+        let r = Rect::from_min_size(point(x, y), Vec2::new(w, h) * scale);
+        let rad = rounding * scale;
+        painter.rect_filled(r.translate(shadow_far), rad + 0.6 * scale, shadow_far_col);
+        painter.rect_filled(r.translate(shadow_near), rad, shadow_near_col);
+        painter.rect_filled(r.translate(extrude_off), rad, extrude_color(color));
+        painter.rect_filled(r, rad, darken(color, 0.24));
+        let mid_rect =
+            Rect::from_min_size(r.min, Vec2::new(r.width(), (r.height() * 0.72).max(1.0)));
+        painter.rect_filled(mid_rect, rad, color);
+        let top_rect =
+            Rect::from_min_size(r.min, Vec2::new(r.width(), (r.height() * 0.42).max(1.0)));
+        painter.rect_filled(top_rect, rad, lighten(color, 0.24));
+        let hi_y = r.top() + (1.0 * scale).max(0.75);
+        let inset = (rad * 0.55).max(1.0 * scale);
+        if r.width() > inset * 2.0 + 1.0 {
+            painter.line_segment(
+                [
+                    Pos2::new(r.left() + inset, hi_y),
+                    Pos2::new(r.right() - inset, hi_y),
+                ],
+                Stroke::new((1.05 * scale).max(0.75), spec_color),
+            );
+        }
+        if r.height() > inset * 2.0 + 2.0 {
+            let hi_x = r.left() + (0.95 * scale).max(0.7);
+            painter.line_segment(
+                [
+                    Pos2::new(hi_x, r.top() + inset),
+                    Pos2::new(hi_x, r.bottom() - inset),
+                ],
+                Stroke::new((0.8 * scale).max(0.55), with_alpha(spec_color, 110)),
+            );
+        }
+        painter.rect_stroke(
+            r,
+            rad,
+            Stroke::new(rim_width, rim_color(color)),
+            egui::StrokeKind::Inside,
         );
-        path(&[(14., 3.), (14., 8.), (19., 8.)], false, false);
+    };
+
+    // Deeply shaded 3D sphere with dual cast shadow, terminator core & specular glint.
+    let sphere_3d = |cx: f32, cy: f32, radius: f32, color: Color32| {
+        let c = point(cx, cy);
+        let r = radius * scale;
+        painter.circle_filled(c + shadow_far * 0.85, r * 1.04, shadow_far_col);
+        painter.circle_filled(c + shadow_near * 0.85, r, shadow_near_col);
+        painter.circle_filled(c, r, darken(color, 0.30));
+        painter.circle_filled(
+            c - Vec2::new(r * 0.14, r * 0.16),
+            r * 0.82,
+            lighten(color, 0.06),
+        );
+        painter.circle_filled(
+            c - Vec2::new(r * 0.24, r * 0.26),
+            r * 0.52,
+            lighten(color, 0.28),
+        );
+        painter.circle_filled(
+            c - Vec2::new(r * 0.34, r * 0.36),
+            (r * 0.24).max(0.8),
+            spec_color,
+        );
+        painter.circle_stroke(c, r, Stroke::new(rim_width, rim_color(color)));
+    };
+
+    // Chunky 3D extruded stroke with dual drop shadow, dark underside thickness, lit body & top glint.
+    let stroke_3d = |coords: &[(f32, f32)], width: f32, color: Color32| {
+        let w = (width * scale).max(1.2);
+        painter.add(Shape::line(
+            pts_off(coords, shadow_far * 0.78),
+            Stroke::new(w * 1.12, shadow_far_col),
+        ));
+        painter.add(Shape::line(
+            pts_off(coords, shadow_near * 0.78),
+            Stroke::new(w * 1.02, shadow_near_col),
+        ));
+        painter.add(Shape::line(
+            pts_off(coords, extrude_off * 0.78),
+            Stroke::new(w, extrude_color(color)),
+        ));
+        painter.add(Shape::line(
+            pts(coords),
+            Stroke::new(w, lighten(color, 0.08)),
+        ));
+        painter.add(Shape::line(
+            pts_off(coords, Vec2::new(-0.3, -0.5) * scale),
+            Stroke::new((w * 0.36).max(0.65), spec_color),
+        ));
+    };
+
+    // 3D lifted paper sheet with deep cast shadow, page edge thickness, gradient & folded corner.
+    let document_3d = |paper_tint: Color32, fold_tint: Color32| {
+        let body = [
+            (4.6, 2.2),
+            (13.8, 2.2),
+            (19.4, 7.8),
+            (19.4, 21.0),
+            (4.6, 21.0),
+        ];
+        poly_depth(&body, Some(darken(paper_tint, 0.34)));
+        poly_fill(&body, darken(paper_tint, 0.14), Stroke::NONE);
+        poly_fill(
+            &[
+                (4.6, 2.2),
+                (13.8, 2.2),
+                (19.4, 7.8),
+                (19.4, 14.5),
+                (4.6, 14.5),
+            ],
+            paper_tint,
+            Stroke::NONE,
+        );
+        poly_fill(
+            &[
+                (4.6, 2.2),
+                (13.8, 2.2),
+                (18.2, 6.6),
+                (18.2, 8.6),
+                (4.6, 8.6),
+            ],
+            lighten(paper_tint, 0.16),
+            Stroke::NONE,
+        );
+        poly_fill(
+            &[(13.8, 7.8), (19.4, 7.8), (19.4, 11.0), (14.6, 9.8)],
+            Color32::from_black_alpha(if dark { 115 } else { 72 }),
+            Stroke::NONE,
+        );
+        let flap = [(13.8, 2.2), (19.4, 7.8), (13.8, 7.8)];
+        poly_fill(
+            &flap,
+            lighten(fold_tint, 0.22),
+            Stroke::new(rim_width * 0.85, rim_color(fold_tint)),
+        );
+        painter.add(Shape::closed_line(
+            pts(&body),
+            Stroke::new(rim_width, rim_color(fold_tint)),
+        ));
+        painter.line_segment(
+            [point(5.8, 3.3), point(13.0, 3.3)],
+            Stroke::new((0.95 * scale).max(0.65), spec_color),
+        );
+    };
+
+    let paper_color = if enabled {
+        if dark {
+            Color32::from_rgb(218, 226, 238)
+        } else {
+            Color32::from_rgb(244, 247, 252)
+        }
+    } else {
+        tint
     };
 
     match icon {
         Icon::Tip => {
-            painter.circle_stroke(point(12., 9.), 6.0 * scale, stroke);
-            line((8., 14.), (9., 18.));
-            line((16., 14.), (15., 18.));
-            line((9., 18.), (15., 18.));
-            line((10., 21.), (14., 21.));
+            if enabled {
+                painter.circle_filled(point(11.8, 8.8), 7.8 * scale, with_alpha(tint, 34));
+            }
+            sphere_3d(11.8, 8.8, 5.8, tint);
+            let metal = if enabled {
+                Color32::from_rgb(154, 168, 184)
+            } else {
+                tint
+            };
+            box_3d(8.4, 14.0, 6.8, 3.8, 1.1, metal);
+            box_3d(9.4, 18.0, 4.8, 2.3, 1.0, darken(metal, 0.16));
+            painter.line_segment(
+                [point(9.2, 15.8), point(14.4, 15.8)],
+                Stroke::new((0.95 * scale).max(0.7), rim_color(metal)),
+            );
         }
         Icon::Memory => {
-            box_at(2.5, 6.5, 19., 9.5);
-            box_at(5.5, 9., 4.5, 4.5);
-            box_at(14., 9., 4.5, 4.5);
-            for x in [6., 10., 14., 18.] {
-                line((x, 16.), (x, 19.5));
+            let pin_col = if enabled {
+                Color32::from_rgb(218, 178, 76)
+            } else {
+                tint
+            };
+            for x in [4.8, 8.4, 12.0, 15.6, 18.2] {
+                let pin_r = Rect::from_min_size(point(x - 0.8, 15.6), Vec2::new(1.7, 3.9) * scale);
+                painter.rect_filled(
+                    pin_r.translate(shadow_near * 0.7),
+                    0.5 * scale,
+                    shadow_near_col,
+                );
+                painter.rect_filled(pin_r, 0.5 * scale, pin_col);
+                painter.rect_stroke(
+                    pin_r,
+                    0.5 * scale,
+                    Stroke::new(0.75 * scale, rim_color(pin_col)),
+                    egui::StrokeKind::Inside,
+                );
             }
+            box_3d(2.0, 5.4, 19.6, 10.6, 2.0, tint);
+            let chip = if enabled {
+                Color32::from_rgb(56, 66, 80)
+            } else {
+                darken(tint, 0.24)
+            };
+            box_3d(4.6, 7.8, 5.4, 5.6, 1.0, chip);
+            box_3d(13.6, 7.8, 5.4, 5.6, 1.0, chip);
         }
-        Icon::Open | Icon::Folder => {
-            path(
-                &[
-                    (3., 19.),
-                    (3., 6.),
-                    (9., 6.),
-                    (11., 8.),
-                    (20., 8.),
-                    (20., 11.),
-                ],
-                false,
-                false,
+        Icon::Open => {
+            // Brushed metallic slate-gray 3D open folder.
+            let back = [
+                (2.2, 18.6),
+                (2.2, 4.8),
+                (9.0, 4.8),
+                (11.0, 7.2),
+                (19.8, 7.2),
+                (19.8, 18.6),
+            ];
+            poly_depth(&back, Some(extrude_color(tint)));
+            poly_fill(
+                &back,
+                darken(tint, 0.24),
+                Stroke::new(rim_width, rim_color(tint)),
             );
-            path(&[(3., 19.), (6., 11.), (22., 11.), (19., 19.)], true, true);
+            box_3d(5.2, 8.0, 12.6, 6.4, 1.0, paper_color);
+            let flap = [(2.2, 18.8), (5.2, 11.0), (21.6, 11.0), (18.6, 18.8)];
+            poly_depth(&flap, Some(extrude_color(tint)));
+            poly_fill(&flap, darken(tint, 0.14), Stroke::NONE);
+            poly_fill(
+                &[(3.7, 14.9), (5.2, 11.0), (21.6, 11.0), (20.1, 14.9)],
+                lighten(tint, 0.24),
+                Stroke::NONE,
+            );
+            painter.line_segment(
+                [point(5.9, 11.9), point(20.4, 11.9)],
+                Stroke::new((1.05 * scale).max(0.75), spec_color),
+            );
+            painter.add(Shape::closed_line(
+                pts(&flap),
+                Stroke::new(rim_width, rim_color(tint)),
+            ));
+        }
+        Icon::Folder => {
+            let back = [
+                (2.2, 18.6),
+                (2.2, 4.8),
+                (9.2, 4.8),
+                (11.2, 7.2),
+                (20.2, 7.2),
+                (20.2, 18.6),
+            ];
+            poly_depth(&back, Some(extrude_color(tint)));
+            poly_fill(
+                &back,
+                darken(tint, 0.26),
+                Stroke::new(rim_width, rim_color(tint)),
+            );
+            box_3d(2.2, 8.4, 18.8, 10.6, 2.0, tint);
         }
         Icon::Reload => {
-            let points = (0..=24)
+            let arc: Vec<Pos2> = (0..=26)
                 .map(|i| {
-                    let angle = 0.6 + i as f32 / 24.0 * 4.85;
-                    point(12.0 + angle.cos() * 7.5, 12.0 + angle.sin() * 7.5)
+                    let angle = 0.55 + i as f32 / 26.0 * 4.85;
+                    point(11.8 + angle.cos() * 7.1, 11.8 + angle.sin() * 7.1)
                 })
                 .collect();
-            painter.add(Shape::line(points, stroke));
-            path(&[(15., 3.), (18., 7.), (13., 8.)], false, false);
+            let arc_far: Vec<Pos2> = arc.iter().map(|&p| p + shadow_far * 0.72).collect();
+            let arc_near: Vec<Pos2> = arc.iter().map(|&p| p + shadow_near * 0.72).collect();
+            let arc_ext: Vec<Pos2> = arc.iter().map(|&p| p + extrude_off * 0.72).collect();
+            let arc_hi: Vec<Pos2> = arc
+                .iter()
+                .map(|&p| p - Vec2::new(0.3, 0.55) * scale)
+                .collect();
+            painter.add(Shape::line(
+                arc_far,
+                Stroke::new((3.4 * scale).max(1.9), shadow_far_col),
+            ));
+            painter.add(Shape::line(
+                arc_near,
+                Stroke::new((3.0 * scale).max(1.7), shadow_near_col),
+            ));
+            painter.add(Shape::line(
+                arc_ext,
+                Stroke::new((3.0 * scale).max(1.7), extrude_color(tint)),
+            ));
+            painter.add(Shape::line(
+                arc.clone(),
+                Stroke::new((3.0 * scale).max(1.7), rim_color(tint)),
+            ));
+            painter.add(Shape::line(
+                arc,
+                Stroke::new((2.0 * scale).max(1.1), lighten(tint, 0.18)),
+            ));
+            painter.add(Shape::line(
+                arc_hi,
+                Stroke::new((0.8 * scale).max(0.55), spec_color),
+            ));
+            let head = [(14.2, 2.4), (20.2, 7.4), (13.4, 8.6)];
+            poly_depth(&head, Some(extrude_color(tint)));
+            poly_fill(
+                &head,
+                lighten(tint, 0.22),
+                Stroke::new(rim_width, rim_color(tint)),
+            );
         }
         Icon::Back => {
-            path(&[(10., 5.), (3., 12.), (10., 19.)], false, false);
-            line((3., 12.), (21., 12.));
+            let head = [(2.4, 11.8), (11.0, 4.4), (11.0, 19.2)];
+            let shaft = [(10.0, 9.0), (20.8, 9.0), (20.8, 14.6), (10.0, 14.6)];
+            poly_depth(&head, Some(extrude_color(tint)));
+            poly_depth(&shaft, Some(extrude_color(tint)));
+            poly_fill(&shaft, darken(tint, 0.20), Stroke::NONE);
+            poly_fill(
+                &[(10.0, 9.0), (20.8, 9.0), (20.8, 11.8), (10.0, 11.8)],
+                lighten(tint, 0.24),
+                Stroke::NONE,
+            );
+            poly_fill(&head, darken(tint, 0.18), Stroke::NONE);
+            poly_fill(
+                &[(2.4, 11.8), (11.0, 4.4), (11.0, 11.8)],
+                lighten(tint, 0.28),
+                Stroke::NONE,
+            );
+            let outline = [
+                (2.4, 11.8),
+                (11.0, 4.4),
+                (11.0, 9.0),
+                (20.8, 9.0),
+                (20.8, 14.6),
+                (11.0, 14.6),
+                (11.0, 19.2),
+            ];
+            painter.add(Shape::closed_line(
+                pts(&outline),
+                Stroke::new(rim_width, rim_color(tint)),
+            ));
+            painter.line_segment(
+                [point(11.2, 9.9), point(19.8, 9.9)],
+                Stroke::new((0.95 * scale).max(0.65), spec_color),
+            );
         }
         Icon::Forward => {
-            path(&[(14., 5.), (21., 12.), (14., 19.)], false, false);
-            line((3., 12.), (21., 12.));
+            let head = [(21.0, 11.8), (12.4, 4.4), (12.4, 19.2)];
+            let shaft = [(2.6, 9.0), (13.4, 9.0), (13.4, 14.6), (2.6, 14.6)];
+            poly_depth(&head, Some(extrude_color(tint)));
+            poly_depth(&shaft, Some(extrude_color(tint)));
+            poly_fill(&shaft, darken(tint, 0.20), Stroke::NONE);
+            poly_fill(
+                &[(2.6, 9.0), (13.4, 9.0), (13.4, 11.8), (2.6, 11.8)],
+                lighten(tint, 0.24),
+                Stroke::NONE,
+            );
+            poly_fill(&head, darken(tint, 0.18), Stroke::NONE);
+            poly_fill(
+                &[(21.0, 11.8), (12.4, 4.4), (12.4, 11.8)],
+                lighten(tint, 0.28),
+                Stroke::NONE,
+            );
+            let outline = [
+                (21.0, 11.8),
+                (12.4, 4.4),
+                (12.4, 9.0),
+                (2.6, 9.0),
+                (2.6, 14.6),
+                (12.4, 14.6),
+                (12.4, 19.2),
+            ];
+            painter.add(Shape::closed_line(
+                pts(&outline),
+                Stroke::new(rim_width, rim_color(tint)),
+            ));
+            painter.line_segment(
+                [point(3.6, 9.9), point(12.2, 9.9)],
+                Stroke::new((0.95 * scale).max(0.65), spec_color),
+            );
         }
         Icon::Pin => {
-            path(
-                &[
-                    (8., 3.),
-                    (16., 3.),
-                    (15., 11.),
-                    (19., 15.),
-                    (5., 15.),
-                    (9., 11.),
-                    (8., 3.),
-                ],
-                true,
-                false,
+            let steel = if enabled {
+                Color32::from_rgb(164, 178, 196)
+            } else {
+                tint
+            };
+            stroke_3d(&[(11.8, 14.8), (11.8, 21.6)], 2.0, steel);
+            let collar = [(5.0, 15.0), (8.6, 11.0), (15.0, 11.0), (18.6, 15.0)];
+            poly_depth(&collar, Some(extrude_color(tint)));
+            poly_fill(
+                &collar,
+                darken(tint, 0.14),
+                Stroke::new(rim_width, rim_color(tint)),
             );
-            line((12., 15.), (12., 22.));
+            poly_fill(
+                &[(5.6, 14.8), (8.8, 11.2), (11.8, 11.2), (11.3, 14.8)],
+                lighten(tint, 0.24),
+                Stroke::NONE,
+            );
+            box_3d(8.0, 4.0, 7.6, 7.2, 1.0, tint);
+            box_3d(6.6, 2.2, 10.4, 3.0, 1.4, lighten(tint, 0.14));
         }
         Icon::Bookmark => {
-            path(
-                &[
-                    (6., 3.),
-                    (18., 3.),
-                    (18., 21.),
-                    (12., 16.),
-                    (6., 21.),
-                    (6., 3.),
-                ],
-                true,
-                false,
+            let left_half = [(5.6, 2.4), (11.8, 2.4), (11.8, 15.8), (5.6, 21.0)];
+            let right_half = [(11.8, 2.4), (18.0, 2.4), (18.0, 21.0), (11.8, 15.8)];
+            poly_depth(&left_half, Some(extrude_color(tint)));
+            poly_depth(&right_half, Some(extrude_color(tint)));
+            poly_fill(&left_half, lighten(tint, 0.20), Stroke::NONE);
+            poly_fill(&right_half, darken(tint, 0.20), Stroke::NONE);
+            painter.line_segment(
+                [point(7.0, 3.6), point(16.6, 3.6)],
+                Stroke::new((1.05 * scale).max(0.75), spec_color),
             );
+            let outline = [
+                (5.6, 2.4),
+                (18.0, 2.4),
+                (18.0, 21.0),
+                (11.8, 15.8),
+                (5.6, 21.0),
+            ];
+            painter.add(Shape::closed_line(
+                pts(&outline),
+                Stroke::new(rim_width, rim_color(tint)),
+            ));
         }
         Icon::Settings => {
-            for (y, x) in [(6., 8.), (12., 16.), (18., 10.)] {
-                line((3., y), (x - 2., y));
-                line((x + 2., y), (21., y));
-                painter.circle_stroke(point(x, y), 2.3 * scale, stroke);
+            let track_color = darken(tint, 0.36);
+            let track_hi = lighten(tint, 0.22);
+            for (y, x, shade) in [
+                (5.6, 8.0, lighten(tint, 0.14)),
+                (11.8, 15.8, tint),
+                (18.0, 10.0, lighten(tint, 0.08)),
+            ] {
+                let bar = Rect::from_min_size(point(2.2, y - 1.05), Vec2::new(19.0, 2.1) * scale);
+                painter.rect_filled(
+                    bar.translate(Vec2::new(0.0, 0.7) * scale),
+                    1.0 * scale,
+                    with_alpha(track_hi, 90),
+                );
+                painter.rect_filled(bar, 1.0 * scale, track_color);
+                sphere_3d(x, y, 2.75, shade);
             }
         }
         Icon::Classes => {
-            box_at(3., 3., 13., 14.);
-            path(
-                &[(19., 7.), (21., 7.), (21., 21.), (8., 21.), (8., 20.)],
-                false,
-                false,
-            );
-            path(
-                &[(12., 7.), (8., 7.), (6., 10.), (8., 13.), (12., 13.)],
-                false,
-                false,
-            );
+            box_3d(7.0, 5.4, 13.8, 15.2, 2.2, darken(tint, 0.24));
+            box_3d(2.6, 2.2, 14.2, 15.4, 2.2, tint);
+            let c_pts = [
+                (12.2, 6.6),
+                (8.2, 6.6),
+                (6.4, 9.8),
+                (8.2, 13.0),
+                (12.2, 13.0),
+            ];
+            painter.add(Shape::line(
+                pts_off(&c_pts, Vec2::new(0.7, 1.1) * scale),
+                Stroke::new(bold_width, shadow_near_col),
+            ));
+            painter.add(Shape::line(
+                pts(&c_pts),
+                Stroke::new(
+                    bold_width,
+                    if enabled {
+                        Color32::WHITE
+                    } else {
+                        lighten(tint, 0.35)
+                    },
+                ),
+            ));
         }
         Icon::Package => {
-            path(
-                &[
-                    (12., 3.),
-                    (21., 8.),
-                    (21., 17.),
-                    (12., 22.),
-                    (3., 17.),
-                    (3., 8.),
-                ],
-                true,
-                true,
+            let full = [
+                (11.8, 2.2),
+                (21.0, 7.4),
+                (21.0, 16.8),
+                (11.8, 21.8),
+                (2.6, 16.8),
+                (2.6, 7.4),
+            ];
+            poly_depth(&full, None);
+            let top_face = [(11.8, 2.2), (21.0, 7.4), (11.8, 12.4), (2.6, 7.4)];
+            let left_face = [(2.6, 7.4), (11.8, 12.4), (11.8, 21.8), (2.6, 16.8)];
+            let right_face = [(11.8, 12.4), (21.0, 7.4), (21.0, 16.8), (11.8, 21.8)];
+            poly_fill(&top_face, lighten(tint, 0.36), Stroke::NONE);
+            poly_fill(&left_face, tint, Stroke::NONE);
+            poly_fill(&right_face, darken(tint, 0.34), Stroke::NONE);
+            let tape = [(6.9, 4.9), (9.1, 3.7), (18.2, 8.9), (16.0, 10.1)];
+            poly_fill(
+                &tape,
+                lighten(tint, 0.54),
+                Stroke::new(rim_width * 0.65, rim_color(tint)),
             );
-            path(&[(3., 8.), (12., 13.), (21., 8.)], false, false);
-            line((12., 13.), (12., 22.));
-            line((7.5, 5.5), (16.5, 10.5));
+            painter.line_segment(
+                [point(3.4, 7.6), point(11.8, 12.2)],
+                Stroke::new((1.0 * scale).max(0.7), spec_color),
+            );
+            painter.line_segment(
+                [point(11.8, 12.2), point(20.2, 7.6)],
+                Stroke::new((1.0 * scale).max(0.7), spec_color),
+            );
+            painter.line_segment(
+                [point(11.8, 12.4), point(11.8, 21.4)],
+                Stroke::new(rim_width, rim_color(tint)),
+            );
+            painter.add(Shape::closed_line(
+                pts(&full),
+                Stroke::new(rim_width, rim_color(tint)),
+            ));
         }
         Icon::Assets => {
-            box_at(3., 3., 7., 7.);
-            box_at(14., 14., 7., 7.);
-            painter.circle_stroke(point(17.5, 6.5), 3.5 * scale, stroke);
-            path(&[(6.5, 14.), (10., 21.), (3., 21.)], true, true);
+            // Cohesive tonal teal 3D shapes (clean, not rainbow).
+            box_3d(2.2, 2.2, 7.8, 7.8, 1.8, lighten(tint, 0.12));
+            sphere_3d(17.2, 6.2, 4.1, tint);
+            let tri = [(6.2, 13.0), (10.2, 20.8), (2.2, 20.8)];
+            poly_depth(&tri, Some(extrude_color(tint)));
+            poly_fill(
+                &[(6.2, 13.0), (6.2, 20.8), (2.2, 20.8)],
+                lighten(tint, 0.22),
+                Stroke::NONE,
+            );
+            poly_fill(
+                &[(6.2, 13.0), (10.2, 20.8), (6.2, 20.8)],
+                darken(tint, 0.24),
+                Stroke::NONE,
+            );
+            painter.add(Shape::closed_line(
+                pts(&tri),
+                Stroke::new(rim_width, rim_color(tint)),
+            ));
+            box_3d(13.2, 13.2, 7.8, 7.8, 1.8, darken(tint, 0.10));
         }
         Icon::Resources => {
-            for y in [4., 10., 16.] {
-                box_at(3., y, 5., 5.);
-                line((12., y + 1.), (21., y + 1.));
-                line((12., y + 4.), (18., y + 4.));
+            // Cohesive warm bronze/gold 3D tiles and bars.
+            let row_shades = [lighten(tint, 0.12), tint, darken(tint, 0.10)];
+            for (idx, y) in [3.0, 9.2, 15.4].into_iter().enumerate() {
+                box_3d(2.2, y, 5.4, 5.2, 1.3, row_shades[idx]);
+                box_3d(9.8, y + 0.5, 11.2, 2.0, 0.9, lighten(tint, 0.08));
+                box_3d(9.8, y + 3.2, 8.0, 1.6, 0.8, darken(tint, 0.14));
             }
         }
         Icon::Manifest => {
-            document();
-            path(&[(8., 11.), (6.5, 13.), (8., 15.)], false, false);
-            path(&[(16., 11.), (17.5, 13.), (16., 15.)], false, false);
-            line((13., 10.5), (11., 15.5));
+            document_3d(paper_color, tint);
+            let emblem = if enabled { darken(tint, 0.16) } else { tint };
+            let w = (1.6 * scale).max(1.0);
+            let left_b = [(9.0, 11.4), (7.0, 13.8), (9.0, 16.2)];
+            let right_b = [(14.8, 11.4), (16.8, 13.8), (14.8, 16.2)];
+            let slash = [(12.9, 10.8), (10.9, 16.8)];
+            for seg in [left_b.as_slice(), right_b.as_slice(), slash.as_slice()] {
+                painter.add(Shape::line(
+                    pts_off(seg, Vec2::new(0.45, 0.7) * scale),
+                    Stroke::new(w, Color32::from_black_alpha(if dark { 75 } else { 42 })),
+                ));
+                painter.add(Shape::line(pts(seg), Stroke::new(w, emblem)));
+            }
         }
         Icon::Libraries => {
-            for (x, h) in [(3., 15.), (9., 18.), (15., 13.)] {
-                box_at(x, 21. - h, 5., h);
-                line((x + 1.5, 17.), (x + 3.5, 17.));
+            // Cohesive tonal violet 3D books.
+            let books = [
+                (2.2, 15.4, lighten(tint, 0.12)),
+                (8.6, 18.6, tint),
+                (15.0, 13.4, darken(tint, 0.12)),
+            ];
+            for (x, h, col) in books {
+                let y = 21.0 - h;
+                box_3d(x, y, 5.6, h, 1.3, col);
+                painter.line_segment(
+                    [point(x + 1.1, y + 3.2), point(x + 4.5, y + 3.2)],
+                    Stroke::new((1.15 * scale).max(0.8), spec_color),
+                );
+                painter.line_segment(
+                    [point(x + 1.1, 17.8), point(x + 4.5, 17.8)],
+                    Stroke::new((1.15 * scale).max(0.8), spec_color),
+                );
             }
         }
         Icon::Dex => {
-            // A solid dome, antennae, limbs and contrasting eyes stay legible at 18 px.
-            line((8., 5.), (6.5, 2.5));
-            line((16., 5.), (17.5, 2.5));
+            stroke_3d(&[(8.2, 5.2), (6.3, 2.2)], 1.65, tint);
+            stroke_3d(&[(15.4, 5.2), (17.3, 2.2)], 1.65, tint);
+            let dome = [
+                point(5.4, 10.0),
+                point(5.4, 2.0),
+                point(18.2, 2.0),
+                point(18.2, 10.0),
+            ];
+            let shift_dome =
+                |off: Vec2| [dome[0] + off, dome[1] + off, dome[2] + off, dome[3] + off];
             painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
-                [
-                    point(6., 10.),
-                    point(6., 2.),
-                    point(18., 2.),
-                    point(18., 10.),
-                ],
+                shift_dome(shadow_far * 0.72),
                 true,
-                tint,
+                shadow_far_col,
                 Stroke::NONE,
             ));
-            let solid_box = |x: f32, y: f32, w: f32, h: f32| {
-                painter.rect_filled(
-                    Rect::from_min_size(point(x, y), Vec2::new(w, h) * scale),
-                    1.2 * scale,
-                    tint,
-                );
+            painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                shift_dome(shadow_near * 0.72),
+                true,
+                shadow_near_col,
+                Stroke::NONE,
+            ));
+            painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                shift_dome(extrude_off * 0.72),
+                true,
+                extrude_color(tint),
+                Stroke::NONE,
+            ));
+            painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                dome,
+                true,
+                tint,
+                Stroke::new(rim_width * 0.9, rim_color(tint)),
+            ));
+            painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                [
+                    point(7.2, 7.4),
+                    point(8.0, 4.1),
+                    point(12.0, 3.7),
+                    point(14.0, 4.7),
+                ],
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new((1.25 * scale).max(0.85), spec_color),
+            ));
+            box_3d(5.6, 10.8, 12.4, 7.2, 1.5, tint);
+            box_3d(2.0, 10.8, 2.8, 7.2, 1.3, tint);
+            box_3d(18.8, 10.8, 2.8, 7.2, 1.3, tint);
+            box_3d(7.6, 17.2, 3.0, 4.3, 1.3, darken(tint, 0.10));
+            box_3d(13.0, 17.2, 3.0, 4.3, 1.3, darken(tint, 0.10));
+            let eye = if enabled {
+                Color32::WHITE
+            } else {
+                ui.visuals().panel_fill
             };
-            solid_box(6., 11., 12., 7.);
-            solid_box(2.5, 11., 2.5, 7.);
-            solid_box(19., 11., 2.5, 7.);
-            solid_box(8., 17., 2.8, 4.5);
-            solid_box(13.2, 17., 2.8, 4.5);
-            let eye = ui.visuals().panel_fill;
-            for x in [9., 15.] {
-                painter.circle_filled(point(x, 7.5), 0.8 * scale, eye);
+            for x in [9.0, 14.6] {
+                painter.circle_filled(point(x + 0.25, 7.65), 1.0 * scale, shadow_near_col);
+                painter.circle_filled(point(x, 7.4), 0.95 * scale, eye);
             }
         }
         Icon::Signature => {
-            path(
-                &[
-                    (12., 3.),
-                    (20., 6.),
-                    (19., 14.),
-                    (16., 18.),
-                    (12., 21.),
-                    (8., 18.),
-                    (5., 14.),
-                    (4., 6.),
-                ],
-                true,
-                true,
+            let full = [
+                (11.8, 2.2),
+                (20.0, 5.4),
+                (19.0, 14.0),
+                (15.8, 18.2),
+                (11.8, 21.4),
+                (7.8, 18.2),
+                (4.6, 14.0),
+                (3.6, 5.4),
+            ];
+            let left_facet = [
+                (11.8, 2.2),
+                (11.8, 21.4),
+                (7.8, 18.2),
+                (4.6, 14.0),
+                (3.6, 5.4),
+            ];
+            let right_facet = [
+                (11.8, 2.2),
+                (20.0, 5.4),
+                (19.0, 14.0),
+                (15.8, 18.2),
+                (11.8, 21.4),
+            ];
+            poly_depth(&full, Some(extrude_color(tint)));
+            poly_fill(&left_facet, lighten(tint, 0.22), Stroke::NONE);
+            poly_fill(&right_facet, darken(tint, 0.24), Stroke::NONE);
+            painter.line_segment(
+                [point(4.6, 6.0), point(11.4, 3.3)],
+                Stroke::new((1.05 * scale).max(0.75), spec_color),
             );
-            path(&[(8., 12.), (11., 15.), (16., 9.)], false, false);
+            painter.add(Shape::closed_line(
+                pts(&full),
+                Stroke::new(rim_width, rim_color(tint)),
+            ));
+            let check = [(7.8, 12.0), (10.8, 15.2), (16.2, 9.0)];
+            painter.add(Shape::line(
+                pts_off(&check, Vec2::new(0.7, 1.1) * scale),
+                Stroke::new(bold_width, shadow_near_col),
+            ));
+            painter.add(Shape::line(
+                pts(&check),
+                Stroke::new(
+                    bold_width,
+                    if enabled {
+                        Color32::WHITE
+                    } else {
+                        lighten(tint, 0.35)
+                    },
+                ),
+            ));
         }
         Icon::File => {
-            document();
-            line((8., 12.), (16., 12.));
-            line((8., 16.), (14., 16.));
+            document_3d(paper_color, tint);
+            let line_col = darken(tint, 0.16);
+            for (y, x2) in [(11.4, 16.2), (14.6, 16.2), (17.8, 13.4)] {
+                painter.line_segment(
+                    [point(7.6, y + 0.55), point(x2, y + 0.55)],
+                    Stroke::new((1.2 * scale).max(0.8), Color32::from_white_alpha(95)),
+                );
+                painter.line_segment(
+                    [point(7.6, y), point(x2, y)],
+                    Stroke::new((1.35 * scale).max(0.9), line_col),
+                );
+            }
         }
         Icon::Image => {
-            box_at(3., 4., 18., 16.);
-            painter.circle_stroke(point(8., 9.), 1.8 * scale, stroke);
-            path(
-                &[(4., 18.), (9., 13.), (12., 16.), (16., 11.), (20., 16.)],
-                false,
-                false,
+            let frame_col = darken(tint, 0.08);
+            box_3d(2.0, 3.2, 19.2, 16.8, 2.2, frame_col);
+            let sky_r = Rect::from_min_size(point(3.8, 5.0), Vec2::new(15.6, 13.2) * scale);
+            painter.rect_filled(sky_r, 1.0 * scale, lighten(tint, 0.42));
+            painter.line_segment(
+                [
+                    Pos2::new(sky_r.left(), sky_r.top() + 0.7 * scale),
+                    Pos2::new(sky_r.right(), sky_r.top() + 0.7 * scale),
+                ],
+                Stroke::new((1.1 * scale).max(0.7), Color32::from_black_alpha(65)),
+            );
+            sphere_3d(8.0, 8.6, 2.1, lighten(tint, 0.55));
+            poly_fill(
+                &[(9.8, 18.2), (15.2, 10.2), (19.4, 18.2)],
+                darken(tint, 0.26),
+                Stroke::NONE,
+            );
+            poly_fill(
+                &[(3.8, 18.2), (9.0, 11.8), (14.0, 18.2)],
+                tint,
+                Stroke::NONE,
+            );
+            painter.rect_stroke(
+                sky_r,
+                1.0 * scale,
+                Stroke::new(rim_width * 0.75, rim_color(frame_col)),
+                egui::StrokeKind::Inside,
             );
         }
         Icon::Code => {
-            path(&[(8., 6.), (2., 12.), (8., 18.)], false, false);
-            path(&[(16., 6.), (22., 12.), (16., 18.)], false, false);
-            line((14., 4.), (10., 20.));
+            stroke_3d(&[(8.0, 5.8), (2.2, 11.8), (8.0, 17.8)], 2.5, tint);
+            stroke_3d(&[(15.6, 5.8), (21.4, 11.8), (15.6, 17.8)], 2.5, tint);
+            stroke_3d(&[(14.0, 4.0), (9.6, 19.6)], 2.2, lighten(tint, 0.16));
         }
         Icon::Search => {
-            painter.circle_stroke(point(10., 10.), 6.5 * scale, stroke);
-            line((15., 15.), (22., 22.));
+            // Brushed metallic magnifying glass with subtle sky-tinted glass lens.
+            stroke_3d(&[(14.2, 14.2), (20.8, 20.8)], 3.3, darken(tint, 0.08));
+            let c = point(9.8, 9.8);
+            let r = 6.5 * scale;
+            painter.circle_filled(c + shadow_far * 0.82, r * 1.04, shadow_far_col);
+            painter.circle_filled(c + shadow_near * 0.82, r, shadow_near_col);
+            painter.circle_stroke(
+                c + extrude_off * 0.75,
+                r,
+                Stroke::new((2.3 * scale).max(1.4), extrude_color(tint)),
+            );
+            let glass = if enabled {
+                Color32::from_rgba_unmultiplied(128, 188, 240, 118)
+            } else {
+                with_alpha(lighten(tint, 0.40), 40)
+            };
+            painter.circle_filled(c, r, glass);
+            painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                [
+                    point(5.9, 9.4),
+                    point(6.1, 6.0),
+                    point(9.4, 5.2),
+                    point(11.4, 6.0),
+                ],
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new((1.55 * scale).max(0.95), spec_color),
+            ));
+            painter.circle_stroke(c, r, Stroke::new((2.2 * scale).max(1.35), rim_color(tint)));
+            painter.circle_stroke(
+                c,
+                r - 0.55 * scale,
+                Stroke::new((1.05 * scale).max(0.75), lighten(tint, 0.30)),
+            );
         }
         Icon::Plugin => {
-            box_at(6., 8., 12., 9.);
-            line((9., 3.), (9., 8.));
-            line((15., 3.), (15., 8.));
-            path(&[(12., 17.), (12., 21.), (17., 21.)], false, false);
-            line((9., 12.), (15., 12.));
+            // Polished metallic 3D plug with subtle steel-violet grip accent.
+            let prong = lighten(tint, 0.30);
+            box_3d(7.4, 2.2, 2.5, 5.8, 0.9, prong);
+            box_3d(13.6, 2.2, 2.5, 5.8, 0.9, prong);
+            stroke_3d(
+                &[(11.8, 16.6), (11.8, 20.6), (17.2, 20.6)],
+                2.2,
+                darken(tint, 0.14),
+            );
+            box_3d(5.0, 7.2, 13.6, 9.6, 2.4, tint);
+            let grip = if enabled {
+                Color32::from_rgb(168, 148, 212)
+            } else {
+                spec_color
+            };
+            painter.line_segment(
+                [point(7.8, 12.2), point(15.8, 12.2)],
+                Stroke::new((1.5 * scale).max(1.0), grip),
+            );
         }
         Icon::Copy => {
-            box_at(8., 8., 12., 13.);
-            path(
-                &[(5., 16.), (3., 16.), (3., 3.), (15., 3.), (15., 5.)],
-                false,
-                false,
-            );
+            // Rear cool steel sheet + crisp bright paper front sheet.
+            box_3d(2.6, 2.2, 12.4, 14.0, 1.8, tint);
+            box_3d(8.0, 6.8, 12.6, 14.2, 1.8, paper_color);
+            let line_col = rim_color(tint);
+            for y in [11.2, 14.2, 17.2] {
+                painter.line_segment(
+                    [point(10.6, y), point(17.8, y)],
+                    Stroke::new((1.15 * scale).max(0.8), with_alpha(line_col, 175)),
+                );
+            }
+        }
+        Icon::ThemeLight => {
+            // 3D sun with 8 beveled rays and warm glossy core.
+            let center = (11.8_f32, 11.8_f32);
+            for idx in 0..8 {
+                let angle = idx as f32 * std::f32::consts::FRAC_PI_4;
+                let (s, c) = angle.sin_cos();
+                let r1 = 6.9;
+                let r2 = 9.8;
+                stroke_3d(
+                    &[
+                        (center.0 + c * r1, center.1 + s * r1),
+                        (center.0 + c * r2, center.1 + s * r2),
+                    ],
+                    1.8,
+                    tint,
+                );
+            }
+            sphere_3d(center.0, center.1, 4.9, tint);
+        }
+        Icon::ThemeDark => {
+            // 3D crescent moon built from convex quad/triangle slices (no background cutout hack)
+            // plus a tiny companion star glint.
+            const STEPS: usize = 12;
+            let cx = 12.0_f32;
+            let cy = 12.2_f32;
+            let r = 7.2_f32;
+            let a_start = 42.0_f32.to_radians();
+            let a_end = 292.0_f32.to_radians();
+            let bite_dir = (0.84_f32, -0.54_f32);
+            let mut outer = Vec::with_capacity(STEPS + 1);
+            let mut inner = Vec::with_capacity(STEPS + 1);
+            for i in 0..=STEPS {
+                let u = i as f32 / STEPS as f32;
+                let a = a_start + u * (a_end - a_start);
+                let (s, c) = a.sin_cos();
+                let ox = cx + c * r;
+                let oy = cy + s * r;
+                let thickness = 4.6 * (std::f32::consts::PI * u).sin().powf(0.85);
+                outer.push((ox, oy));
+                inner.push((ox + bite_dir.0 * thickness, oy + bite_dir.1 * thickness));
+            }
+            let slice_pts = |i: usize| -> Vec<Pos2> {
+                if i == 0 {
+                    vec![
+                        point(outer[0].0, outer[0].1),
+                        point(outer[1].0, outer[1].1),
+                        point(inner[1].0, inner[1].1),
+                    ]
+                } else if i + 1 == STEPS {
+                    vec![
+                        point(outer[i].0, outer[i].1),
+                        point(outer[i + 1].0, outer[i + 1].1),
+                        point(inner[i].0, inner[i].1),
+                    ]
+                } else {
+                    vec![
+                        point(outer[i].0, outer[i].1),
+                        point(outer[i + 1].0, outer[i + 1].1),
+                        point(inner[i + 1].0, inner[i + 1].1),
+                        point(inner[i].0, inner[i].1),
+                    ]
+                }
+            };
+            // Two-stage drop shadow + 3D extrusion.
+            for i in 0..STEPS {
+                let pts = slice_pts(i);
+                painter.add(Shape::convex_polygon(
+                    pts.iter().map(|p| *p + shadow_far).collect(),
+                    shadow_far_col,
+                    Stroke::NONE,
+                ));
+                painter.add(Shape::convex_polygon(
+                    pts.iter().map(|p| *p + shadow_near).collect(),
+                    shadow_near_col,
+                    Stroke::NONE,
+                ));
+                painter.add(Shape::convex_polygon(
+                    pts.iter().map(|p| *p + extrude_off).collect(),
+                    extrude_color(tint),
+                    Stroke::NONE,
+                ));
+            }
+            // Shaded body from darker lower crescent to bright upper horn.
+            for i in 0..STEPS {
+                let u = (i as f32 + 0.5) / STEPS as f32;
+                let col = if u < 0.45 {
+                    darken(tint, (0.45 - u) * 0.45)
+                } else {
+                    lighten(tint, (u - 0.45) * 0.52)
+                };
+                painter.add(Shape::convex_polygon(slice_pts(i), col, Stroke::NONE));
+            }
+            // Crisp rim along outer and inner arcs.
+            let rim = Stroke::new(rim_width, rim_color(tint));
+            painter.add(Shape::line(
+                outer.iter().map(|(x, y)| point(*x, *y)).collect(),
+                rim,
+            ));
+            painter.add(Shape::line(
+                inner.iter().map(|(x, y)| point(*x, *y)).collect(),
+                rim,
+            ));
+            // Tiny companion star glint upper-right.
+            sphere_3d(17.6, 7.6, 1.45, lighten(tint, 0.25));
         }
     }
 }
@@ -342,19 +1092,103 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, enabled: bool) -> eg
         response
             .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tooltip));
         let visuals = ui.style().interact(&response);
-        if response.hovered() || response.has_focus() || response.is_pointer_button_down_on() {
-            ui.painter().rect_filled(rect, 3.0, visuals.weak_bg_fill);
-        }
-        if response.has_focus() {
+        let dark = ui.visuals().dark_mode;
+        let pressed = response.is_pointer_button_down_on();
+        if response.hovered() || response.has_focus() || pressed {
+            if !pressed {
+                ui.painter().rect_filled(
+                    rect.translate(Vec2::new(0.0, 1.2)),
+                    5.0,
+                    Color32::from_black_alpha(if dark { 85 } else { 42 }),
+                );
+            }
+            let fill = if pressed {
+                darken(visuals.weak_bg_fill, 0.14)
+            } else {
+                visuals.weak_bg_fill
+            };
+            ui.painter().rect_filled(rect, 5.0, fill);
+            let border = if response.has_focus() {
+                visuals.bg_stroke
+            } else {
+                Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color)
+            };
             ui.painter()
-                .rect_stroke(rect, 3.0, visuals.bg_stroke, egui::StrokeKind::Inside);
+                .rect_stroke(rect, 5.0, border, egui::StrokeKind::Inside);
         }
+        let icon_center = if pressed {
+            response.rect.center() + Vec2::new(0.0, 0.9)
+        } else {
+            response.rect.center()
+        };
         paint(
             ui,
-            Rect::from_center_size(response.rect.center(), Vec2::splat(20.0)),
+            Rect::from_center_size(icon_center, Vec2::splat(20.0)),
             icon,
         );
         response.on_hover_text(tooltip)
     })
     .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_ICONS: [Icon; 26] = [
+        Icon::Search,
+        Icon::Open,
+        Icon::Reload,
+        Icon::Back,
+        Icon::Forward,
+        Icon::Pin,
+        Icon::Bookmark,
+        Icon::Settings,
+        Icon::Classes,
+        Icon::Package,
+        Icon::Assets,
+        Icon::Resources,
+        Icon::Manifest,
+        Icon::Libraries,
+        Icon::Dex,
+        Icon::Signature,
+        Icon::Folder,
+        Icon::File,
+        Icon::Image,
+        Icon::Code,
+        Icon::Plugin,
+        Icon::Copy,
+        Icon::Tip,
+        Icon::Memory,
+        Icon::ThemeLight,
+        Icon::ThemeDark,
+    ];
+
+    #[test]
+    fn all_3d_icons_paint_in_dark_light_and_disabled_modes() {
+        for dark in [true, false] {
+            for enabled in [true, false] {
+                let ctx = egui::Context::default();
+                ctx.set_visuals(if dark {
+                    egui::Visuals::dark()
+                } else {
+                    egui::Visuals::light()
+                });
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.add_enabled_ui(enabled, |ui| {
+                            for icon in ALL_ICONS {
+                                small(ui, icon);
+                                let _ = button(ui, icon, "test", enabled);
+                            }
+                        });
+                    });
+                });
+                assert!(
+                    !output.shapes.is_empty(),
+                    "expected painted icon shapes for dark={dark}, enabled={enabled}"
+                );
+            }
+        }
+    }
 }

@@ -466,6 +466,71 @@ enum TabAction {
     CloseOthers,
     CloseAll,
 }
+fn tab_icon(tab: &Tab) -> Icon {
+    if matches!(tab.content, Content::Image { .. }) {
+        return Icon::Image;
+    }
+    if matches!(tab.content, Content::Summary(_))
+        || matches!(tab.target, Target::ManifestSummary(_))
+    {
+        return Icon::Manifest;
+    }
+    if tab.name.starts_with("dex://") {
+        return Icon::Dex;
+    }
+    match tab.target {
+        Target::Class(_) if tab.name.starts_with(rdx::resource_table::PREFIX) => Icon::Resources,
+        Target::Class(_) => Icon::Classes,
+        Target::ManifestSummary(_) => Icon::Manifest,
+        Target::File(_) => {
+            let file = tab.name.rsplit('/').next().unwrap_or(&tab.name);
+            let lower = file.to_ascii_lowercase();
+            if lower == "androidmanifest.xml" {
+                Icon::Manifest
+            } else if lower.ends_with(".dex") {
+                Icon::Dex
+            } else if matches!(
+                lower.rsplit_once('.').map(|(_, ext)| ext),
+                Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "svg")
+            ) {
+                Icon::Image
+            } else if matches!(
+                lower.rsplit_once('.').map(|(_, ext)| ext),
+                Some("so" | "jar" | "aar")
+            ) {
+                Icon::Libraries
+            } else if matches!(
+                lower.rsplit_once('.').map(|(_, ext)| ext),
+                Some("rsa" | "dsa" | "ec" | "sf" | "mf")
+            ) {
+                Icon::Signature
+            } else if matches!(
+                lower.rsplit_once('.').map(|(_, ext)| ext),
+                Some(
+                    "xml"
+                        | "json"
+                        | "js"
+                        | "ts"
+                        | "html"
+                        | "htm"
+                        | "css"
+                        | "kt"
+                        | "java"
+                        | "smali"
+                        | "properties"
+                        | "gradle"
+                        | "yml"
+                        | "yaml"
+                )
+            ) {
+                Icon::Code
+            } else {
+                Icon::File
+            }
+        }
+    }
+}
+
 struct Tab {
     manifest_view: Option<crate::manifest_view::ManifestView>,
     pinned: bool,
@@ -578,6 +643,7 @@ pub struct App {
     render_recovery: crate::render_recovery::RenderRecovery,
     toolbar_icon: Option<egui::TextureHandle>,
     application_icon: Option<egui::TextureHandle>,
+    package_name: Option<String>,
     mcp_server: Option<rdx::mcp::Server>,
     show_mcp: bool,
     mcp_error: String,
@@ -744,6 +810,7 @@ impl App {
             render_recovery: Default::default(),
             toolbar_icon: None,
             application_icon: None,
+            package_name: None,
             mcp_server: None,
             show_mcp: false,
             mcp_error: String::new(),
@@ -982,6 +1049,7 @@ impl App {
         self.generation += 1;
         self.search_continuation = None;
         self.application_icon = None;
+        self.package_name = None;
         self.search_cache = Arc::new(Mutex::new(search::SearchCache::default()));
         self.engine = None;
         self.shared_project = None;
@@ -1196,6 +1264,22 @@ impl App {
             ));
             ctx.request_repaint();
         });
+    }
+    fn pick_open_file(&mut self, ctx: &egui::Context) {
+        if let Some(id) = self.begin_dialog() {
+            let future = rfd::AsyncFileDialog::new()
+                .add_filter(
+                    "Android packages and bytecode",
+                    &["apk", "xapk", "apks", "dex"],
+                )
+                .pick_file();
+            let (tx, generation, ctx) = (self.tx.clone(), self.generation, ctx.clone());
+            thread::spawn(move || {
+                let path = pollster::block_on(future).map(|handle| handle.path().to_owned());
+                let _ = tx.send(Event::Dialog(generation, id, DialogResult::Open(path)));
+                ctx.request_repaint();
+            });
+        }
     }
     fn pick_open_project_dir(&mut self, ctx: &egui::Context) {
         let Some(id) = self.begin_dialog() else {
@@ -2853,6 +2937,11 @@ impl App {
                                         if tab.bookmarked {
                                             icons::small(ui, Icon::Bookmark);
                                         }
+                                        let (icon_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(14.0, 14.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        icons::paint(ui, icon_rect, tab_icon(tab));
                                         let label = format!(
                                             "{}{}",
                                             if index == self.selected { "✓ " } else { "" },
@@ -2903,13 +2992,10 @@ impl App {
                     .max_width(ui.available_width())
                     .show(ui, |ui| {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let dark = ui.visuals().dark_mode;
                             for (i, tab) in self.tabs.iter().enumerate() {
-                                if tab.pinned {
-                                    icons::small(ui, Icon::Pin);
-                                }
-                                if tab.bookmarked {
-                                    icons::small(ui, Icon::Bookmark);
-                                }
+                                let active = self.selected == i;
                                 let label = match tab.target {
                                     Target::Class(_)
                                         if tab.name.starts_with(rdx::resource_table::PREFIX) =>
@@ -2926,43 +3012,198 @@ impl App {
                                 } else {
                                     label.to_owned()
                                 };
-                                let response = ui
-                                    .add({
-                                        let active = self.selected == i;
-                                        let text = egui::RichText::new(label).color(if active {
-                                            ui.visuals().selection.stroke.color
-                                        } else {
-                                            ui.visuals().weak_text_color()
+
+                                // Reserve background paint slot so one unified pill wraps icon + label + close.
+                                let bg_idx = ui.painter().add(egui::Shape::Noop);
+                                let mut close_clicked = false;
+                                let mut close_hovered = false;
+                                let mut label_clicked = false;
+                                let mut middle_clicked = false;
+                                let mut label_response: Option<egui::Response> = None;
+
+                                let frame_resp = egui::Frame::new()
+                                    .inner_margin(egui::Margin::symmetric(8, 3))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            if tab.pinned {
+                                                let (r, _) = ui.allocate_exact_size(
+                                                    egui::vec2(13.0, 13.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                icons::paint(ui, r, Icon::Pin);
+                                            }
+                                            if tab.bookmarked {
+                                                let (r, _) = ui.allocate_exact_size(
+                                                    egui::vec2(13.0, 13.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                icons::paint(ui, r, Icon::Bookmark);
+                                            }
+                                            let (icon_rect, icon_resp) = ui.allocate_exact_size(
+                                                egui::vec2(15.0, 15.0),
+                                                egui::Sense::click(),
+                                            );
+                                            icons::paint(ui, icon_rect, tab_icon(tab));
+                                            if icon_resp.clicked() {
+                                                label_clicked = true;
+                                            }
+                                            if icon_resp.middle_clicked() {
+                                                middle_clicked = true;
+                                            }
+
+                                            let text_color = if active {
+                                                ui.visuals().selection.stroke.color
+                                            } else {
+                                                ui.visuals().weak_text_color()
+                                            };
+                                            let mut text =
+                                                egui::RichText::new(label).color(text_color);
+                                            if active {
+                                                text = text.strong();
+                                            }
+                                            let resp = ui
+                                                .add(
+                                                    egui::Label::new(text)
+                                                        .selectable(false)
+                                                        .sense(egui::Sense::click()),
+                                                )
+                                                .on_hover_text(&tab.name);
+                                            if resp.clicked() {
+                                                label_clicked = true;
+                                            }
+                                            if resp.middle_clicked() {
+                                                middle_clicked = true;
+                                            }
+                                            label_response = Some(resp);
+
+                                            // Close button housed cleanly inside the tab pill.
+                                            let (close_rect, close_resp) = ui.allocate_exact_size(
+                                                egui::vec2(16.0, 16.0),
+                                                egui::Sense::click(),
+                                            );
+                                            close_hovered = close_resp.hovered();
+                                            if close_hovered {
+                                                ui.painter().circle_filled(
+                                                    close_rect.center(),
+                                                    7.5,
+                                                    if dark {
+                                                        egui::Color32::from_rgb(56, 68, 86)
+                                                    } else {
+                                                        egui::Color32::from_black_alpha(18)
+                                                    },
+                                                );
+                                            }
+                                            let x_color = if close_hovered {
+                                                ui.visuals().text_color()
+                                            } else if active {
+                                                ui.visuals()
+                                                    .selection
+                                                    .stroke
+                                                    .color
+                                                    .gamma_multiply(0.8)
+                                            } else {
+                                                ui.visuals().weak_text_color().gamma_multiply(0.75)
+                                            };
+                                            let c = close_rect.center();
+                                            let d = 3.1;
+                                            let x_stroke = egui::Stroke::new(1.35, x_color);
+                                            ui.painter().line_segment(
+                                                [c + egui::vec2(-d, -d), c + egui::vec2(d, d)],
+                                                x_stroke,
+                                            );
+                                            ui.painter().line_segment(
+                                                [c + egui::vec2(-d, d), c + egui::vec2(d, -d)],
+                                                x_stroke,
+                                            );
+                                            if close_resp.on_hover_text("Close view").clicked() {
+                                                close_clicked = true;
+                                            }
                                         });
-                                        let text = if active { text.strong() } else { text };
-                                        let button = egui::Button::new(text)
-                                            .frame(active)
-                                            .stroke(egui::Stroke::NONE)
-                                            .corner_radius(6);
-                                        if active {
-                                            button.fill(ui.visuals().selection.bg_fill)
-                                        } else {
-                                            button
-                                        }
-                                    })
-                                    .on_hover_text(&tab.name);
-                                if self.selected == i {
+                                    });
+
+                                let pill_rect = frame_resp.response.rect;
+                                let pill_hovered = ui.rect_contains_pointer(pill_rect);
+
+                                // Paint unified 3D-ish tab pill into the reserved background layer.
+                                let mut bg_shapes = Vec::new();
+                                let rounding = egui::CornerRadius::same(7);
+                                if active {
+                                    bg_shapes.push(egui::Shape::rect_filled(
+                                        pill_rect.translate(egui::vec2(0.0, 1.2)),
+                                        rounding,
+                                        egui::Color32::from_black_alpha(if dark { 85 } else { 28 }),
+                                    ));
+                                    bg_shapes.push(egui::Shape::rect_filled(
+                                        pill_rect,
+                                        rounding,
+                                        ui.visuals().selection.bg_fill,
+                                    ));
                                     let accent = ui.visuals().selection.stroke.color;
-                                    ui.painter().line_segment(
+                                    bg_shapes.push(egui::Shape::rect_stroke(
+                                        pill_rect,
+                                        rounding,
+                                        egui::Stroke::new(1.0, accent.gamma_multiply(0.32)),
+                                        egui::StrokeKind::Inside,
+                                    ));
+                                    // Crisp bottom active accent bar across the unified pill.
+                                    bg_shapes.push(egui::Shape::line_segment(
                                         [
-                                            response.rect.left_bottom() + egui::vec2(8.0, -1.0),
-                                            response.rect.right_bottom() + egui::vec2(-8.0, -1.0),
+                                            pill_rect.left_bottom() + egui::vec2(8.0, -1.2),
+                                            pill_rect.right_bottom() + egui::vec2(-8.0, -1.2),
                                         ],
-                                        egui::Stroke::new(2.0_f32, accent),
-                                    );
+                                        egui::Stroke::new(2.2, accent),
+                                    ));
+                                } else if pill_hovered {
+                                    bg_shapes.push(egui::Shape::rect_filled(
+                                        pill_rect,
+                                        rounding,
+                                        ui.visuals().faint_bg_color,
+                                    ));
+                                    bg_shapes.push(egui::Shape::rect_stroke(
+                                        pill_rect,
+                                        rounding,
+                                        egui::Stroke::new(
+                                            1.0,
+                                            ui.visuals()
+                                                .widgets
+                                                .noninteractive
+                                                .bg_stroke
+                                                .color
+                                                .gamma_multiply(0.55),
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    ));
+                                } else if i + 1 < self.tabs.len() && self.selected != i + 1 {
+                                    // Hairline separator between adjacent inactive tabs.
+                                    bg_shapes.push(egui::Shape::line_segment(
+                                        [
+                                            pill_rect.right_top() + egui::vec2(2.0, 6.0),
+                                            pill_rect.right_bottom() + egui::vec2(2.0, -6.0),
+                                        ],
+                                        egui::Stroke::new(
+                                            1.0,
+                                            ui.visuals()
+                                                .widgets
+                                                .noninteractive
+                                                .bg_stroke
+                                                .color
+                                                .gamma_multiply(0.45),
+                                        ),
+                                    ));
                                 }
-                                if reveal && self.selected == i {
-                                    response.scroll_to_me(Some(egui::Align::Center));
+                                ui.painter().set(bg_idx, egui::Shape::Vec(bg_shapes));
+
+                                if reveal && active {
+                                    frame_resp.response.scroll_to_me(Some(egui::Align::Center));
                                 }
-                                if response.clicked() {
+                                if close_clicked || middle_clicked {
+                                    action = Some((i, TabAction::Close));
+                                } else if label_clicked {
                                     selected = Some(i);
                                 }
-                                response.context_menu(|ui| {
+                                let ctx_target = label_response.unwrap_or(frame_resp.response);
+                                ctx_target.context_menu(|ui| {
                                     if ui.button("Copy Name").clicked() {
                                         ui.ctx().copy_text(tab.name.clone());
                                         ui.close_menu();
@@ -3018,14 +3259,6 @@ impl App {
                                         ui.close_menu();
                                     }
                                 });
-                                if ui
-                                    .add(egui::Button::new("×").small().frame(false))
-                                    .on_hover_text("Close view")
-                                    .clicked()
-                                {
-                                    action = Some((i, TabAction::Close));
-                                }
-                                ui.add_space(5.0);
                             }
                         });
                     });
@@ -3113,6 +3346,7 @@ impl App {
                     }
                 }
                 Event::PackageName(generation, package) if generation == self.generation => {
+                    self.package_name = Some(package.clone());
                     ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
                         "{WINDOW_TITLE} ({package})"
                     )));
@@ -4537,10 +4771,23 @@ fn is_android_xml(name: &str) -> bool {
         || (name.starts_with("splits/") && name.contains("/res/") && name.ends_with(".xml"))
 }
 
+fn format_count(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
 fn tree_entry(
     ui: &mut egui::Ui,
     icon: Icon,
     label: &str,
+    badge: Option<&str>,
     selected: bool,
     enabled: bool,
 ) -> egui::Response {
@@ -4549,33 +4796,81 @@ fn tree_entry(
         let galley =
             ui.painter()
                 .layout_no_wrap(label.to_owned(), font, egui::Color32::PLACEHOLDER);
-        let size = egui::vec2(galley.size().x + 28.0, galley.size().y.max(18.0) + 4.0);
+        let badge_galley = badge.map(|b| {
+            ui.painter().layout_no_wrap(
+                b.to_owned(),
+                egui::FontId::proportional(11.0),
+                egui::Color32::PLACEHOLDER,
+            )
+        });
+        let badge_extra = badge_galley.as_ref().map_or(0.0, |g| g.size().x + 18.0);
+        let size = egui::vec2(
+            galley.size().x + 28.0 + badge_extra,
+            galley.size().y.max(18.0) + 4.0,
+        );
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
         let visuals = ui.style().interact_selectable(&response, selected);
         if selected || response.hovered() || response.has_focus() {
             ui.painter().rect_filled(
                 rect,
-                3.0,
+                4.0,
                 if selected {
                     ui.visuals().selection.bg_fill
                 } else {
                     visuals.bg_fill
                 },
             );
+            if selected {
+                let marker = egui::Rect::from_min_max(
+                    rect.min + egui::vec2(0.0, 3.0),
+                    egui::pos2(rect.left() + 2.6, rect.bottom() - 3.0),
+                );
+                ui.painter()
+                    .rect_filled(marker, 1.3, ui.visuals().selection.stroke.color);
+            }
         }
         icons::paint(
             ui,
             egui::Rect::from_center_size(
-                egui::pos2(rect.left() + 11.0, rect.center().y),
+                egui::pos2(rect.left() + 12.0, rect.center().y),
                 egui::vec2(18.0, 18.0),
             ),
             icon,
         );
+        let label_left = rect.left() + 26.0;
+        let label_width = galley.size().x;
         ui.painter().galley(
-            egui::pos2(rect.left() + 25.0, rect.center().y - galley.size().y / 2.0),
+            egui::pos2(label_left, rect.center().y - galley.size().y / 2.0),
             galley,
             visuals.text_color(),
         );
+        if let Some(bg) = badge_galley {
+            let pill_w = bg.size().x + 10.0;
+            let pill_h = (bg.size().y + 3.0).max(15.0);
+            let pill_rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    label_left + label_width + 7.0,
+                    rect.center().y - pill_h / 2.0,
+                ),
+                egui::vec2(pill_w, pill_h),
+            );
+            let (pill_fill, pill_border, pill_text) = crate::ui_style::pill_colors(ui);
+            ui.painter().rect_filled(pill_rect, pill_h / 2.0, pill_fill);
+            ui.painter().rect_stroke(
+                pill_rect,
+                pill_h / 2.0,
+                egui::Stroke::new(1.0, pill_border),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().galley(
+                egui::pos2(
+                    pill_rect.left() + 5.0,
+                    pill_rect.center().y - bg.size().y / 2.0,
+                ),
+                bg,
+                pill_text,
+            );
+        }
         response.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, selected, label)
         });
@@ -4661,14 +4956,9 @@ fn draw_tree(
                 false,
             )
             .show_header(ui, |ui| {
-                clicked = tree_entry(
-                    ui,
-                    group_icon(name, path),
-                    &format!("{name} ({})", child.count),
-                    false,
-                    true,
-                )
-                .clicked();
+                let badge = format_count(child.count);
+                clicked = tree_entry(ui, group_icon(name, path), name, Some(&badge), false, true)
+                    .clicked();
             });
             if clicked {
                 header.toggle();
@@ -4707,6 +4997,7 @@ fn draw_tree(
                 ui,
                 file_icon(name, target),
                 name,
+                None,
                 active == Some(target),
                 enabled,
             )
@@ -5218,6 +5509,29 @@ impl eframe::App for App {
                             {
                                 self.search.open_mode(SearchMode::Code);
                             }
+                            let is_dark = ui.visuals().dark_mode;
+                            if icons::button(
+                                ui,
+                                if is_dark {
+                                    Icon::ThemeLight
+                                } else {
+                                    Icon::ThemeDark
+                                },
+                                if is_dark {
+                                    "Switch to Light theme"
+                                } else {
+                                    "Switch to Dark theme"
+                                },
+                                true,
+                            )
+                            .clicked()
+                            {
+                                ctx.set_theme(if is_dark {
+                                    egui::ThemePreference::Light
+                                } else {
+                                    egui::ThemePreference::Dark
+                                });
+                            }
                         });
                     });
                     // Keep the full label and selector together on narrow windows.
@@ -5326,19 +5640,8 @@ impl eframe::App for App {
             },
         );
         self.apply_fallback_change(previous_fallback, ctx);
-        if choose_file && let Some(id) = self.begin_dialog() {
-            let future = rfd::AsyncFileDialog::new()
-                .add_filter(
-                    "Android packages and bytecode",
-                    &["apk", "xapk", "apks", "dex"],
-                )
-                .pick_file();
-            let (tx, generation, ctx) = (self.tx.clone(), self.generation, ctx.clone());
-            thread::spawn(move || {
-                let path = pollster::block_on(future).map(|handle| handle.path().to_owned());
-                let _ = tx.send(Event::Dialog(generation, id, DialogResult::Open(path)));
-                ctx.request_repaint();
-            });
+        if choose_file {
+            self.pick_open_file(ctx);
         }
         if choose_project {
             self.pick_open_project_dir(ctx);
@@ -5390,22 +5693,187 @@ impl eframe::App for App {
             .width_range(200.0..=440.0)
             .resizable(true)
             .show(ctx, |ui| {
-                ui.add_space(7.0);
-                ui.label(
-                    egui::RichText::new("PROJECT")
-                        .small()
-                        .strong()
-                        .color(ui.visuals().weak_text_color()),
+                ui.add_space(6.0);
+                let panel_left = ui.max_rect().left();
+                let panel_w = ui.max_rect().width();
+                let file_name = self
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned());
+                if self.package_name.is_some() || file_name.is_some() {
+                    let title = self
+                        .package_name
+                        .clone()
+                        .or_else(|| file_name.clone())
+                        .unwrap_or_else(|| "Loaded project".to_owned());
+                    let subtitle = match (&self.package_name, &file_name, &self.project) {
+                        (Some(_), Some(fname), Some(proj)) => {
+                            format!("{fname} · {} classes", format_count(proj.classes.len()))
+                        }
+                        (Some(_), Some(fname), None) => fname.clone(),
+                        (_, _, Some(proj)) => format!(
+                            "{} classes · {} files",
+                            format_count(proj.classes.len()),
+                            format_count(proj.resources.len())
+                        ),
+                        _ => "PROJECT".to_owned(),
+                    };
+                    let card_h = 44.0;
+                    let cr = egui::Rect::from_min_size(
+                        egui::pos2(panel_left, ui.cursor().top()),
+                        egui::vec2(panel_w, card_h),
+                    );
+                    // Reserve vertical height only so the card never restricts SidePanel shrinking.
+                    ui.allocate_exact_size(egui::vec2(0.0, card_h), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        cr,
+                        egui::CornerRadius::same(8),
+                        ui.visuals().window_fill,
+                    );
+                    ui.painter().rect_stroke(
+                        cr,
+                        egui::CornerRadius::same(8),
+                        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+                        egui::StrokeKind::Inside,
+                    );
+                    let inner_rect = cr.shrink2(egui::vec2(9.0, 6.0));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+                        ui.set_clip_rect(inner_rect);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&title)
+                                    .strong()
+                                    .size(13.0)
+                                    .color(ui.visuals().text_color()),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&title);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&subtitle)
+                                    .size(11.0)
+                                    .color(ui.visuals().weak_text_color()),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&subtitle);
+                    });
+                    ui.add_space(7.0);
+                } else {
+                    ui.label(
+                        egui::RichText::new("PROJECT")
+                            .small()
+                            .strong()
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    ui.add_space(7.0);
+                }
+
+                // Search input painted into max_rect width without mutating SidePanel min_rect.
+                let sr = egui::Rect::from_min_size(
+                    egui::pos2(panel_left, ui.cursor().top()),
+                    egui::vec2(panel_w, 28.0),
                 );
-                ui.add_space(7.0);
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.filter)
-                            .hint_text("Search classes and files…")
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
-                {
+                ui.allocate_exact_size(egui::vec2(0.0, 28.0), egui::Sense::hover());
+                let search_bg_idx = ui.painter().add(egui::Shape::Noop);
+                let mut filter_changed = false;
+                let has_text = !self.filter.is_empty();
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(sr.left() + 14.0, sr.center().y),
+                    egui::vec2(14.0, 14.0),
+                );
+                icons::paint(ui, icon_rect, Icon::Search);
+                let right_pad = if has_text { 26.0 } else { 8.0 };
+                let edit_rect = egui::Rect::from_min_max(
+                    egui::pos2(sr.left() + 26.0, sr.top() + 5.0),
+                    egui::pos2(
+                        (sr.right() - right_pad).max(sr.left() + 40.0),
+                        sr.bottom() - 4.0,
+                    ),
+                );
+                let edit_resp = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(edit_rect), |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.filter)
+                                .frame(false)
+                                .margin(egui::Margin::ZERO)
+                                .hint_text("Search classes and files…")
+                                .desired_width(edit_rect.width()),
+                        )
+                    })
+                    .inner;
+                filter_changed |= edit_resp.changed();
+                let filter_focused = edit_resp.has_focus();
+                if has_text {
+                    let clr_rect = egui::Rect::from_center_size(
+                        egui::pos2(sr.right() - 13.0, sr.center().y),
+                        egui::vec2(16.0, 16.0),
+                    );
+                    let clr_resp = ui.interact(
+                        clr_rect,
+                        ui.id().with("project_filter_clear"),
+                        egui::Sense::click(),
+                    );
+                    let dark = ui.visuals().dark_mode;
+                    if clr_resp.hovered() {
+                        ui.painter().circle_filled(
+                            clr_rect.center(),
+                            7.5,
+                            if dark {
+                                egui::Color32::from_rgb(56, 68, 86)
+                            } else {
+                                egui::Color32::from_black_alpha(16)
+                            },
+                        );
+                    }
+                    let xc = clr_rect.center();
+                    let xd = 3.0;
+                    let x_stroke = egui::Stroke::new(
+                        1.35,
+                        if clr_resp.hovered() {
+                            ui.visuals().text_color()
+                        } else {
+                            ui.visuals().weak_text_color()
+                        },
+                    );
+                    ui.painter().line_segment(
+                        [xc + egui::vec2(-xd, -xd), xc + egui::vec2(xd, xd)],
+                        x_stroke,
+                    );
+                    ui.painter().line_segment(
+                        [xc + egui::vec2(-xd, xd), xc + egui::vec2(xd, -xd)],
+                        x_stroke,
+                    );
+                    if clr_resp.on_hover_text("Clear filter").clicked() {
+                        self.filter.clear();
+                        filter_changed = true;
+                    }
+                }
+                let border_col = if filter_focused {
+                    ui.visuals().selection.stroke.color
+                } else {
+                    ui.visuals().widgets.inactive.bg_stroke.color
+                };
+                ui.painter().set(
+                    search_bg_idx,
+                    egui::Shape::Vec(vec![
+                        egui::Shape::rect_filled(
+                            sr,
+                            egui::CornerRadius::same(6),
+                            ui.visuals().extreme_bg_color,
+                        ),
+                        egui::Shape::rect_stroke(
+                            sr,
+                            egui::CornerRadius::same(6),
+                            egui::Stroke::new(if filter_focused { 1.4 } else { 1.0 }, border_col),
+                            egui::StrokeKind::Inside,
+                        ),
+                    ]),
+                );
+                if filter_changed {
                     self.rebuild_tree();
                 }
                 ui.add_space(6.0);
@@ -5456,14 +5924,34 @@ impl eframe::App for App {
         let mut usage_request = None;
         let mut graph_request = None;
         let mut document_area = None;
+        let mut welcome_action: Option<WelcomeAction> = None;
         egui::CentralPanel::default().show(ctx, |ui| {
+            // Subtle 3D layering shadows along the top toolbar and left sidebar edges.
+            let panel_rect = ui.max_rect();
+            let dark = ui.visuals().dark_mode;
+            crate::ui_style::paint_bottom_shadow(
+                ui.painter(),
+                panel_rect.x_range(),
+                panel_rect.top(),
+                dark,
+            );
+            crate::ui_style::paint_right_shadow(
+                ui.painter(),
+                panel_rect.left(),
+                panel_rect.y_range(),
+                dark,
+            );
             if self.tabs.is_empty() {
-                ui.add_space(75.0);
-                ui.vertical_centered(|ui| {
-                    ui.heading("Inspect code and package contents");
-                    ui.label("Select a class, resource, or asset from the project tree.");
-                    ui.weak("Native Rust · alpha Java / DEX disassembly · assets");
-                });
+                welcome_action = render_welcome_state(
+                    ui,
+                    self.toolbar_icon.as_ref(),
+                    self.package_name.as_deref(),
+                    self.path.as_deref(),
+                    self.project.as_deref(),
+                    self.loading_project,
+                    self.busy,
+                    self.engine.is_some(),
+                );
             } else {
                 let top = ui.cursor().min.y;
                 let width = ui.available_width();
@@ -5708,6 +6196,24 @@ impl eframe::App for App {
                 }
             }
         });
+        if let Some(action) = welcome_action {
+            match action {
+                WelcomeAction::Apk => self.pick_open_file(ctx),
+                WelcomeAction::Project => self.pick_open_project_dir(ctx),
+                WelcomeAction::Plugins => self.open_plugins(ctx),
+                WelcomeAction::Search => self.search.open_mode(SearchMode::Code),
+                WelcomeAction::Preferences => {
+                    self.preferences_window.visible = true;
+                    ctx.send_viewport_cmd_to(
+                        crate::preferences_window::viewport_id(),
+                        egui::ViewportCommand::Focus,
+                    );
+                }
+                WelcomeAction::ManifestSummary(index) => {
+                    self.open_manifest_summary(index, ctx);
+                }
+            }
+        }
         if let Some((image, stem)) = self.region_screenshot(ctx, document_area) {
             self.save_screenshot(image, stem, ctx);
         }
@@ -5797,6 +6303,462 @@ impl Drop for App {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+enum WelcomeAction {
+    Apk,
+    Project,
+    Plugins,
+    Search,
+    Preferences,
+    ManifestSummary(usize),
+}
+
+fn welcome_action_tile(
+    ui: &mut egui::Ui,
+    width: f32,
+    icon: Icon,
+    title: &str,
+    subtitle: &str,
+    enabled: bool,
+) -> bool {
+    let dark = ui.visuals().dark_mode;
+    let height = 56.0;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, height),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let rounding = egui::CornerRadius::same(8);
+    if hovered && !pressed {
+        ui.painter().rect_filled(
+            rect.translate(egui::vec2(0.0, 1.4)),
+            rounding,
+            egui::Color32::from_black_alpha(if dark { 85 } else { 24 }),
+        );
+    }
+    let fill = if !enabled {
+        ui.visuals().panel_fill.gamma_multiply(0.65)
+    } else if pressed {
+        ui.visuals().selection.bg_fill
+    } else if hovered {
+        ui.visuals().faint_bg_color
+    } else {
+        ui.visuals().panel_fill
+    };
+    let border_col = if hovered {
+        ui.visuals().selection.stroke.color.gamma_multiply(0.55)
+    } else {
+        ui.visuals().widgets.noninteractive.bg_stroke.color
+    };
+    ui.painter().rect_filled(rect, rounding, fill);
+    ui.painter().rect_stroke(
+        rect,
+        rounding,
+        egui::Stroke::new(1.0, border_col),
+        egui::StrokeKind::Inside,
+    );
+    let y_shift = if pressed { 0.8 } else { 0.0 };
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 22.0, rect.center().y + y_shift),
+        egui::vec2(22.0, 22.0),
+    );
+    ui.add_enabled_ui(enabled, |ui| {
+        icons::paint(ui, icon_rect, icon);
+    });
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 42.0, rect.top() + 9.0 + y_shift),
+        egui::pos2(rect.right() - 10.0, rect.bottom() - 8.0 + y_shift),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+        ui.set_clip_rect(text_rect);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let title_col = if enabled {
+                ui.visuals().text_color()
+            } else {
+                ui.visuals().weak_text_color().gamma_multiply(0.6)
+            };
+            let sub_col = if enabled {
+                ui.visuals().weak_text_color()
+            } else {
+                ui.visuals().weak_text_color().gamma_multiply(0.5)
+            };
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(title)
+                        .strong()
+                        .size(13.0)
+                        .color(title_col),
+                )
+                .selectable(false)
+                .truncate(),
+            );
+            ui.add(
+                egui::Label::new(egui::RichText::new(subtitle).size(11.0).color(sub_col))
+                    .selectable(false)
+                    .truncate(),
+            );
+        });
+    });
+    enabled && response.clicked()
+}
+
+fn welcome_stat_pill(ui: &mut egui::Ui, icon: Icon, count: usize, label: &str) {
+    let (fill, border, text_col) = crate::ui_style::pill_colors(ui);
+    let frame = egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(9, 4));
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let (ir, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            icons::paint(ui, ir, icon);
+            ui.label(
+                egui::RichText::new(format_count(count))
+                    .strong()
+                    .size(12.0)
+                    .color(ui.visuals().text_color()),
+            );
+            ui.label(egui::RichText::new(label).size(12.0).color(text_col));
+        });
+    });
+}
+
+fn shortcut_chip(ui: &mut egui::Ui, keys: &str, label: &str) {
+    let dark = ui.visuals().dark_mode;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        egui::Frame::new()
+            .fill(ui.visuals().panel_fill)
+            .stroke(egui::Stroke::new(
+                1.0,
+                ui.visuals().widgets.noninteractive.bg_stroke.color,
+            ))
+            .corner_radius(egui::CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(5, 1))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(keys)
+                        .size(11.0)
+                        .strong()
+                        .color(if dark {
+                            ui.visuals().text_color()
+                        } else {
+                            ui.visuals().weak_text_color()
+                        }),
+                );
+            });
+        ui.label(
+            egui::RichText::new(label)
+                .size(11.5)
+                .color(ui.visuals().weak_text_color()),
+        );
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_welcome_state(
+    ui: &mut egui::Ui,
+    logo: Option<&egui::TextureHandle>,
+    package_name: Option<&str>,
+    path: Option<&std::path::Path>,
+    project: Option<&Project>,
+    loading_project: bool,
+    busy: bool,
+    engine_ready: bool,
+) -> Option<WelcomeAction> {
+    let mut chosen = None;
+    let dark = ui.visuals().dark_mode;
+    let avail_w = ui.available_width();
+    let avail_h = ui.available_height();
+    let card_w = (avail_w - 40.0).clamp(280.0, 560.0);
+    let top_pad = ((avail_h - 370.0) * 0.35).clamp(20.0, 92.0);
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add_space(top_pad);
+            ui.horizontal(|ui| {
+                let side_pad = ((ui.available_width() - card_w) * 0.5).max(8.0);
+                ui.add_space(side_pad);
+
+                let card_inner_w = (card_w - 48.0).max(220.0);
+                let bg_idx = ui.painter().add(egui::Shape::Noop);
+                let frame_resp = egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(24, 22))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(card_inner_w);
+                            ui.vertical_centered(|ui| {
+                            if let Some(proj) = project {
+                                let file_name = path
+                                    .and_then(|p| p.file_name())
+                                    .map(|n| n.to_string_lossy().into_owned());
+                                let title = package_name
+                                    .map(str::to_owned)
+                                    .or(file_name)
+                                    .unwrap_or_else(|| "Loaded project".to_owned());
+                                ui.label(
+                                    egui::RichText::new(&title)
+                                        .strong()
+                                        .size(20.0)
+                                        .color(ui.visuals().text_color()),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Select a class, resource, or asset from the sidebar, or start with a quick action:",
+                                    )
+                                    .size(12.5)
+                                    .color(ui.visuals().weak_text_color()),
+                                );
+                                ui.add_space(12.0);
+                                let assets_count = proj
+                                    .resources
+                                    .iter()
+                                    .filter(|r| r.starts_with("assets/") || r.contains("/assets/"))
+                                    .count();
+                                let res_count = proj
+                                    .resources
+                                    .iter()
+                                    .filter(|r| r.starts_with("res/") || r.contains("/res/"))
+                                    .count();
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                                    welcome_stat_pill(ui, Icon::Classes, proj.classes.len(), "classes");
+                                    welcome_stat_pill(ui, Icon::Resources, res_count, "resources");
+                                    welcome_stat_pill(ui, Icon::Assets, assets_count, "assets");
+                                });
+                            } else {
+                                if let Some(tex) = logo {
+                                    ui.add(
+                                        egui::Image::new((tex.id(), egui::vec2(52.0, 52.0)))
+                                            .corner_radius(egui::CornerRadius::same(12)),
+                                    );
+                                    ui.add_space(8.0);
+                                }
+                                ui.label(
+                                    egui::RichText::new("RDX")
+                                        .strong()
+                                        .size(22.0)
+                                        .color(ui.visuals().text_color()),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(if loading_project {
+                                        "Opening package and indexing contents…"
+                                    } else {
+                                        "Native Android APK, XAPK, DEX & project inspector"
+                                    })
+                                    .size(13.0)
+                                    .color(ui.visuals().weak_text_color()),
+                                );
+                            }
+                        });
+
+                        ui.add_space(18.0);
+
+                        // 2-column quick action tile grid.
+                        let two_col = card_inner_w >= 390.0;
+                        let gap = 10.0;
+                        let tile_w = if two_col {
+                            ((card_inner_w - gap) * 0.5).floor()
+                        } else {
+                            card_inner_w
+                        };
+
+                        if let Some(proj) = project {
+                            let manifest_idx = proj
+                                .resources
+                                .iter()
+                                .position(|r| is_manifest_path(r));
+                            let can_inspect = engine_ready && !busy;
+                            let mut draw_row = |ui: &mut egui::Ui,
+                                                a: (Icon, &str, &str, bool, Option<WelcomeAction>),
+                                                b: (Icon, &str, &str, bool, Option<WelcomeAction>)| {
+                                if two_col {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        if welcome_action_tile(ui, tile_w, a.0, a.1, a.2, a.3) {
+                                            chosen = a.4;
+                                        }
+                                        if welcome_action_tile(ui, tile_w, b.0, b.1, b.2, b.3) {
+                                            chosen = b.4;
+                                        }
+                                    });
+                                } else {
+                                    if welcome_action_tile(ui, tile_w, a.0, a.1, a.2, a.3) {
+                                        chosen = a.4;
+                                    }
+                                    ui.add_space(8.0);
+                                    if welcome_action_tile(ui, tile_w, b.0, b.1, b.2, b.3) {
+                                        chosen = b.4;
+                                    }
+                                }
+                            };
+                            draw_row(
+                                ui,
+                                (
+                                    Icon::Manifest,
+                                    "Manifest Summary",
+                                    "Exported components & deep links",
+                                    can_inspect && manifest_idx.is_some(),
+                                    manifest_idx.map(WelcomeAction::ManifestSummary),
+                                ),
+                                (
+                                    Icon::Search,
+                                    "Code Search",
+                                    "Search classes, strings & resources",
+                                    can_inspect,
+                                    Some(WelcomeAction::Search),
+                                ),
+                            );
+                            ui.add_space(8.0);
+                            draw_row(
+                                ui,
+                                (
+                                    Icon::Plugin,
+                                    "Run Plugins",
+                                    "WebView, Intent & dependency audits",
+                                    true,
+                                    Some(WelcomeAction::Plugins),
+                                ),
+                                (
+                                    Icon::Open,
+                                    "Open Another APK…",
+                                    "Switch to a different package",
+                                    !busy,
+                                    Some(WelcomeAction::Apk),
+                                ),
+                            );
+                        } else {
+                            let mut draw_row = |ui: &mut egui::Ui,
+                                                a: (Icon, &str, &str, bool, WelcomeAction),
+                                                b: (Icon, &str, &str, bool, WelcomeAction)| {
+                                if two_col {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        if welcome_action_tile(ui, tile_w, a.0, a.1, a.2, a.3) {
+                                            chosen = Some(a.4);
+                                        }
+                                        if welcome_action_tile(ui, tile_w, b.0, b.1, b.2, b.3) {
+                                            chosen = Some(b.4);
+                                        }
+                                    });
+                                } else {
+                                    if welcome_action_tile(ui, tile_w, a.0, a.1, a.2, a.3) {
+                                        chosen = Some(a.4);
+                                    }
+                                    ui.add_space(8.0);
+                                    if welcome_action_tile(ui, tile_w, b.0, b.1, b.2, b.3) {
+                                        chosen = Some(b.4);
+                                    }
+                                }
+                            };
+                            draw_row(
+                                ui,
+                                (
+                                    Icon::Open,
+                                    "Open APK / DEX…",
+                                    "Inspect .apk, .xapk, .apks, or .dex",
+                                    !busy,
+                                    WelcomeAction::Apk,
+                                ),
+                                (
+                                    Icon::Folder,
+                                    "Open Saved Project…",
+                                    "Resume a cached .rdxproj bundle",
+                                    !busy,
+                                    WelcomeAction::Project,
+                                ),
+                            );
+                            ui.add_space(8.0);
+                            draw_row(
+                                ui,
+                                (
+                                    Icon::Plugin,
+                                    "Manage Plugins",
+                                    "WebView, Intent & dependency audits",
+                                    true,
+                                    WelcomeAction::Plugins,
+                                ),
+                                (
+                                    Icon::Settings,
+                                    "Preferences",
+                                    "Themes, code fonts & fallback engine",
+                                    true,
+                                    WelcomeAction::Preferences,
+                                ),
+                            );
+                        }
+
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+
+                        let (k_open, k_search, k_find, k_nav) = if cfg!(target_os = "macos") {
+                            ("Cmd+O", "Cmd+Shift+F", "Cmd+F", "Opt+Left/Right")
+                        } else {
+                            ("Ctrl+O", "Ctrl+Shift+F", "Ctrl+F", "Alt+Left/Right")
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(12.0, 6.0);
+                            shortcut_chip(ui, k_open, "Open");
+                            shortcut_chip(ui, k_search, "Code Search");
+                            shortcut_chip(ui, k_find, "Find");
+                            shortcut_chip(ui, k_nav, "History");
+                        });
+
+                        if project.is_none() {
+                            ui.add_space(10.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Tip: Drag and drop an APK, XAPK, DEX, or .rdxproj onto this window to open it.",
+                                    )
+                                    .size(11.0)
+                                    .color(ui.visuals().weak_text_color()),
+                                );
+                            });
+                        }
+                        });
+                    });
+
+                let cr = frame_resp.response.rect;
+                let rounding = egui::CornerRadius::same(12);
+                ui.painter().set(
+                    bg_idx,
+                    egui::Shape::Vec(vec![
+                        egui::Shape::rect_filled(
+                            cr.translate(egui::vec2(0.0, 3.0)),
+                            rounding,
+                            egui::Color32::from_black_alpha(if dark { 95 } else { 22 }),
+                        ),
+                        egui::Shape::rect_filled(cr, rounding, ui.visuals().window_fill),
+                        egui::Shape::rect_stroke(
+                            cr,
+                            rounding,
+                            egui::Stroke::new(
+                                1.0,
+                                ui.visuals().widgets.noninteractive.bg_stroke.color,
+                            ),
+                            egui::StrokeKind::Inside,
+                        ),
+                    ]),
+                );
+            });
+            ui.add_space(24.0);
+        });
+
+    chosen
 }
 
 fn restored_interface_theme(settings: &Settings) -> egui::ThemePreference {
@@ -6358,6 +7320,7 @@ mod settings_tests {
             render_recovery: Default::default(),
             toolbar_icon: None,
             application_icon: None,
+            package_name: None,
             mcp_server: None,
             show_mcp: false,
             mcp_error: String::new(),
@@ -9066,5 +10029,216 @@ mod settings_tests {
         assert_eq!(format_memory_usage(1536 * 1024 * 1024), "usage: 1.50 GB");
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         assert!(process_memory_bytes().is_some_and(|bytes| bytes > 0));
+    }
+
+    #[test]
+    fn sidebar_filter_and_header_card_do_not_expand_side_panel() {
+        let mut filter = String::from("test_query_with_many_characters");
+        let title = "com.example.very.long.package.name.app";
+        let subtitle = "com.example.very.long.package.name.apk · 32,806 classes";
+        let ctx = egui::Context::default();
+        let mut run_frame = |events: Vec<egui::Event>| -> egui::Rect {
+            let mut panel_rect = egui::Rect::NOTHING;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                let resp = egui::SidePanel::left("project_test_panel")
+                    .default_width(260.0)
+                    .width_range(200.0..=440.0)
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        let panel_left = ui.max_rect().left();
+                        let panel_w = ui.max_rect().width();
+                        let cr = egui::Rect::from_min_size(
+                            egui::pos2(panel_left, ui.cursor().top()),
+                            egui::vec2(panel_w, 44.0),
+                        );
+                        ui.allocate_exact_size(egui::vec2(0.0, 44.0), egui::Sense::hover());
+                        let inner_rect = cr.shrink2(egui::vec2(9.0, 6.0));
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+                            ui.set_clip_rect(inner_rect);
+                            ui.add(egui::Label::new(title).truncate());
+                            ui.add(egui::Label::new(subtitle).truncate());
+                        });
+                        let sr = egui::Rect::from_min_size(
+                            egui::pos2(panel_left, ui.cursor().top()),
+                            egui::vec2(panel_w, 28.0),
+                        );
+                        ui.allocate_exact_size(egui::vec2(0.0, 28.0), egui::Sense::hover());
+                        let edit_rect = egui::Rect::from_min_max(
+                            egui::pos2(sr.left() + 26.0, sr.top() + 5.0),
+                            egui::pos2(
+                                (sr.right() - 26.0).max(sr.left() + 40.0),
+                                sr.bottom() - 4.0,
+                            ),
+                        );
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(edit_rect), |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut filter)
+                                    .frame(false)
+                                    .margin(egui::Margin::ZERO)
+                                    .desired_width(edit_rect.width()),
+                            );
+                        });
+                        egui::ScrollArea::both()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.label("Classes");
+                            });
+                    });
+                panel_rect = resp.response.rect;
+                egui::CentralPanel::default().show(ctx, |_| {});
+            });
+            panel_rect
+        };
+
+        let mut widths = Vec::new();
+        for _ in 0..12 {
+            widths.push(run_frame(Vec::new()).width());
+        }
+        assert!(
+            widths
+                .iter()
+                .all(|&w| (w - widths[0]).abs() < 0.5 && w <= 262.0),
+            "sidebar width drifted across frames: {widths:?}"
+        );
+
+        // Simulate dragging the resize handle left from ~260px down to 210px, then right to 330px.
+        let edge_x = widths[0];
+        let _ = run_frame(vec![egui::Event::PointerMoved(egui::pos2(edge_x, 200.0))]);
+        let _ = run_frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(edge_x, 200.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = run_frame(vec![egui::Event::PointerMoved(egui::pos2(210.0, 200.0))]);
+        let shrunk = run_frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(210.0, 200.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }])
+        .width();
+        assert!(
+            shrunk <= 220.0,
+            "expected sidebar to shrink smoothly when dragged left, got {shrunk}"
+        );
+
+        // Now click inside the search box, type text, and verify width stays locked at `shrunk`.
+        let _ = run_frame(vec![
+            egui::Event::PointerMoved(egui::pos2(60.0, 62.0)),
+            egui::Event::PointerButton {
+                pos: egui::pos2(60.0, 62.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: egui::pos2(60.0, 62.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Text("extra_chars".into()),
+        ]);
+        for _ in 0..5 {
+            let w = run_frame(Vec::new()).width();
+            assert!(
+                (w - shrunk).abs() < 1.0,
+                "sidebar width changed after focusing/typing in filter: expected ~{shrunk}, got {w}"
+            );
+        }
+
+        // Finally drag right from `shrunk` up to 330px and verify it grows cleanly.
+        let _ = run_frame(vec![egui::Event::PointerMoved(egui::pos2(shrunk, 200.0))]);
+        let _ = run_frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(shrunk, 200.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = run_frame(vec![egui::Event::PointerMoved(egui::pos2(330.0, 200.0))]);
+        let grown = run_frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(330.0, 200.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }])
+        .width();
+        assert!(
+            (320.0..=340.0).contains(&grown),
+            "expected sidebar to grow smoothly when dragged right, got {grown}"
+        );
+    }
+
+    #[test]
+    fn welcome_state_renders_cleanly_for_empty_and_loaded_projects() {
+        let project = Project {
+            classes: vec!["demo.MainActivity".into(), "demo.Helper".into()],
+            resources: vec![
+                "AndroidManifest.xml".into(),
+                "res/layout/main.xml".into(),
+                "assets/config.json".into(),
+            ],
+        };
+        for dark in [true, false] {
+            for width in [420.0_f32, 960.0] {
+                for loaded in [false, true] {
+                    let ctx = egui::Context::default();
+                    ctx.set_visuals(if dark {
+                        egui::Visuals::dark()
+                    } else {
+                        egui::Visuals::light()
+                    });
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 720.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let output = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = render_welcome_state(
+                                ui,
+                                None,
+                                loaded.then_some("demo.app"),
+                                loaded.then_some(std::path::Path::new("/tmp/demo.apk")),
+                                loaded.then_some(&project),
+                                false,
+                                false,
+                                loaded,
+                            );
+                        });
+                    });
+                    assert!(
+                        !output.shapes.is_empty(),
+                        "expected painted welcome state for dark={dark}, width={width}, loaded={loaded}"
+                    );
+                    let card_rect = output
+                        .shapes
+                        .iter()
+                        .filter_map(|clipped| match &clipped.shape {
+                            egui::Shape::Vec(v) if v.len() == 3 => {
+                                Some(v[1].visual_bounding_rect())
+                            }
+                            _ => None,
+                        })
+                        .find(|r| r.width() >= 260.0 && r.width() <= 580.0)
+                        .expect("expected welcome card rect");
+                    assert!(
+                        (200.0..=520.0).contains(&card_rect.height()),
+                        "welcome card height out of bounds: {card_rect:?} (width={width}, loaded={loaded})"
+                    );
+                }
+            }
+        }
     }
 }

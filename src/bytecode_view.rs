@@ -72,11 +72,34 @@ impl State {
     /// The status row lays out controls from right to left, starting at the tip.
     pub fn tabs(&mut self, ui: &mut egui::Ui, input: Input<'_>) -> Option<usize> {
         let active = self.view.is_some();
-        if tab(ui, "Bytecode", active)
-            .on_hover_text("Original Dalvik opcodes, Smali and binary")
-            .clicked()
-            && !active
-        {
+        let dark = ui.visuals().dark_mode;
+        let mut clicked_bytecode = false;
+        let mut clicked_java = false;
+        let _frame_resp = egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .stroke(egui::Stroke::new(
+                1.0,
+                if dark {
+                    egui::Color32::from_rgb(56, 66, 82)
+                } else {
+                    egui::Color32::from_rgb(212, 220, 232)
+                },
+            ))
+            .corner_radius(egui::CornerRadius::same(7))
+            .inner_margin(egui::Margin::symmetric(2, 1))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if tab(ui, "Bytecode", active)
+                    .on_hover_text("Original Dalvik opcodes, Smali and binary")
+                    .clicked()
+                {
+                    clicked_bytecode = true;
+                }
+                if tab(ui, "Java", !active).clicked() {
+                    clicked_java = true;
+                }
+            });
+        if clicked_bytecode && !active {
             let declarations = anchors(input.source, input.links, &self.spans);
             self.view = Some(Box::new(View::start(
                 ui.ctx().clone(),
@@ -84,7 +107,7 @@ impl State {
                 declarations,
             )));
         }
-        if tab(ui, "Java", !active).clicked() && active {
+        if clicked_java && active {
             let target = self
                 .view
                 .as_ref()
@@ -110,24 +133,51 @@ impl State {
 }
 
 fn tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let dark = ui.visuals().dark_mode;
     let accent = ui.visuals().selection.stroke.color;
-    let text = egui::RichText::new(label).text_style(egui::TextStyle::Button);
-    let text = if active {
-        text.strong().color(accent)
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let color = if active {
+        accent
     } else {
-        text
+        ui.visuals().weak_text_color()
     };
-    let response = ui.add(egui::Button::new(text).stroke(egui::Stroke::NONE));
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, egui::Color32::PLACEHOLDER);
+    let pad_x = 8.0;
+    let size = egui::vec2(galley.size().x + pad_x * 2.0, 22.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let rounding = egui::CornerRadius::same(5);
     if active {
-        ui.painter().hline(
-            response
-                .rect
-                .shrink(ui.spacing().button_padding.x)
-                .x_range(),
-            response.rect.bottom() - 2.0,
-            egui::Stroke::new(2.0_f32, accent),
+        ui.painter().rect_filled(
+            rect.translate(egui::vec2(0.0, 1.0)),
+            rounding,
+            egui::Color32::from_black_alpha(if dark { 85 } else { 26 }),
+        );
+        ui.painter()
+            .rect_filled(rect, rounding, ui.visuals().window_fill);
+        ui.painter().rect_stroke(
+            rect,
+            rounding,
+            egui::Stroke::new(1.0, accent.gamma_multiply(0.35)),
+            egui::StrokeKind::Inside,
+        );
+    } else if response.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            rounding,
+            if dark {
+                egui::Color32::from_rgb(48, 57, 72)
+            } else {
+                egui::Color32::from_rgb(224, 232, 244)
+            },
         );
     }
+    let text_pos = egui::pos2(rect.left() + pad_x, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(text_pos, galley, color);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label)
+    });
     response
 }
 

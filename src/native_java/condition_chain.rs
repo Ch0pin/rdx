@@ -50,7 +50,41 @@ fn constant_width(code: &DexCode, pc: usize) -> Option<usize> {
     }
 }
 
+// Scoped to a single render graph. Keep raw DEX analysis separate from
+// the canonical front end, whose CFG can have different edge rules.
+// Cache failed analyses too, so another branch never retries the same work.
+#[derive(Default)]
+pub(crate) struct BranchAnalysis {
+    ir: std::cell::OnceCell<anyhow::Result<DecodedMethod>>,
+    cfg: std::cell::OnceCell<Option<ControlFlowGraph>>,
+    ssa: std::cell::OnceCell<Option<Box<SsaMethod>>>,
+}
+
+impl BranchAnalysis {
+    pub(crate) fn decoded(&self, code: &DexCode) -> anyhow::Result<&DecodedMethod> {
+        self.ir
+            .get_or_init(|| DecodedMethod::decode(code))
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error:#}"))
+    }
+
+    pub(crate) fn cfg(&self, code: &DexCode) -> Option<&ControlFlowGraph> {
+        self.cfg
+            .get_or_init(|| ControlFlowGraph::build(code).ok())
+            .as_ref()
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn plan(code: &DexCode, start: usize) -> Option<Plan> {
+    plan_with_analysis(code, start, &BranchAnalysis::default())
+}
+
+pub(crate) fn plan_with_analysis(
+    code: &DexCode,
+    start: usize,
+    analysis: &BranchAnalysis,
+) -> Option<Plan> {
     let opcode_at = |pc: usize| code.instructions.get(pc).map(|word| *word as u8);
     let target_at = |pc: usize| -> Option<usize> {
         if !matches!(opcode_at(pc)?, 0x32..=0x3d) {
@@ -85,7 +119,7 @@ pub(crate) fn plan(code: &DexCode, start: usize) -> Option<Plan> {
     {
         return None;
     }
-    let ir = DecodedMethod::decode(code).ok()?;
+    let ir = analysis.decoded(code).ok()?;
     let first = ir
         .instructions
         .binary_search_by_key(&start, |i| i.pc)
@@ -171,7 +205,7 @@ pub(crate) fn plan(code: &DexCode, start: usize) -> Option<Plan> {
     if branches.len() < 2 || (!inverted && fallthrough >= target) || !is_instruction(target) {
         return None;
     }
-    let cfg = ControlFlowGraph::build(code).ok()?;
+    let cfg = analysis.cfg(code)?;
     if cfg.blocks.len() > 512 {
         return None;
     }
@@ -228,7 +262,10 @@ pub(crate) fn plan(code: &DexCode, start: usize) -> Option<Plan> {
     if !constants.is_empty() {
         // Each constant is read by the next branch alone and reaches no merge,
         // so evaluating it on every chain path is unobservable.
-        let ssa = SsaMethod::build(code, &ir, &cfg).ok()?;
+        let ssa = analysis
+            .ssa
+            .get_or_init(|| SsaMethod::build(code, ir, cfg).ok().map(Box::new))
+            .as_deref()?;
         for constant in &constants {
             let register = constant.writes[0].register;
             let consumer = branches.iter().find(|branch| branch.pc > constant.pc)?;

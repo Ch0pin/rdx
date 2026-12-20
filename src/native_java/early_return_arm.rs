@@ -30,13 +30,24 @@ pub(crate) fn select(code: &DexCode, branch: usize, stop: usize) -> Option<Plan>
     select_decoded(&ir, &cfg, branch, stop)
 }
 
+pub(crate) fn eligible(code: &DexCode) -> bool {
+    code.tries == 0 && code.try_regions.is_empty() && code.instructions.len() <= 4096
+}
+
+#[cfg(test)]
+#[allow(dead_code)] // Standalone proof fixtures.
 pub(crate) fn sequence(code: &DexCode, branch: usize, stop: usize) -> Option<Vec<Plan>> {
-    if code.tries != 0 || !code.try_regions.is_empty() || code.instructions.len() > 4096 {
+    if !eligible(code) {
         return None;
     }
     let ir = DecodedMethod::decode(code).ok()?;
     let cfg = ControlFlowGraph::build(code).ok()?;
     sequence_decoded(&ir, &cfg, branch, stop)
+}
+
+fn instruction_at(ir: &DecodedMethod, pc: usize) -> Option<&crate::native_ir::Instruction> {
+    let index = ir.instructions.binary_search_by_key(&pc, |i| i.pc).ok()?;
+    ir.instructions.get(index)
 }
 
 pub(crate) fn sequence_decoded(
@@ -78,7 +89,7 @@ fn next_guard(
         if pc >= stop {
             return None;
         }
-        let i = ir.instructions.iter().find(|i| i.pc == pc)?;
+        let i = instruction_at(ir, pc)?;
         if matches!(i.opcode, 0x32..=0x3d) {
             return Some(pc);
         }
@@ -136,7 +147,7 @@ pub(crate) fn select_decoded(
     {
         return None;
     }
-    let instruction = ir.instructions.iter().find(|i| i.pc == branch)?;
+    let instruction = instruction_at(ir, branch)?;
     if !matches!(instruction.opcode, 0x32..=0x3d) || instruction.width != 2 {
         return None;
     }
@@ -167,7 +178,7 @@ pub(crate) fn select_decoded(
         return None;
     }
     for (index, &pc) in path.iter().enumerate() {
-        let instruction = ir.instructions.iter().find(|i| i.pc == pc)?;
+        let instruction = instruction_at(ir, pc)?;
         let b = &cfg.blocks[*cfg.block_at.get(&pc)?];
         let expected = path.get(index + 1).copied();
         if let Some(next) = expected {
@@ -187,10 +198,10 @@ pub(crate) fn select_decoded(
         }
     }
     let last = *path.last()?;
-    let width = ir.instructions.iter().find(|i| i.pc == last)?.width;
+    let width = instruction_at(ir, last)?.width;
     let decoded = path
         .iter()
-        .map(|pc| ir.instructions.iter().find(|i| i.pc == *pc).cloned())
+        .map(|pc| instruction_at(ir, *pc).cloned())
         .collect::<Option<Vec<_>>>()?;
     Some(Plan {
         branch,
@@ -209,7 +220,7 @@ fn pure_tail(ir: &DecodedMethod, mut pc: usize, stop: usize) -> Option<Vec<usize
         if pc >= stop {
             return None;
         }
-        let instruction = ir.instructions.iter().find(|i| i.pc == pc)?;
+        let instruction = instruction_at(ir, pc)?;
         let op = instruction.opcode;
         let width = instruction.width;
         if width == 0

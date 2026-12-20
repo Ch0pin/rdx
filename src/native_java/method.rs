@@ -4652,6 +4652,7 @@ type RegionLiveness = (
 );
 
 struct Graph {
+    branch_analysis: condition_chain::BranchAnalysis,
     local_sequence_floor: usize,
     reserved_names: std::sync::Arc<std::collections::HashSet<String>>,
     front_end: Option<crate::native_method::MethodFrontEnd>,
@@ -5704,6 +5705,7 @@ impl Graph {
         Self {
             local_sequence_floor: 0,
             reserved_names: Default::default(),
+            branch_analysis: Default::default(),
             front_end: None,
             shared_cfg: None,
             loop_entry_copy: None,
@@ -9928,12 +9930,10 @@ fn reconstruct_inner(
             }
         }
     }
-    let owned_ir;
     let ir = if let Some(front) = &graph.front_end {
         &front.ir
     } else {
-        owned_ir = crate::native_ir::DecodedMethod::decode(code)?;
-        &owned_ir
+        graph.branch_analysis.decoded(code)?
     };
     let mut descriptors =
         std::collections::BTreeSet::from([class.descriptor.clone(), method.return_type.clone()]);
@@ -17704,7 +17704,18 @@ fn render(
                     if let (Some(front), Some(cfg)) = (&graph.front_end, &graph.shared_cfg) {
                         early_return_arm::sequence_decoded(&front.ir, cfg, pc, stop)
                     } else {
-                        early_return_arm::sequence(method.code.as_ref().unwrap(), pc, stop)
+                        let code = method.code.as_ref().unwrap();
+                        early_return_arm::eligible(code)
+                            .then(|| {
+                                let analysis = &graph.branch_analysis;
+                                early_return_arm::sequence_decoded(
+                                    analysis.decoded(code).ok()?,
+                                    analysis.cfg(code)?,
+                                    pc,
+                                    stop,
+                                )
+                            })
+                            .flatten()
                     }
                     .filter(|plans| {
                         plans.iter().all(|plan| {
@@ -17777,7 +17788,13 @@ fn render(
                 }
             }
             let chain = initialized
-                .then(|| condition_chain::plan(method.code.as_ref().unwrap(), pc))
+                .then(|| {
+                    condition_chain::plan_with_analysis(
+                        method.code.as_ref().unwrap(),
+                        pc,
+                        &graph.branch_analysis,
+                    )
+                })
                 .flatten()
                 .filter(|chain| chain.fallthrough <= stop && chain.target <= stop);
             let (condition, inverse, fallthrough, yes_stop, join, yes_conditional_return) =

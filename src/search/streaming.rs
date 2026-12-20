@@ -2,7 +2,7 @@
 use super::*;
 use std::time::{Duration, Instant};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Condvar, Mutex, mpsc},
 };
 
@@ -25,6 +25,14 @@ enum Outcome {
     },
 }
 
+// Source already on disk or ruled out by the index. Keep only one byte per
+// position (including holes for pending renders) while a slow head runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Marker {
+    Cached,
+    Rejected,
+}
+
 /// Outcomes resolve in completion order and report in class order, so hit
 /// order and counters match a serial scan. Future classes hold cache markers,
 /// or byte-budgeted source when disk admission fails, never computed hit lists.
@@ -32,6 +40,8 @@ enum Outcome {
 /// unreported so a continuation can report the rest of its matches.
 struct Reporter {
     completed: BTreeMap<usize, Outcome>,
+    markers: VecDeque<Option<Marker>>,
+    marked: usize,
     next: usize,
     last_progress: Instant,
     limit: usize,
@@ -49,6 +59,8 @@ impl Reporter {
     fn new(limit: usize, skip: usize) -> Self {
         Self {
             completed: BTreeMap::new(),
+            markers: VecDeque::new(),
+            marked: 0,
             next: 0,
             last_progress: Instant::now(),
             limit,
@@ -114,11 +126,42 @@ impl Reporter {
         }
     }
     fn buffer(&mut self, index: usize, outcome: Outcome) {
-        self.completed.insert(index, outcome);
+        let marker = match outcome {
+            Outcome::Cached => Marker::Cached,
+            Outcome::Rejected => Marker::Rejected,
+            other => {
+                self.completed.insert(index, other);
+                return;
+            }
+        };
+        let offset = index - self.next;
+        if self.markers.len() <= offset {
+            self.markers.resize(offset + 1, None);
+        }
+        debug_assert!(self.markers[offset].is_none());
+        self.markers[offset] = Some(marker);
+        self.marked += 1;
     }
+
+    fn take_head(&mut self) -> Option<Outcome> {
+        if let Some(marker) = self.markers.front_mut().and_then(Option::take) {
+            self.marked -= 1;
+            return Some(match marker {
+                Marker::Cached => Outcome::Cached,
+                Marker::Rejected => Outcome::Rejected,
+            });
+        }
+        self.completed.remove(&self.next)
+    }
+
+    fn can_admit(&self, next: usize, in_flight: usize) -> bool {
+        next.saturating_sub(self.next) < MAX_LOOKAHEAD
+            && self.completed.len() + in_flight < MAX_PENDING_CLASSES
+    }
+
     /// Classes with a known outcome, reported or still waiting for an earlier class.
     fn resolved(&self) -> usize {
-        self.next + self.completed.len() + usize::from(self.partial.is_some())
+        self.next + self.completed.len() + self.marked + usize::from(self.partial.is_some())
     }
     /// Report contiguous outcomes in class order while the limit has room.
     fn drain(
@@ -135,12 +178,12 @@ impl Reporter {
                 self.timed_out = true;
                 return;
             }
-            let Some(outcome) = self.completed.remove(&self.next) else {
+            let Some(outcome) = self.take_head() else {
                 break;
             };
             match outcome {
                 pending @ (Outcome::Cached | Outcome::Source { .. }) => {
-                    self.completed.insert(self.next, pending);
+                    self.buffer(self.next, pending);
                     return;
                 }
                 Outcome::Rejected => cache.index_rejections += 1,
@@ -175,6 +218,7 @@ impl Reporter {
                     }
                 }
             }
+            self.markers.pop_front();
             self.next += 1;
             summary.scanned += 1;
         }
@@ -211,6 +255,9 @@ impl Reporter {
 // Bound reorder metadata as well as rendered bytes. This leaves substantially
 // more lookahead than the worker window without accumulating project-wide maps.
 const MAX_PENDING_CLASSES: usize = 4096;
+// Allow workers to keep indexing behind a costly class without increasing
+// the number of unindexed sources/errors held or the render byte budget.
+const MAX_LOOKAHEAD: usize = 4 * MAX_PENDING_CLASSES;
 
 /// Match only the next reportable class. A slow head therefore cannot cause
 /// every later class to allocate its own limit-sized hit vector.
@@ -242,7 +289,7 @@ fn drain_ready(
             return;
         }
         let index = reporter.next;
-        let Some(pending) = reporter.completed.remove(&index) else {
+        let Some(pending) = reporter.take_head() else {
             return;
         };
         let name = classes[index];
@@ -266,7 +313,7 @@ fn drain_ready(
                 (loaded, 0)
             }
             other => {
-                reporter.completed.insert(index, other);
+                reporter.buffer(index, other);
                 return;
             }
         };
@@ -637,11 +684,11 @@ pub(super) fn run_page(
                 summary.cancelled = true;
                 break;
             }
-            // Admission resolves indexed classes inline and bounds only renders
-            // in flight, so a slow render never starves the workers behind it.
+            // Disk-backed results can move farther ahead than in-memory
+            // sources while the reporter waits for the earliest render.
             while next < classes.len()
                 && in_flight.len() < window
-                && next.saturating_sub(reporter.next) < MAX_PENDING_CLASSES
+                && reporter.can_admit(next, in_flight.len())
                 && reporter.wants_more(&summary)
             {
                 interactive(engine, cache);
@@ -798,6 +845,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn slow_head_allows_compact_lookahead_and_preserves_both_bounds() {
+        let mut reporter = Reporter::new(usize::MAX, 0);
+        // Complete later jobs in reverse order, interleaving disk markers
+        // with a result that must stay in the regular reorder map.
+        for index in (1..MAX_LOOKAHEAD).rev() {
+            let outcome = match index {
+                2 => Outcome::Cached,
+                3 => Outcome::Skipped,
+                _ => Outcome::Rejected,
+            };
+            reporter.buffer(index, outcome);
+        }
+        assert_eq!(reporter.resolved(), MAX_LOOKAHEAD - 1);
+        assert_eq!(reporter.completed.len(), 1);
+        assert!(!reporter.can_admit(MAX_LOOKAHEAD, 1));
+        let mut cache = SearchCache::default();
+        let mut summary = SearchSummary::default();
+        reporter.buffer(0, Outcome::Skipped);
+        reporter.drain(&mut summary, &mut cache, &mut |_| {});
+        assert_eq!(reporter.next, 2);
+        assert!(reporter.can_admit(MAX_LOOKAHEAD, 1));
+        assert!(matches!(reporter.take_head(), Some(Outcome::Cached)));
+        reporter.buffer(2, Outcome::Skipped);
+        reporter.drain(&mut summary, &mut cache, &mut |_| {});
+        assert_eq!(summary.scanned, MAX_LOOKAHEAD);
+        assert_eq!(summary.skipped, 3);
+        assert_eq!(cache.index_rejections, MAX_LOOKAHEAD - 3);
+        assert_eq!(reporter.resolved(), MAX_LOOKAHEAD);
+        assert!(reporter.markers.is_empty());
+
+        for offset in 1..MAX_PENDING_CLASSES {
+            reporter.buffer(reporter.next + offset, Outcome::Skipped);
+        }
+        assert!(!reporter.can_admit(reporter.next + MAX_PENDING_CLASSES, 1));
+    }
+
+    #[test]
     fn slow_head_defers_matching_and_uncached_sources_keep_their_byte_reservations() {
         for disk in [true, false] {
             let names: Vec<_> = (0..33).map(|i| format!("Cached{i}")).collect();
@@ -851,14 +935,25 @@ mod tests {
                 );
             }
             // Previously these 32 classes retained 64,032 fully built hits.
-            assert_eq!(reporter.completed.len(), 32);
-            assert!(reporter.completed.values().all(|outcome| {
-                if disk {
-                    matches!(outcome, Outcome::Cached)
-                } else {
-                    matches!(outcome, Outcome::Source { .. })
-                }
-            }));
+            assert_eq!(reporter.resolved(), 32);
+            if disk {
+                assert!(reporter.completed.is_empty());
+                assert!(
+                    reporter
+                        .markers
+                        .iter()
+                        .skip(1)
+                        .all(|m| *m == Some(Marker::Cached))
+                );
+            } else {
+                assert_eq!(reporter.completed.len(), 32);
+                assert!(
+                    reporter
+                        .completed
+                        .values()
+                        .all(|o| matches!(o, Outcome::Source { .. }))
+                );
+            }
             assert_eq!(
                 budget.state.lock().unwrap().0,
                 if disk { 0 } else { charged }

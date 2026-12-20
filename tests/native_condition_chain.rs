@@ -169,6 +169,24 @@ fn constant_reload_words() -> Vec<u16> {
 }
 
 #[test]
+fn shared_branch_analysis_agrees_with_independent_plans_in_any_order() {
+    let mut class = fixture(3, 0x32);
+    let code = class.methods[0].code.as_mut().unwrap();
+    code.instructions = constant_reload_words();
+    let analysis = certificate::BranchAnalysis::default();
+    for pc in [7, 4, 1, 17, 1, 4] {
+        assert_eq!(
+            certificate::plan_with_analysis(code, pc, &analysis),
+            certificate::plan(code, pc)
+        );
+    }
+    assert!(std::ptr::eq(
+        analysis.cfg(code).unwrap(),
+        analysis.cfg(code).unwrap()
+    ));
+}
+
+#[test]
 fn constants_reloaded_between_branches_fold_into_one_disjunction() {
     let mut class = fixture(3, 0x32);
     class.methods[0].code.as_mut().unwrap().instructions = constant_reload_words();

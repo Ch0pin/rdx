@@ -763,6 +763,38 @@ fn apk_resource_files_reopen_and_index_resets() {
 }
 
 #[test]
+fn arsc_and_xml_keep_separate_decoded_string_limits() {
+    // Repeated offsets give a small input with a large decoded string pool.
+    let make_pool = |count: usize| {
+        let start = 28 + count * 4;
+        let mut bytes = chunk(1, 28, start + 16384 + 8);
+        put32(&mut bytes, 8, count as u32);
+        put32(&mut bytes, 16, 256);
+        put32(&mut bytes, 20, start as u32);
+        bytes[start..start + 4].copy_from_slice(&[0xc0, 0, 0xc0, 0]);
+        bytes[start + 4..start + 4 + 16384].fill(b'x');
+        bytes
+    };
+    let wrap = |kind, header, pool: &[u8]| {
+        let mut doc = chunk(kind, header, header + pool.len());
+        doc[header..].copy_from_slice(pool);
+        doc
+    };
+    let over_xml = make_pool(2049);
+    ResourceTable::parse(&wrap(2, 12, &over_xml)).unwrap();
+    assert!(
+        rdx::native_resources::decode(&wrap(3, 8, &over_xml))
+            .unwrap_err()
+            .to_string()
+            .contains("32 MiB")
+    );
+    let err = ResourceTable::parse(&wrap(2, 12, &make_pool(4097)))
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("64 MiB"));
+}
+
+#[test]
 fn cesu8_supplementary_characters_in_resource_values() {
     let old = table(0, false);
     let n = u32::from_le_bytes(old[16..20].try_into().unwrap()) as usize;

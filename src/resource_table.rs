@@ -77,10 +77,10 @@ fn chunk(b: &[u8], p: usize) -> Result<(u16, usize, &[u8])> {
         b.get(p..end).context("Truncated resource chunk")?,
     ))
 }
-fn strings(b: &[u8], offset: usize) -> Result<Vec<String>> {
+fn strings(b: &[u8], offset: usize, decoded_limit: usize) -> Result<Vec<String>> {
     let (kind, header, data) = chunk(b, offset)?;
     ensure!(kind == 1, "Expected resource string pool");
-    pool(data, header)
+    pool(data, header, decoded_limit)
 }
 fn config(b: &[u8]) -> String {
     if b.iter().all(|x| *x == 0) {
@@ -173,13 +173,17 @@ impl ResourceTable {
             kind == 2 && header >= 12 && b.len() == bytes.len(),
             "Invalid resource table"
         );
+        // ARSC pools contain strings across every configuration and locale.
+        // Bound each decoded pool by the chosen ARSC profile, independently
+        // of the separate XML document and retained resource-index limits.
+        let pool_limit = limits.resource_table_bytes() as usize;
         let mut global = Vec::new();
         let mut packages = Vec::new();
         let mut p = header;
         while p < b.len() {
             let (kind, h, c) = chunk(b, p)?;
             match kind {
-                1 => global = pool(c, h)?,
+                1 => global = pool(c, h, pool_limit)?,
                 0x200 => packages.push((h, c)),
                 _ => {}
             }
@@ -205,8 +209,8 @@ impl ResourceTable {
                 .collect::<Result<Vec<_>>>()?;
             let end = name.iter().position(|x| *x == 0).unwrap_or(name.len());
             let package = String::from_utf16(&name[..end])?;
-            let types = strings(b, u32_at(b, 268)? as usize)?;
-            let keys = strings(b, u32_at(b, 276)? as usize)?;
+            let types = strings(b, u32_at(b, 268)? as usize, pool_limit)?;
+            let keys = strings(b, u32_at(b, 276)? as usize, pool_limit)?;
             let type_offset = if header >= 288 { u32_at(b, 284)? } else { 0 };
             let mut p = header;
             while p < b.len() {

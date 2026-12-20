@@ -61,6 +61,23 @@ impl Node {
     }
 }
 
+/// Text in a manifest can include escapes emitted by the binary XML decoder.
+/// Only accept XML's five predefined names or legal XML 1.0 character references.
+pub fn valid_text_reference(reference: &quick_xml::events::BytesRef<'_>) -> bool {
+    quick_xml::escape::resolve_xml_entity(reference.as_ref()).is_some()
+        || matches!(
+            reference.resolve_char_ref(),
+            Ok(Some(
+                '\t'
+                | '\n'
+                | '\r'
+                | '\u{20}'..='\u{d7ff}'
+                | '\u{e000}'..='\u{fffd}'
+                | '\u{10000}'..='\u{10ffff}',
+            ))
+        )
+}
+
 fn parse(xml: &str) -> Result<Vec<Node>, String> {
     let mut reader = NsReader::from_str(xml);
     let mut nodes = Vec::new();
@@ -113,8 +130,13 @@ fn parse(xml: &str) -> Result<Vec<Node>, String> {
             Event::End(_) => {
                 stack.pop().ok_or("Unexpected closing tag")?;
             }
-            Event::DocType(_) | Event::GeneralRef(_) => {
+            Event::DocType(_) => {
                 return Err("DTD/entity declarations are unsupported".into());
+            }
+            Event::GeneralRef(reference) => {
+                if stack.is_empty() || !valid_text_reference(&reference) {
+                    return Err("Invalid or unsupported XML text reference in manifest".into());
+                }
             }
             Event::Text(text)
                 if stack.is_empty()

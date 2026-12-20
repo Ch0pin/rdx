@@ -289,9 +289,12 @@ pub fn exported_components(text: &str) -> Vec<std::ops::Range<usize>> {
                 }
                 declaration_seen = true;
             }
-            // Manifests have no character-data entity content. Attribute
-            // entities were validated and normalized above; never expand DTDs.
-            Event::DocType(_) | Event::GeneralRef(_) => return Vec::new(),
+            Event::DocType(_) => return Vec::new(),
+            Event::GeneralRef(reference)
+                if stack.is_empty() || !rdx::manifest_summary::valid_text_reference(&reference) =>
+            {
+                return Vec::new();
+            }
             Event::Text(value) if stack.is_empty() => {
                 if !value
                     .as_ref()
@@ -433,6 +436,18 @@ mod tests {
         let xml = r#"<manifest xmlns:a="http://schemas.android.com/apk/res/android"><application><provider a:name=".P"/></application><uses-sdk a:targetSdkVersion="17"/></manifest>"#;
         assert!(exported_names(xml).is_empty());
     }
+    #[test]
+    fn escaped_text_preserves_component_spans_on_both_sides() {
+        let xml = manifest(
+            "",
+            r#"<activity a:name=".First" a:exported="true">&gt;<intent-filter/></activity>
+               &#x1F680;&amp;<service a:name=".Second" a:exported="true"/>"#,
+        );
+        assert_eq!(exported_names(&xml), [".First", ".Second"]);
+        assert!(exported_components(&xml.replace("&gt;", "&#0;")).is_empty());
+        assert!(exported_components(&format!("&gt;{xml}")).is_empty());
+    }
+
     #[test]
     fn exported_preserves_unicode_entity_spans_and_disabled_flags() {
         let xml = r#"<manifest xmlns:a="http://schemas.android.com/apk/res/android"><!-- 🦀 --><application a:enabled="false"><activity a:name=".M&#97;in" a:exported="tr&#117;e" a:enabled="false"/><service a:name=".Δelta" a:exported="true"/></application></manifest>"#;

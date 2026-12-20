@@ -7,12 +7,16 @@ use rdx::{
 use std::io::{Cursor, Write};
 
 fn package(label: &str, manifest_size: usize) -> std::path::PathBuf {
+    package_with_text(label, manifest_size, "")
+}
+
+fn package_with_text(label: &str, manifest_size: usize, text: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!(
         "rdx-icon-manifest-{label}-{}.apk",
         std::process::id()
     ));
-    let mut manifest = String::from(
-        r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="test.large"><application android:icon="@7f010001"/></manifest>"#,
+    let mut manifest = format!(
+        r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="test.large"><application android:icon="@7f010001"><activity android:name=".Main">{text}<intent-filter/></activity></application></manifest>"#,
     );
     manifest.push_str(&" ".repeat(manifest_size.saturating_sub(manifest.len())));
     let mut png = Cursor::new(Vec::new());
@@ -54,6 +58,43 @@ fn table() -> ResourceTable {
         },
     );
     table
+}
+
+#[test]
+fn escaped_manifest_text_preserves_summary_and_launcher_artwork() {
+    use rdx::manifest_summary::{components, package_name, render};
+    let path = package_with_text(
+        "escaped",
+        0,
+        "&gt;&lt;&quot;&apos;&amp;&#9;&#10;&#13;&#x1F680;",
+    );
+    let container = PackageContainer::open(&path).unwrap();
+    let xml =
+        rdx::native_resources::decode(&container.read_path("AndroidManifest.xml", 4096).unwrap())
+            .unwrap();
+    assert_eq!(package_name(&xml).unwrap(), "test.large");
+    assert_eq!(components(&xml).unwrap().len(), 1);
+    assert!(
+        render(&xml, &path, "test", &table())
+            .unwrap()
+            .contains("test.large")
+    );
+    let icon = rdx::app_icon::load(&container, &table()).unwrap();
+    assert_eq!(icon.get_pixel(24, 24).0, [255, 90, 95, 255]);
+    for bad in [
+        "&custom;",
+        "&#0;",
+        "&#x1f;",
+        "&#xD800;",
+        "&#xFFFF;",
+        "&#x110000;",
+    ] {
+        assert!(package_name(&xml.replace("&gt;", bad)).is_err(), "{bad}");
+    }
+    assert!(package_name(&format!("<!DOCTYPE manifest>{xml}")).is_err());
+    assert!(package_name(&format!("{xml}&gt;")).is_err());
+    drop(container);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

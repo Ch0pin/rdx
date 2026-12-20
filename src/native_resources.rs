@@ -82,7 +82,7 @@ fn resource_utf8(bytes: &[u8]) -> Result<String> {
     }
     Ok(String::from_utf16(&units)?)
 }
-pub(crate) fn pool(b: &[u8], header: usize) -> Result<Vec<String>> {
+pub(crate) fn pool(b: &[u8], header: usize, decoded_limit: usize) -> Result<Vec<String>> {
     ensure!(header >= 28, "Invalid string pool header");
     let count = u32_at(b, 8)? as usize;
     let styles = u32_at(b, 12)? as usize;
@@ -136,8 +136,9 @@ pub(crate) fn pool(b: &[u8], header: usize) -> Result<Vec<String>> {
         };
         decoded_bytes += value.len();
         ensure!(
-            decoded_bytes <= LIMIT,
-            "Decoded XML string pool exceeds 32 MiB"
+            decoded_bytes <= decoded_limit,
+            "Decoded string pool exceeds {} MiB",
+            decoded_limit / (1024 * 1024)
         );
         output.push(value);
     }
@@ -309,7 +310,7 @@ fn decode_xml<'a>(
                     strings.is_empty() && stack.is_empty() && roots == 0,
                     "Misplaced XML string pool"
                 );
-                strings = pool(b, header)?;
+                strings = pool(b, header, LIMIT)?;
             }
             0x180 => {
                 ensure!(

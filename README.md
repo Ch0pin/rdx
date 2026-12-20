@@ -13,15 +13,15 @@ At its core, RDX uses a native Java decompilation engine written in Rust, so it 
 
 Click an image to view it at full size.
 
-**Light theme**
-<center>
-<a href="docs/images/rdx-light.png"><img src="docs/images/rdx-light.png" width="740" alt="Java source in RDX light theme"></a>
+<p align="center"><strong>Light theme</strong></p>
+<p align="center">
+  <a href="docs/images/rdx-light.png"><img src="docs/images/rdx-light.png" width="740" alt="Java source in RDX light theme"></a>
+</p>
 
-**Dark theme**
-
-<a href="docs/images/rdx-dark.png"><img src="docs/images/rdx-dark.png" width="740" alt="Java source in RDX dark theme"></a>
-
-</center>
+<p align="center"><strong>Dark theme</strong></p>
+<p align="center">
+  <a href="docs/images/rdx-dark.png"><img src="docs/images/rdx-dark.png" width="740" alt="Java source in RDX dark theme"></a>
+</p>
 
 ## MCP: connect your assistant
 

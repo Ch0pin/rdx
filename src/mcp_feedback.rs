@@ -355,6 +355,16 @@ pub(super) fn suggest_parameter(
                 return (Some("method_name".into()), None);
             }
         }
+        "package_scope" if has("package_prefix") => {
+            return (
+                Some("package_prefix".into()),
+                Some(if properties["package_prefix"]["type"] == "string" {
+                    "Use package_prefix with a single package name."
+                } else {
+                    "Use package_prefix with a string or native JSON array of strings."
+                }),
+            );
+        }
         "package" | "packages" | "prefix" | "pkg" if has("package_prefix") => {
             return (Some("package_prefix".into()), None);
         }

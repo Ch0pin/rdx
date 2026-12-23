@@ -483,13 +483,26 @@ impl Session {
                         row["source_path"] == json!(path) && row["sha256"] == digest(&path)?,
                         "EXPORT_CHECKPOINT_CORRUPT: source file changed"
                     );
-                    let descriptor = row["descriptor"]
-                        .as_str()
-                        .context("EXPORT_CHECKPOINT_CORRUPT: missing descriptor")?;
-                    let runtime_name = row["runtime_binary_name"]
-                        .as_str()
-                        .context("EXPORT_CHECKPOINT_CORRUPT: missing runtime_binary_name")?;
-                    write_index_row(&mut staged, descriptor, runtime_name, &rel)?;
+                    let identity = review::class_identity(
+                        engine
+                            .dex_class(name)
+                            .context("EXPORT_CHECKPOINT_CORRUPT: class unavailable")?,
+                    );
+                    ensure!(
+                        row["descriptor"] == identity["descriptor"]
+                            && row["runtime_binary_name"] == identity["runtime_binary_name"],
+                        "EXPORT_CHECKPOINT_CORRUPT: class identity differs for {name}"
+                    );
+                    write_index_row(
+                        &mut staged,
+                        identity["descriptor"]
+                            .as_str()
+                            .context("Missing class descriptor")?,
+                        identity["runtime_binary_name"]
+                            .as_str()
+                            .context("Missing runtime binary name")?,
+                        &rel,
+                    )?;
                     exported += 1;
                 }
             }

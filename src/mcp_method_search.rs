@@ -72,6 +72,12 @@ fn lines(source: &str, byte: usize, terminal_line_consumed: bool) -> impl Iterat
         .chain((!terminal_line_consumed && has_empty_final_line(source)).then_some(""))
 }
 
+// Keep search and line-range reads on the same logical positions, including
+// the empty line after a trailing newline and the sole line of empty text.
+pub(super) fn logical_lines(source: &str) -> impl Iterator<Item = &str> {
+    lines(source, 0, false)
+}
+
 fn advance(position: &mut Position, raw: &str) {
     position.byte += raw.len();
     position.chars += raw.chars().count();
@@ -86,7 +92,7 @@ fn begin(source: &str, line: usize, cancel: &AtomicBool) -> Result<Position> {
         next_line: 1,
         ..Default::default()
     };
-    for raw in lines(source, 0, false).take(line - 1) {
+    for raw in logical_lines(source).take(line - 1) {
         ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
         advance(&mut position, raw);
     }
@@ -193,6 +199,9 @@ fn search_page(
     }
 
     let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+    let merge_windows = args["merge_windows"]
+        .as_bool()
+        .unwrap_or(scope_label == "rendered_class_text");
     let context_lines = args["context_lines"].as_u64().unwrap_or(2) as usize;
     ensure!(
         (1..=100).contains(&limit) && context_lines <= MAX_CONTEXT_LINES as usize,
@@ -314,7 +323,7 @@ fn search_page(
                     bytes += size;
                     let head_index = items.len();
                     items.push(row);
-                    cluster = Some(ActiveCluster {
+                    cluster = merge_windows.then_some(ActiveCluster {
                         head_index,
                         head_line: line_num,
                         win_start: this_win_start,
@@ -344,6 +353,12 @@ fn search_page(
         "coverage":{"scope":scope_label,"first_line":position.first_line,"scanned_through_line":position.next_line-1,
             "examined_lines":position.examined_lines,"skipped_oversized_lines":position.skipped_oversized_lines,
             "page_skipped_line_examples":skipped_examples},
+        "merge_windows":merge_windows,
+        "match_semantics":if merge_windows {
+            "First match per logical line. Overlapping windows are stored on the first hit. Other hits reference it via merged_into_line."
+        } else {
+            "First match per logical line, with a separate context window on every hit."
+        },
         "location_units":{"line":"one-based","column":"one-based Unicode scalar","source_offset":"zero-based Unicode scalar","end":"exclusive"}}),
     )
 }
@@ -413,9 +428,6 @@ pub(super) fn query(
             _ => "alternate_decompiled",
         }
     });
-    result["match_semantics"] = json!(
-        "One record per matching logical line. The first match on that full line is reported; overlapping context windows merge onto the cluster head without omitting individual match records; end coordinates are exclusive."
-    );
     Ok(result)
 }
 
@@ -471,9 +483,6 @@ pub(super) fn query_class(
     result["source_coverage"] = report.coverage.clone();
     result["source_cache_hit"] = json!(cache_hit);
     result["source_cache_retained"] = json!(cache_retained);
-    result["match_semantics"] = json!(
-        "One record per matching logical line. The first match on that full line is reported; overlapping context windows merge onto the cluster head without omitting individual match records; end coordinates are exclusive."
-    );
     Ok(result)
 }
 
@@ -635,6 +644,83 @@ mod tests {
         }
         assert_eq!(hit_idx, 40);
         assert!(pages >= 2);
+    }
+
+    #[test]
+    fn every_search_line_round_trips_through_the_range_reader() {
+        let cancel = AtomicBool::new(false);
+        let args = json!({"query":"^","context_lines":0});
+        for source in ["", "abc", "α\r\n🙂\r\n\r\n", "\n", "a\nb\n"] {
+            let page = search_page(
+                source,
+                begin(source, 1, &cancel).unwrap(),
+                &cursor(),
+                &compile(&args).unwrap(),
+                &args,
+                "rendered_method_text",
+                &cancel,
+            )
+            .unwrap();
+            let hits = page["items"].as_array().unwrap();
+            assert_eq!(hits.len(), source.split('\n').count());
+            let mut rebuilt = String::new();
+            for hit in hits {
+                let line = hit["line"].as_u64().unwrap() as usize;
+                let range = text_line_range(
+                    source.into(),
+                    &json!({"line_start":line,"line_end":line}),
+                    "java",
+                )
+                .unwrap();
+                assert_eq!(range["total_lines"], hits.len());
+                assert_eq!(range["offset"], hit["source_start"]);
+                assert_eq!(range["has_more"], line < hits.len());
+                assert_eq!(
+                    range["next_line_start"],
+                    json!((line < hits.len()).then_some(line + 1))
+                );
+                rebuilt.push_str(range["text"].as_str().unwrap());
+            }
+            assert_eq!(rebuilt, source);
+        }
+    }
+
+    #[test]
+    fn context_window_defaults_and_overrides_keep_the_same_matches() {
+        let source = "one\ntwo\nthree";
+        let cancel = AtomicBool::new(false);
+        for (scope, default_merge) in [
+            ("rendered_method_text", false),
+            ("rendered_class_text", true),
+        ] {
+            for setting in [None, Some(false), Some(true)] {
+                let mut args = json!({"query":"^.","context_lines":1});
+                if let Some(value) = setting {
+                    args["merge_windows"] = json!(value);
+                }
+                let page = search_page(
+                    source,
+                    begin(source, 1, &cancel).unwrap(),
+                    &cursor(),
+                    &compile(&args).unwrap(),
+                    &args,
+                    scope,
+                    &cancel,
+                )
+                .unwrap();
+                let merged = setting.unwrap_or(default_merge);
+                assert_eq!(page["merge_windows"], merged);
+                let items = page["items"].as_array().unwrap();
+                assert_eq!(items.len(), 3);
+                for (idx, hit) in items.iter().enumerate() {
+                    assert_eq!(hit["line"], idx + 1);
+                    assert_eq!(hit["window"].is_array(), !merged || idx == 0);
+                    if merged && idx > 0 {
+                        assert_eq!(hit["merged_into_line"], 1);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

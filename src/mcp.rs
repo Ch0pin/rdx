@@ -1023,12 +1023,7 @@ fn text_line_range(text: String, args: &Value, format: &str) -> Result<Value> {
     let hash = crate::engine::source_identity(&text);
     check_source_hash(args, &hash)?;
     let total_chars = text.chars().count();
-    let raw_lines: Vec<&str> = if text.is_empty() {
-        Vec::new()
-    } else {
-        text.split_inclusive('\n').collect()
-    };
-    let total_lines = raw_lines.len();
+    let total_lines = method_search::logical_lines(&text).count();
     let req_start = usize::try_from(args["line_start"].as_u64().unwrap_or(1))?;
     let req_end = args["line_end"].as_u64().map(usize::try_from).transpose()?;
     ensure!(req_start >= 1, "line_start must be one-based (>= 1)");
@@ -1038,47 +1033,22 @@ fn text_line_range(text: String, args: &Value, format: &str) -> Result<Value> {
             "INVALID_LINE_RANGE: line_end ({end}) must be >= line_start ({req_start})"
         );
     }
-    if total_lines == 0 {
-        ensure!(
-            req_start == 1,
-            "INVALID_LINE_RANGE: line_start {req_start} exceeds empty document (0 lines)"
-        );
-        return Ok(json!({
-            "text": "",
-            "format": format,
-            "source_hash": hash,
-            "line_start": 1,
-            "line_end": 0,
-            "requested_line_end": req_end,
-            "total_lines": 0,
-            "range_truncated": false,
-            "next_line_start": Value::Null,
-            "line_base": "one-based inclusive",
-            "offset": 0,
-            "page_end": 0,
-            "returned_chars": 0,
-            "total_chars": 0,
-            "next_offset": Value::Null,
-            "has_more": false,
-            "full_text_in_response": true,
-            "offset_unit": "Unicode scalar characters",
-            "pagination_note": Value::Null,
-        }));
-    }
     ensure!(
         req_start <= total_lines,
         "INVALID_LINE_RANGE: line_start {req_start} exceeds document length ({total_lines} lines)"
     );
     let effective_end = req_end.map_or(total_lines, |end| end.min(total_lines));
-    let start_char: usize = raw_lines[..req_start - 1]
-        .iter()
+    let mut lines = method_search::logical_lines(&text);
+    let start_char: usize = lines
+        .by_ref()
+        .take(req_start - 1)
         .map(|line| line.chars().count())
         .sum();
     let mut slice = String::new();
     let mut chars_taken = 0usize;
     let mut actual_end_line = req_start;
     let mut line_truncated = false;
-    for (idx, raw) in raw_lines[req_start - 1..effective_end].iter().enumerate() {
+    for (idx, raw) in lines.take(effective_end - req_start + 1).enumerate() {
         let line_chars = raw.chars().count();
         if chars_taken + line_chars > MAX_TEXT_PAGE_CHARS {
             if chars_taken == 0 {
@@ -1094,7 +1064,7 @@ fn text_line_range(text: String, args: &Value, format: &str) -> Result<Value> {
         actual_end_line = req_start + idx;
     }
     let end_char = start_char + chars_taken;
-    let full = start_char == 0 && end_char == total_chars;
+    let full = req_start == 1 && actual_end_line == total_lines && !line_truncated;
     let range_truncated = actual_end_line < effective_end || line_truncated;
     let next_line_start =
         (!line_truncated && actual_end_line < total_lines).then_some(actual_end_line + 1);
@@ -1114,10 +1084,14 @@ fn text_line_range(text: String, args: &Value, format: &str) -> Result<Value> {
         "returned_chars": chars_taken,
         "total_chars": total_chars,
         "next_offset": (end_char < total_chars).then_some(end_char),
-        "has_more": end_char < total_chars,
+        "has_more": line_truncated || next_line_start.is_some(),
         "full_text_in_response": full,
         "offset_unit": "Unicode scalar characters",
-        "pagination_note": (!full).then_some(SLICE_NOTE),
+        "pagination_note": if line_truncated {
+            Some("Oversized line. Continue with offset=next_offset and source_hash, omitting line_start and line_end.")
+        } else if next_line_start.is_some() {
+            Some("For later lines use line_start=next_line_start and source_hash. Omit line_end or set a new end.")
+        } else { None },
     }))
 }
 const SLICE_NOTE: &str = "This is a source slice. Request the next page with the same selector and offset=next_offset. source_hash identifies the complete document; pass it back as the optional source_hash argument so a changed document fails with SOURCE_CHANGED instead of paging inconsistently. Absence from this page does not establish absence from the document.";
@@ -2480,13 +2454,13 @@ fn tools_list() -> Value {
         ),
         (
             "search_method_source",
-            "Search one selected method's rendered Java or DEX text with a line-oriented regex (context_lines 0..20, merging overlapping context windows without losing individual match locations). Accepts exact or unique short method_id selectors, class_name + method_name, and optional resolve=\"unique_candidate\". Follow next_cursor as resume_cursor; check coverage_complete and source_status before interpreting zero matches.",
+            "Search one selected method's rendered Java or DEX text with a line-oriented regex (context_lines 0..20, separate windows by default). Accepts exact or unique short method_id selectors, class_name + method_name, and optional resolve=\"unique_candidate\". Follow next_cursor as resume_cursor; check coverage_complete and source_status before interpreting zero matches.",
             vec!["query"],
             true,
         ),
         (
             "search_class_source",
-            "Search one class's rendered Java/mixed-DEX or format=dex text with a line-oriented regex (context_lines 0..20, merging overlapping context windows without losing individual match locations). Accepts class_id or class_name (FQCN, DEX descriptor or unique short name). Preserves Java/DEX fallback coverage, source_hash and stable next_cursor/resume_cursor pagination; pair matching line numbers with get_class_source(line_start, line_end).",
+            "Search one class's rendered Java/mixed-DEX or format=dex text with a line-oriented regex (context_lines 0..20, overlapping windows merged by default). Accepts class_id or class_name (FQCN, DEX descriptor or unique short name). Preserves Java/DEX fallback coverage, source_hash and stable next_cursor/resume_cursor pagination; pair matching line numbers with get_class_source(line_start, line_end).",
             vec!["class_id", "query"],
             true,
         ),
@@ -2672,7 +2646,8 @@ fn tools_list() -> Value {
         if ["search_method_source","search_class_source"].contains(&name) {
             properties.insert("regex".into(),json!({"type":"boolean","default":true,"description":"Interpret query as a regular expression (default true); set false for literal matching"}));
             properties.insert("case_sensitive".into(),json!({"type":"boolean","default":true}));
-            properties.insert("context_lines".into(),json!({"type":"integer","minimum":0,"maximum":method_search::MAX_CONTEXT_LINES,"default":2,"description":"Context lines before and after each matching line (0..20); overlapping windows are merged"}));
+            properties.insert("context_lines".into(),json!({"type":"integer","minimum":0,"maximum":method_search::MAX_CONTEXT_LINES,"default":2,"description":"Context lines before and after each matching line (0..20)"}));
+            properties.insert("merge_windows".into(),json!({"type":"boolean","default":name=="search_class_source","description":"Store overlapping context on the first hit. Other hits reference its line via merged_into_line."}));
             properties.insert("start_line".into(),json!({"type":"integer","minimum":1,"description":"One-based line to start a suffix search. Omit when resuming."}));
             properties.insert("resume_cursor".into(),json!({"type":"string","minLength":1,"description":"Opaque next_cursor from a previous page. Preserve selector, query, case sensitivity and format."}));
         }

@@ -145,6 +145,34 @@ fn cli_export_resumes_a_durable_checkpoint_and_reports_integrity_failure() {
     checkpoint["complete"] = json!(false);
     checkpoint["status"] = json!("running");
     fs::write(&status_path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+    // A changed identity must fail before replacing the old index, even
+    // when the class_id, source hash and committed byte count still match.
+    for field in ["descriptor", "runtime_binary_name"] {
+        let mut row: Value = serde_json::from_str(first_line).unwrap();
+        let changed = row[field].as_str().unwrap().replacen("Caller", "BogusX", 1);
+        assert_ne!(row[field], changed);
+        row[field] = json!(changed);
+        let altered = format!("{row}\n");
+        assert_eq!(altered.len(), first_line.len());
+        fs::write(&manifest_path, &altered).unwrap();
+        let failed = command()
+            .arg("--export-source")
+            .arg(fixture("navigation.apk"))
+            .arg(&out)
+            .arg("--resume")
+            .output()
+            .unwrap();
+        assert_eq!(failed.status.code(), Some(2));
+        let result: Value = serde_json::from_slice(&failed.stdout).unwrap();
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("class identity differs")
+        );
+        assert_eq!(fs::read_to_string(&index_path).unwrap(), original_index);
+        assert_eq!(fs::read_to_string(&manifest_path).unwrap(), altered);
+    }
     // Simulate interruption after durable source files and stale index entries before journal checkpoint.
     fs::write(&manifest_path, format!("{first_line}{{partial record")).unwrap();
     fs::write(

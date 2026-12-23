@@ -892,6 +892,18 @@ fn compact_validation_errors_aliases_and_strict_array_rejection() {
     assert_eq!(line_off["parameter"], "line_offset");
     assert_eq!(line_off["suggestion"], "line_start");
 
+    let scope = check_compact(
+        "search_code",
+        json!({"instance_id":"i","project_id":"p","query":"example","package_scope":"[\"u90.c\"]"}),
+    );
+    assert_eq!(scope["suggestion"], "package_prefix");
+    assert!(
+        scope["hint"]
+            .as_str()
+            .unwrap()
+            .contains("native JSON array")
+    );
+
     // 2. Stringified JSON arrays are strictly rejected without arbitrary coercion.
     for (tool, args, param) in [
         (
@@ -1076,7 +1088,8 @@ fn search_class_source_and_line_ranges_cover_unicode_windows_pagination_and_dex_
     )
     .unwrap();
     let full_text = full["text"].as_str().unwrap();
-    let all_lines: Vec<&str> = full_text.split_inclusive('\n').collect();
+    let all_lines: Vec<&str> = method_search::logical_lines(full_text).collect();
+    assert_eq!(all_lines.len(), full_text.split('\n').count());
     let total_lines = all_lines.len();
     assert!(total_lines >= 15, "expected multi-line class source");
     assert_eq!(full["coverage"]["counts"]["dex-fallback"], 1);
@@ -1365,7 +1378,15 @@ fn tools_list_advertises_compact_projections_search_and_export_discoverability()
         20
     );
 
+    assert_eq!(
+        scs["inputSchema"]["properties"]["merge_windows"]["default"],
+        true
+    );
     let sms = find("search_method_source");
+    assert_eq!(
+        sms["inputSchema"]["properties"]["merge_windows"]["default"],
+        false
+    );
     assert!(sms["description"].as_str().unwrap().contains("regex"));
     assert_eq!(
         sms["inputSchema"]["properties"]["context_lines"]["maximum"],

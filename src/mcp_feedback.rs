@@ -120,8 +120,23 @@ pub(super) fn argument_aliases(name: &str) -> Vec<(&'static str, &'static [&'sta
     ) {
         table.push(("method_id", &["method_signature", "signature"]));
     }
+    if matches!(
+        name,
+        "get_class_source"
+            | "get_method_source"
+            | "get_class_disassembly"
+            | "get_android_manifest"
+            | "get_resource_file"
+    ) {
+        table.push(("limit", &["max_chars"]));
+    }
+    if matches!(name, "search_method_source" | "search_class_source") {
+        table.push(("start_line", &["line_start"]));
+    }
     match name {
-        "get_class_source" => table.push(("limit", &["max_chars"])),
+        "open_apk" => table.push(("path", &["apk_path"])),
+        "run_plugin_analysis" => table.push(("class_id", &["class_name"])),
+        "get_resource_file" => table.push(("resource_path", &["path", "file_path"])),
         "export_source" => table.push(("class_name", &["class_id"])),
         "get_call_graph_batch" => {
             table.push((
@@ -150,15 +165,334 @@ pub(super) fn argument_aliases(name: &str) -> Vec<(&'static str, &'static [&'sta
     table
 }
 
+pub(super) fn is_stringified_json_array(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| {
+        let trimmed = text.trim();
+        trimmed.starts_with('[')
+            && trimmed.ends_with(']')
+            && serde_json::from_str::<Value>(trimmed).is_ok_and(|parsed| parsed.is_array())
+    })
+}
+
+pub(super) fn bounded_received(value: &Value) -> Value {
+    match value {
+        Value::String(s) if s.len() > 96 => {
+            let mut preview: String = s.chars().take(64).collect();
+            preview.push('…');
+            Value::String(preview)
+        }
+        Value::Array(_) | Value::Object(_) => {
+            if serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= 96) {
+                value.clone()
+            } else if let Some(arr) = value.as_array() {
+                json!(format!("<array len={}>", arr.len()))
+            } else {
+                json!("<object>")
+            }
+        }
+        _ => value.clone(),
+    }
+}
+
+pub(super) fn property_expected_type(property: &Value) -> Option<&'static str> {
+    match &property["type"] {
+        Value::String(kind) => match kind.as_str() {
+            "string" => Some("string"),
+            "integer" => Some("integer"),
+            "boolean" => Some("boolean"),
+            "array" => Some("array"),
+            "object" => Some("object"),
+            _ => None,
+        },
+        Value::Array(kinds) => {
+            if kinds == &vec![json!("string"), json!("array")] {
+                Some("string | array")
+            } else if kinds == &vec![json!("string"), json!("integer")] {
+                Some("string | integer")
+            } else {
+                None
+            }
+        }
+        _ if property.get("anyOf").is_some() => Some("integer | string | array"),
+        _ => None,
+    }
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (m, n) = (a.len(), b.len());
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut prev2 = vec![0usize; n + 1];
+    let mut prev = (0..=n).collect::<Vec<_>>();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(prev2[j - 2] + 1);
+            }
+            curr[j] = best;
+        }
+        std::mem::swap(&mut prev2, &mut prev);
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
+}
+
+/// Find the closest valid parameter name and an optional actionable hint.
+pub(super) fn suggest_parameter(
+    tool: &str,
+    unknown: &str,
+    properties: &serde_json::Map<String, Value>,
+) -> (Option<String>, Option<&'static str>) {
+    let has = |k: &str| properties.contains_key(k);
+    match unknown {
+        "annotation" | "annotations" | "annotation_name" | "annotation_class"
+            if has("annotation_type") =>
+        {
+            return (Some("annotation_type".into()), None);
+        }
+        "component_types" | "components" if has("component_type") => {
+            return (Some("component_type".into()), None);
+        }
+        "line_offset" => {
+            if has("line_start") {
+                return (
+                    Some("line_start".into()),
+                    Some(
+                        "Use line_start/line_end for 1-based line ranges or offset/limit for character paging.",
+                    ),
+                );
+            }
+            if has("start_line") {
+                return (
+                    Some("start_line".into()),
+                    Some("Use start_line (1-based) or resume_cursor from a previous page."),
+                );
+            }
+            if has("line") {
+                return (Some("line".into()), None);
+            }
+            if has("offset") {
+                return (
+                    Some("offset".into()),
+                    Some("offset counts zero-based items or characters, not lines."),
+                );
+            }
+        }
+        "start_line" if has("line_start") => {
+            return (
+                Some("line_start".into()),
+                Some("Use one-based inclusive line_start and optional line_end."),
+            );
+        }
+        "end_line" | "to_line" if has("line_end") => {
+            return (
+                Some("line_end".into()),
+                Some("Use one-based inclusive line_start and line_end."),
+            );
+        }
+        "from_line" => {
+            if has("line_start") {
+                return (Some("line_start".into()), None);
+            }
+            if has("start_line") {
+                return (Some("start_line".into()), None);
+            }
+        }
+        "max_lines" | "line_limit" | "num_lines" => {
+            if has("line_end") {
+                return (
+                    Some("line_end".into()),
+                    Some(
+                        "Specify one-based inclusive line_start and line_end, or limit/max_chars for characters.",
+                    ),
+                );
+            }
+            if has("limit") {
+                return (Some("limit".into()), None);
+            }
+        }
+        "argument_index" | "argument_literal" if tool == "get_call_graph_batch" => {
+            return (
+                None,
+                Some(
+                    "argument_index and argument_literal are supported on single-root get_call_graph(projection=\"call_sites\"), not get_call_graph_batch.",
+                ),
+            );
+        }
+        "field" | "field_id" | "field_name"
+            if matches!(tool, "get_method_source" | "search_method_source") =>
+        {
+            return (
+                None,
+                Some(
+                    "Select a method with method_id or class_name + method_name; use find_field_references or get_fields_of_class for fields.",
+                ),
+            );
+        }
+        "class" | "fqcn" | "target_class" => {
+            if has("class_id") {
+                return (Some("class_id".into()), None);
+            }
+            if has("class_name") {
+                return (Some("class_name".into()), None);
+            }
+        }
+        "method" | "target_method" => {
+            if has("method_id") {
+                return (Some("method_id".into()), None);
+            }
+            if has("method_name") {
+                return (Some("method_name".into()), None);
+            }
+        }
+        "package" | "packages" | "prefix" | "pkg" if has("package_prefix") => {
+            return (Some("package_prefix".into()), None);
+        }
+        "output" | "output_dir" | "output_path" | "dest" if has("out_path") => {
+            return (Some("out_path".into()), None);
+        }
+        "cursor" | "next_cursor" | "page_token" if has("resume_cursor") => {
+            return (Some("resume_cursor".into()), None);
+        }
+        "page_size" | "max_results" if has("limit") => {
+            return (Some("limit".into()), None);
+        }
+        "pattern" | "needle" | "search" if has("query") => {
+            return (Some("query".into()), None);
+        }
+        "ignore_case" | "case_insensitive" if has("case_sensitive") => {
+            return (
+                Some("case_sensitive".into()),
+                Some(
+                    "case_sensitive is a boolean (default true); set case_sensitive=false for case-insensitive matching.",
+                ),
+            );
+        }
+        "exported" if has("exported_state") => {
+            return (Some("exported_state".into()), None);
+        }
+        _ => {}
+    }
+
+    let aliases_set: std::collections::HashSet<&str> = argument_aliases(tool)
+        .into_iter()
+        .flat_map(|(_, names)| names.iter().copied())
+        .collect();
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| *c != '_' && *c != '-')
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let u_lower = unknown.to_lowercase();
+    let u_norm = norm(unknown);
+    if u_norm.is_empty() {
+        return (None, None);
+    }
+
+    // 1. Exact match ignoring underscores/hyphens/case (e.g. outpath -> out_path, typename -> type_name).
+    if let Some(found) = properties
+        .keys()
+        .filter(|k| norm(k) == u_norm)
+        .min_by_key(|k| usize::from(aliases_set.contains(k.as_str())))
+    {
+        return (Some(found.clone()), None);
+    }
+
+    // 2. Singular/plural normalization (e.g. component_types -> component_type).
+    let singular = |s: &str| -> String {
+        if let Some(stem) = s.strip_suffix("ies") {
+            format!("{stem}y")
+        } else if let Some(stem) = s.strip_suffix('s') {
+            stem.to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    let u_sing = singular(&u_norm);
+    if let Some(found) = properties
+        .keys()
+        .filter(|k| singular(&norm(k)) == u_sing)
+        .min_by_key(|k| usize::from(aliases_set.contains(k.as_str())))
+    {
+        return (Some(found.clone()), None);
+    }
+
+    // 3. Token prefix/suffix match when unknown >= 4 chars (e.g. annotation -> annotation_type).
+    if u_lower.len() >= 4 {
+        let token_matches: Vec<&String> = properties
+            .keys()
+            .filter(|k| {
+                let kl = k.to_lowercase();
+                kl.starts_with(&format!("{u_lower}_")) || kl.ends_with(&format!("_{u_lower}"))
+            })
+            .collect();
+        let canonical_matches: Vec<&String> = token_matches
+            .iter()
+            .copied()
+            .filter(|k| !aliases_set.contains(k.as_str()))
+            .collect();
+        if canonical_matches.len() == 1 {
+            return (Some(canonical_matches[0].clone()), None);
+        }
+        if token_matches.len() == 1 {
+            return (Some(token_matches[0].clone()), None);
+        }
+    }
+
+    // 4. Bounded Damerau-Levenshtein distance.
+    let max_dist = match u_lower.len() {
+        0..=2 => 0,
+        3..=4 => 1,
+        5..=8 => 2,
+        _ => 3,
+    };
+    if max_dist > 0
+        && let Some((_, best)) = properties
+            .keys()
+            .filter_map(|k| {
+                let d = edit_distance(&u_lower, &k.to_lowercase());
+                (d <= max_dist).then_some(((d, usize::from(aliases_set.contains(k.as_str()))), k))
+            })
+            .min_by_key(|(score, _)| *score)
+    {
+        return (Some(best.clone()), None);
+    }
+    (None, None)
+}
+
 /// Rewrite aliases to their canonical parameter. A bare value for a list
-/// parameter becomes a one-element list. An alias supplied alongside its
-/// canonical parameter must carry the same value.
+/// parameter becomes a one-element list (unless it is a stringified JSON array,
+/// which stays a string so strict array validation rejects it explicitly).
+/// An alias supplied alongside its canonical parameter must carry the same value.
 pub(super) fn aliases(name: &str, args: &Value) -> Result<Value> {
     let mut args = args.clone();
     if matches!(name, "get_manifest_components" | "get_manifest_summary")
         && let Some(value) = args.get("exported_only")
     {
-        let enabled = value.as_bool().context("exported_only must be a boolean; use exported_state for true/false/unresolved filtering")?;
+        let Some(enabled) = value.as_bool() else {
+            return Err(super::ArgumentError {
+                message: "Invalid exported_only: exported_only must be a boolean; use exported_state for true/false/unresolved filtering".into(),
+                details: json!({
+                    "tool": name,
+                    "parameter": "exported_only",
+                    "received": bounded_received(value),
+                    "expected_type": "boolean",
+                    "hint": "Set exported_only to true or false, or use exported_state (\"true\", \"false\", \"unresolved\")."
+                }),
+            }
+            .into());
+        };
         let object = args
             .as_object_mut()
             .context("Arguments must be an object")?;
@@ -166,12 +500,20 @@ pub(super) fn aliases(name: &str, args: &Value) -> Result<Value> {
         // false disables the convenience filter; an explicit exported_state
         // remains authoritative. true must agree with any explicit state.
         if enabled {
-            ensure!(
-                object
-                    .get("exported_state")
-                    .is_none_or(|state| state == "true"),
-                "CONFLICTING_ARGUMENTS: exported_only=true requires exported_state=\"true\"; omit exported_state or use exported_only=false"
-            );
+            if object
+                .get("exported_state")
+                .is_some_and(|state| state != "true")
+            {
+                return Err(super::ArgumentError {
+                    message: "CONFLICTING_ARGUMENTS: exported_only=true requires exported_state=\"true\"; omit exported_state or use exported_only=false".into(),
+                    details: json!({
+                        "tool": name,
+                        "parameter": "exported_only",
+                        "hint": "Omit exported_state when exported_only=true, or filter directly with exported_state."
+                    }),
+                }
+                .into());
+            }
             object.insert("exported_state".into(), json!("true"));
         }
     }
@@ -184,7 +526,13 @@ pub(super) fn aliases(name: &str, args: &Value) -> Result<Value> {
         .context("Arguments must be an object")?;
     for (canonical, names) in table {
         let list = matches!(canonical, "method_ids" | "values");
-        if list && let Some(single) = object.get(canonical).filter(|v| !v.is_array()).cloned() {
+        let integer_alias = matches!(canonical, "limit" | "start_line");
+        if list
+            && let Some(single) = object
+                .get(canonical)
+                .filter(|v| !v.is_array() && !is_stringified_json_array(v))
+                .cloned()
+        {
             object.insert(canonical.into(), json!([single]));
         }
         let code = if canonical.starts_with("method") {
@@ -196,33 +544,67 @@ pub(super) fn aliases(name: &str, args: &Value) -> Result<Value> {
             let Some(value) = object.remove(*alias) else {
                 continue;
             };
+            if list && is_stringified_json_array(&value) {
+                return Err(super::ArgumentError {
+                    message: format!(
+                        "Invalid {alias}: expected array or scalar element, received a stringified JSON array"
+                    ),
+                    details: json!({
+                        "tool": name,
+                        "parameter": alias,
+                        "received": bounded_received(&value),
+                        "expected_type": "array",
+                        "hint": "Pass a native JSON array instead of a JSON-encoded string."
+                    }),
+                }
+                .into());
+            }
             let value = if list && !value.is_array() {
                 json!([value])
             } else {
                 value
             };
-            ensure!(
-                if canonical == "limit" {
-                    // The canonical integer validator reports the range and type.
-                    true
-                } else if list {
-                    value.as_array().is_some_and(|items| {
-                        !items.is_empty()
-                            && items
-                                .iter()
-                                .all(|item| item.as_str().is_none_or(|s| !s.is_empty()))
-                    })
-                } else {
-                    value.as_str().is_some_and(|s| !s.is_empty())
-                },
-                "{alias} must be a nonempty value for {canonical}"
-            );
+            if !if integer_alias {
+                // The canonical integer validator reports the range and type.
+                true
+            } else if list {
+                value.as_array().is_some_and(|items| {
+                    !items.is_empty()
+                        && items
+                            .iter()
+                            .all(|item| item.as_str().is_none_or(|s| !s.is_empty()))
+                })
+            } else {
+                value.as_str().is_some_and(|s| !s.is_empty())
+            } {
+                return Err(super::ArgumentError {
+                    message: format!("{alias} must be a nonempty value for {canonical}"),
+                    details: json!({
+                        "tool": name,
+                        "parameter": alias,
+                        "received": bounded_received(&value),
+                        "expected_type": if list { "array" } else { "string" }
+                    }),
+                }
+                .into());
+            }
             match object.get(canonical) {
-                Some(existing) => ensure!(
-                    existing == &value,
-                    "{code}: {canonical} and its alias {alias} must agree (aliases: {})",
-                    names.join(", ")
-                ),
+                Some(existing) => {
+                    if existing != &value {
+                        return Err(super::ArgumentError {
+                            message: format!(
+                                "{code}: {canonical} and its alias {alias} must agree (aliases: {})",
+                                names.join(", ")
+                            ),
+                            details: json!({
+                                "tool": name,
+                                "parameter": alias,
+                                "hint": format!("Supply either '{canonical}' or '{alias}', not conflicting values.")
+                            }),
+                        }
+                        .into());
+                    }
+                }
                 None => {
                     object.insert(canonical.into(), value);
                 }
@@ -571,13 +953,14 @@ mod tests {
         validate("get_call_graph_batch", &args).unwrap();
         let mut args = scoped.clone();
         args["typename"] = json!("sample.Target");
-        let error = validate("find_type_references", &args)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("Unknown argument: typename"), "{error}");
+        let err = validate("find_type_references", &args).unwrap_err();
+        let arg_err = err.downcast_ref::<ArgumentError>().unwrap();
+        assert_eq!(arg_err.details["parameter"], "typename");
+        assert_eq!(arg_err.details["suggestion"], "type_name");
         assert!(
-            error.contains("accepted arguments:") && error.contains("type_name"),
-            "{error}"
+            err.to_string().contains("Unknown parameter 'typename'")
+                && err.to_string().contains("type_name"),
+            "{err}"
         );
         let list = tools_list();
         let tools = list["tools"].as_array().unwrap();

@@ -210,7 +210,7 @@ impl Drop for Jobs {
         self.reap();
     }
 }
-fn tool_response(result: Result<Value>) -> Value {
+pub(super) fn tool_response(result: Result<Value>) -> Value {
     match result {
         Ok(data) => {
             json!({"result":{"content":[{"type":"text","text":data.to_string()}],"structuredContent":data,"isError":false}})
@@ -219,7 +219,35 @@ fn tool_response(result: Result<Value>) -> Value {
             let mut detail = json!({"code":"TOOL_ERROR","message":format!("{error:#}")});
             if let Some(argument) = error.downcast_ref::<ArgumentError>() {
                 detail["code"] = json!("INVALID_ARGUMENT");
-                detail["details"] = argument.details.clone();
+                if let Some(obj) = argument.details.as_object() {
+                    for key in [
+                        "parameter",
+                        "suggestion",
+                        "expected_type",
+                        "allowed_values",
+                        "minimum",
+                        "maximum",
+                        "hint",
+                    ] {
+                        if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
+                            detail[key] = val.clone();
+                        }
+                    }
+                    let mut sub = serde_json::Map::new();
+                    for (k, v) in obj {
+                        if k != "accepted_parameters"
+                            && !matches!(
+                                k.as_str(),
+                                "allowed_values" | "suggestion" | "expected_type" | "hint"
+                            )
+                        {
+                            sub.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if !sub.is_empty() {
+                        detail["details"] = Value::Object(sub);
+                    }
+                }
             } else if let Some(empty) = error.downcast_ref::<exports::NoClasses>() {
                 detail["code"] = json!("NO_CLASSES");
                 detail["details"] = empty.details.clone();
@@ -235,23 +263,7 @@ fn tool_response(result: Result<Value>) -> Value {
                 });
             }
             let data = json!({"error":detail});
-            let argument = &data["error"]["details"];
-            let text = if argument["tool"]
-                .as_str()
-                .and_then(source_argument_hint)
-                .is_some()
-            {
-                let details: serde_json::Map<String, Value> = argument
-                    .as_object()
-                    .unwrap()
-                    .iter()
-                    .filter(|(key, _)| *key != "accepted_parameters")
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect();
-                json!({"error":{"code":data["error"]["code"],"message":data["error"]["message"],"details":details}}).to_string()
-            } else {
-                data.to_string()
-            };
+            let text = data.to_string();
             json!({"result":{"content":[{"type":"text","text":text}],
                 "structuredContent":data,"isError":true}})
         }
@@ -370,6 +382,7 @@ fn asynchronous_tool(name: &str) -> bool {
             | "get_source_search_results"
             | "search_code"
             | "search_method_source"
+            | "search_class_source"
             | "resolve_switch_case_callers"
             | "find_network_stacks"
             | "find_config_key_consumers"
@@ -465,39 +478,45 @@ mod controlled_reader_tests {
     }
 
     #[test]
-    fn source_validation_hints_keep_json_text_and_structured_schema() {
-        for (tool, args, hint, selector) in [
+    fn source_validation_hints_stay_compact_without_schema_duplication() {
+        for (tool, args, expected_param, expected_suggestion) in [
             (
                 "get_class_source",
                 json!({"instance_id":"i","project_id":"p","clss_id":"sample.Target"}),
-                "max_chars",
-                "class_id",
+                "clss_id",
+                Some("class_id"),
             ),
             (
                 "get_class_source",
                 json!({"instance_id":"i","project_id":"p","class_id":"sample.Target","max_chars":0}),
-                "integer between 1 and 128000",
                 "max_chars",
+                None,
             ),
             (
                 "export_source",
                 json!({"instance_id":"i","project_id":"p","class_id":"sample.Target","outpath":"/tmp/target"}),
-                "absolute out_path",
-                "class_id",
+                "outpath",
+                Some("out_path"),
             ),
         ] {
             let result = tool_response(Err(validate(tool, &args).unwrap_err()));
             let structured = &result["result"]["structuredContent"]["error"];
             let content = result["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                content.len() < 500,
+                "validation error exceeded 500 chars ({}): {content}",
+                content.len()
+            );
             let compact: Value = serde_json::from_str(content).unwrap();
+            assert_eq!(compact, result["result"]["structuredContent"]);
             let compact = &compact["error"];
             assert_eq!(compact["code"], "INVALID_ARGUMENT");
-            assert_eq!(compact["message"], structured["message"]);
-            assert!(compact["details"]["hint"].as_str().unwrap().contains(hint));
-            assert!(compact["details"].get("accepted_parameters").is_none());
-            assert!(
-                structured["details"]["accepted_parameters"]["properties"][selector].is_object()
-            );
+            assert_eq!(compact["parameter"], expected_param);
+            if let Some(sug) = expected_suggestion {
+                assert_eq!(compact["suggestion"], sug);
+            }
+            assert!(compact.get("accepted_parameters").is_none());
+            assert!(structured["details"].get("accepted_parameters").is_none());
         }
     }
 

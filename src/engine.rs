@@ -176,6 +176,24 @@ struct MethodSearchEntry {
     document: Arc<MethodSearchDocument>,
 }
 
+/// Retained single-class search document with compact representation coverage.
+pub(crate) struct ClassSearchDocument {
+    pub source: String,
+    pub source_hash: String,
+    pub format: &'static str,
+    pub source_status: &'static str,
+    pub coverage: serde_json::Value,
+    _retention: Option<Arc<crate::retained_budget::Reservation>>,
+}
+
+struct ClassSearchEntry {
+    class_id: String,
+    requested_format: MethodSourceFormat,
+    fallback_engine: crate::alternate_source::FallbackEngine,
+    helper_identity: Option<(PathBuf, u64, std::time::SystemTime)>,
+    document: Arc<ClassSearchDocument>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct NavigationResult {
     pub class: String,
@@ -238,6 +256,7 @@ pub struct NativeEngine {
     source_cache: source_cache::SourceCache,
     search_index: crate::search_index::SharedIndex,
     method_search: Arc<Mutex<Option<MethodSearchEntry>>>,
+    class_search: Arc<Mutex<Option<ClassSearchEntry>>>,
     input: Option<PathBuf>,
     prepared: Option<std::sync::Arc<crate::package_container::PackageContainer>>,
     classes: std::sync::Arc<Vec<String>>,
@@ -456,6 +475,7 @@ impl NativeEngine {
         self.source_cache = Default::default();
         self.search_index = Default::default();
         self.method_search = Default::default();
+        self.class_search = Default::default();
         self.retained_budget = Default::default();
         self.identifier_index =
             crate::identifier_search::Cache::with_budget(self.retained_budget.clone());
@@ -563,6 +583,100 @@ impl NativeEngine {
     }
     pub fn dex_class(&self, name: &str) -> Option<&crate::native_dex::DexClass> {
         self.native.class(name)
+    }
+
+    /// Check whether a complete method ID resolves as a valid call-graph root
+    /// (loaded declaration, inherited declaration, external target, or referenced
+    /// inherited external symbol) without mutating or reconstructing anything.
+    pub(crate) fn call_graph_root_resolves(
+        &self,
+        method: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        let Ok(original) = crate::method_lookup::owner(method) else {
+            return false;
+        };
+        if self.native.class(original).is_none() {
+            return true;
+        }
+        let Some(member) = method.get(original.len() + 1..) else {
+            return false;
+        };
+        let Some((name, signature)) = member.split_once('(') else {
+            return false;
+        };
+        let Some((parameters, returned)) = signature.split_once(')') else {
+            return false;
+        };
+        let mut aliases = std::collections::HashSet::from([original.to_owned()]);
+        let mut current = original.to_owned();
+        let mut external_ancestry = false;
+        loop {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return false;
+            }
+            if let Some(cls) = self.native.class(&current) {
+                let candidate_id = format!("{current}.{member}");
+                if cls
+                    .methods
+                    .iter()
+                    .any(|m| crate::native_engine::disassembly::method_id(m) == candidate_id)
+                {
+                    return true;
+                }
+                if matches!(name, "<init>" | "<clinit>") || aliases.len() >= 256 {
+                    break;
+                }
+                match cls.superclass.as_deref() {
+                    Some(parent_desc) => {
+                        let parent = crate::native_engine::disassembly::type_name(parent_desc);
+                        if !aliases.insert(parent.clone()) {
+                            break;
+                        }
+                        current = parent;
+                    }
+                    None => break,
+                }
+            } else {
+                external_ancestry = true;
+                break;
+            }
+        }
+        if !external_ancestry {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for cls in self.native.shared_classes().values() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return false;
+            }
+            if !seen.insert(std::sync::Arc::as_ptr(&cls.symbols) as usize) {
+                continue;
+            }
+            let symbols = &cls.symbols;
+            for &(owner_idx, proto_idx, name_idx) in &symbols.methods {
+                if symbols.strings.get(name_idx as usize).map(String::as_str) != Some(name) {
+                    continue;
+                }
+                let Some((ret, params)) = symbols.protos.get(proto_idx as usize) else {
+                    continue;
+                };
+                if ret.as_ref() != returned
+                    || params.iter().map(|s| s.len()).sum::<usize>() != parameters.len()
+                    || !parameters.bytes().eq(params.iter().flat_map(|s| s.bytes()))
+                {
+                    continue;
+                }
+                let Some(desc) = symbols.types.get(owner_idx as usize) else {
+                    continue;
+                };
+                let referenced_owner = crate::native_engine::disassembly::type_name(desc);
+                if aliases.contains(&referenced_owner) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn hook_targets(
@@ -1098,6 +1212,148 @@ impl NativeEngine {
         if retained {
             *entry = Some(MethodSearchEntry {
                 method_id: method_id.into(),
+                requested_format,
+                fallback_engine,
+                helper_identity,
+                document: document.clone(),
+            });
+        }
+        Ok((document, false, retained))
+    }
+
+    /// Use the shared source-page permit before fetching a class search document.
+    pub(crate) fn class_search_document(
+        &mut self,
+        class_id: &str,
+        requested_format: MethodSourceFormat,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<(Arc<ClassSearchDocument>, bool, bool)> {
+        const MAX_RETAINED_CLASS_BYTES: usize = 16 * 1024 * 1024;
+        let fallback_engine = self.alternate_source.engine();
+        let helper_identity = (requested_format == MethodSourceFormat::Auto)
+            .then(|| self.alternate_source.helper_identity(fallback_engine))
+            .flatten();
+        if let Some(entry) = self.class_search.lock().unwrap().as_ref()
+            && entry.class_id == class_id
+            && entry.requested_format == requested_format
+            && entry.fallback_engine == fallback_engine
+            && entry.helper_identity == helper_identity
+        {
+            return Ok((entry.document.clone(), true, true));
+        }
+        let (source, source_hash, format, source_status, compact_cov) = if requested_format
+            == MethodSourceFormat::Dex
+        {
+            let metadata = self
+                .native
+                .class(class_id)
+                .with_context(|| format!("SYMBOL_NOT_FOUND: class_id={class_id}"))?;
+            let mut code = crate::native_engine::disassembly::render(class_id, metadata);
+            code.source_hash = source_identity(&code.source);
+            let cov = serde_json::json!({
+                "total_methods": metadata.methods.len(),
+                "format": "rdx-dex",
+                "source_complete": true,
+                "java_complete": false,
+            });
+            (
+                code.source,
+                code.source_hash,
+                "rdx-dex",
+                "requested_dex",
+                cov,
+            )
+        } else {
+            let (code, cov) = self.decompile_class_source_report(class_id, cancel)?;
+            let decompiled = cov["counts"]["decompiled"].as_u64().unwrap_or(0);
+            let dex_fb = cov["counts"]["dex-fallback"].as_u64().unwrap_or(0);
+            let omitted = cov["counts"]["omitted"].as_u64().unwrap_or(0);
+            let alt_count = cov["counts"]["alternate-decompiled"].as_u64().unwrap_or(0);
+            let java_complete = cov["java_complete"] == true;
+            let fmt = if alt_count > 0 && dex_fb == 0 && omitted == 0 {
+                if fallback_engine == crate::alternate_source::FallbackEngine::RadGuard {
+                    "radguard-java"
+                } else {
+                    "androguard-java"
+                }
+            } else if java_complete {
+                "java"
+            } else {
+                "java-or-mixed-dex"
+            };
+            let status = if omitted > 0 {
+                "incomplete"
+            } else if dex_fb > 0 && decompiled == 0 && alt_count == 0 {
+                "dex_fallback"
+            } else if dex_fb > 0 {
+                "mixed_dex_fallback"
+            } else if alt_count > 0 {
+                "alternate_decompiled"
+            } else {
+                "decompiled"
+            };
+            let non_decompiled: Vec<serde_json::Value> = cov["methods"]
+                .as_array()
+                .map(|methods| {
+                    methods
+                        .iter()
+                        .filter(|m| m["status"] != "decompiled")
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let fb_total = non_decompiled.len();
+            let fb_shown: Vec<serde_json::Value> = non_decompiled.into_iter().take(50).collect();
+            let mut summary = serde_json::json!({
+                "total_methods": cov["total_methods"],
+                "counts": cov["counts"],
+                "source_complete": cov["source_complete"],
+                "java_complete": cov["java_complete"],
+                "omitted_methods": cov["omitted_methods"],
+                "fallback_method_count": fb_total,
+                "fallback_methods": fb_shown,
+                "fallback_methods_truncated": fb_total > 50,
+                "boundary": cov["boundary"],
+            });
+            if let Some(alt) = cov.get("alternate") {
+                summary["alternate"] = alt.clone();
+            }
+            (code.source, code.source_hash, fmt, status, summary)
+        };
+        let cov_bytes = serde_json::to_vec(&compact_cov).map_or(256, |v| v.len());
+        let bytes = source
+            .capacity()
+            .saturating_add(source_hash.capacity())
+            .saturating_add(cov_bytes)
+            .saturating_add(class_id.len())
+            .saturating_add(
+                std::mem::size_of::<ClassSearchEntry>()
+                    + std::mem::size_of::<ClassSearchDocument>(),
+            );
+        let mut entry = self.class_search.lock().unwrap();
+        let helper_unchanged = requested_format != MethodSourceFormat::Auto
+            || self.alternate_source.helper_identity(fallback_engine) == helper_identity;
+        let retention = if bytes <= MAX_RETAINED_CLASS_BYTES
+            && self.alternate_source.engine() == fallback_engine
+            && helper_unchanged
+        {
+            *entry = None;
+            self.retained_budget.reserve(bytes)
+        } else {
+            None
+        };
+        let retained = retention.is_some();
+        let document = Arc::new(ClassSearchDocument {
+            source,
+            source_hash,
+            format,
+            source_status,
+            coverage: compact_cov,
+            _retention: retention,
+        });
+        if retained {
+            *entry = Some(ClassSearchEntry {
+                class_id: class_id.into(),
                 requested_format,
                 fallback_engine,
                 helper_identity,

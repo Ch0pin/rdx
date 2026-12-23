@@ -648,6 +648,8 @@ fn project_request(
     args: &Value,
     cancel: &AtomicBool,
 ) -> Result<Value> {
+    let normalized = feedback::aliases(name, args)?;
+    let args = &normalized;
     if name == "list_analysis_plugins" {
         if args["refresh"] == true {
             project.plugins.refresh();
@@ -681,8 +683,6 @@ fn project_request(
             name == "cancel_plugin_analysis",
         );
     }
-    let normalized = feedback::aliases(name, args)?;
-    let args = &normalized;
     match name {
         "start_source_search" => {
             ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
@@ -761,6 +761,7 @@ fn project_request(
         name,
         "search_code"
             | "search_method_source"
+            | "search_class_source"
             | "get_call_graph"
             | "get_call_graph_batch"
             | "get_hook_targets"
@@ -994,11 +995,16 @@ fn page(items: Vec<Value>, args: &Value) -> Result<Value> {
         json!({"items":items[offset..end],"total":items.len(),"next_offset":(end<items.len()).then_some(end)}),
     )
 }
+const MAX_TEXT_PAGE_CHARS: usize = 128000;
+
 fn text_page(text: String, args: &Value, format: &str) -> Result<Value> {
+    if args.get("line_start").is_some() || args.get("line_end").is_some() {
+        return text_line_range(text, args, format);
+    }
     let start = args["offset"].as_u64().unwrap_or(0) as usize;
     let limit = args["limit"].as_u64().unwrap_or(32000) as usize;
     ensure!(
-        (1..=128000).contains(&limit),
+        (1..=MAX_TEXT_PAGE_CHARS).contains(&limit),
         "Text limit must be 1..128000 characters"
     );
     let total = text.chars().count();
@@ -1011,6 +1017,108 @@ fn text_page(text: String, args: &Value, format: &str) -> Result<Value> {
             "returned_chars":end-start,"page_end":end,"has_more":end<total,"full_text_in_response":start==0 && end==total,
             "offset_unit":"Unicode scalar characters","pagination_note":if start!=0 || end<total {Some(SLICE_NOTE)} else {None}}),
     )
+}
+
+fn text_line_range(text: String, args: &Value, format: &str) -> Result<Value> {
+    let hash = crate::engine::source_identity(&text);
+    check_source_hash(args, &hash)?;
+    let total_chars = text.chars().count();
+    let raw_lines: Vec<&str> = if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split_inclusive('\n').collect()
+    };
+    let total_lines = raw_lines.len();
+    let req_start = usize::try_from(args["line_start"].as_u64().unwrap_or(1))?;
+    let req_end = args["line_end"].as_u64().map(usize::try_from).transpose()?;
+    ensure!(req_start >= 1, "line_start must be one-based (>= 1)");
+    if let Some(end) = req_end {
+        ensure!(
+            end >= req_start,
+            "INVALID_LINE_RANGE: line_end ({end}) must be >= line_start ({req_start})"
+        );
+    }
+    if total_lines == 0 {
+        ensure!(
+            req_start == 1,
+            "INVALID_LINE_RANGE: line_start {req_start} exceeds empty document (0 lines)"
+        );
+        return Ok(json!({
+            "text": "",
+            "format": format,
+            "source_hash": hash,
+            "line_start": 1,
+            "line_end": 0,
+            "requested_line_end": req_end,
+            "total_lines": 0,
+            "range_truncated": false,
+            "next_line_start": Value::Null,
+            "line_base": "one-based inclusive",
+            "offset": 0,
+            "page_end": 0,
+            "returned_chars": 0,
+            "total_chars": 0,
+            "next_offset": Value::Null,
+            "has_more": false,
+            "full_text_in_response": true,
+            "offset_unit": "Unicode scalar characters",
+            "pagination_note": Value::Null,
+        }));
+    }
+    ensure!(
+        req_start <= total_lines,
+        "INVALID_LINE_RANGE: line_start {req_start} exceeds document length ({total_lines} lines)"
+    );
+    let effective_end = req_end.map_or(total_lines, |end| end.min(total_lines));
+    let start_char: usize = raw_lines[..req_start - 1]
+        .iter()
+        .map(|line| line.chars().count())
+        .sum();
+    let mut slice = String::new();
+    let mut chars_taken = 0usize;
+    let mut actual_end_line = req_start;
+    let mut line_truncated = false;
+    for (idx, raw) in raw_lines[req_start - 1..effective_end].iter().enumerate() {
+        let line_chars = raw.chars().count();
+        if chars_taken + line_chars > MAX_TEXT_PAGE_CHARS {
+            if chars_taken == 0 {
+                slice.extend(raw.chars().take(MAX_TEXT_PAGE_CHARS));
+                chars_taken = MAX_TEXT_PAGE_CHARS;
+                actual_end_line = req_start;
+                line_truncated = true;
+            }
+            break;
+        }
+        slice.push_str(raw);
+        chars_taken += line_chars;
+        actual_end_line = req_start + idx;
+    }
+    let end_char = start_char + chars_taken;
+    let full = start_char == 0 && end_char == total_chars;
+    let range_truncated = actual_end_line < effective_end || line_truncated;
+    let next_line_start =
+        (!line_truncated && actual_end_line < total_lines).then_some(actual_end_line + 1);
+    Ok(json!({
+        "text": slice,
+        "format": format,
+        "source_hash": hash,
+        "line_start": req_start,
+        "line_end": actual_end_line,
+        "requested_line_end": req_end,
+        "total_lines": total_lines,
+        "range_truncated": range_truncated,
+        "next_line_start": next_line_start,
+        "line_base": "one-based inclusive",
+        "offset": start_char,
+        "page_end": end_char,
+        "returned_chars": chars_taken,
+        "total_chars": total_chars,
+        "next_offset": (end_char < total_chars).then_some(end_char),
+        "has_more": end_char < total_chars,
+        "full_text_in_response": full,
+        "offset_unit": "Unicode scalar characters",
+        "pagination_note": (!full).then_some(SLICE_NOTE),
+    }))
 }
 const SLICE_NOTE: &str = "This is a source slice. Request the next page with the same selector and offset=next_offset. source_hash identifies the complete document; pass it back as the optional source_hash argument so a changed document fails with SOURCE_CHANGED instead of paging inconsistently. Absence from this page does not establish absence from the document.";
 /// Optional caller-supplied hash of the complete document being paged.
@@ -1184,29 +1292,82 @@ pub(crate) fn resolve_class_id<'a>(project: &'a Project, requested: &str) -> Res
         }
     }
     // Suggestions are declaration-backed and never change exact FQCN lookup.
+    // Prioritize exact simple-name matches in other packages first (ranked by
+    // shared package segments), then case-insensitive simple-name matches, then
+    // nested inner-class simple-name matches before mentioning dynamic loading.
     let simple = requested.rsplit('.').next().unwrap_or(requested);
-    let candidates: std::collections::BTreeSet<_> = project
-        .classes
-        .iter()
-        .filter(|c| {
-            c.rsplit('.')
+    let req_pkg_segs: Vec<&str> = requested
+        .rsplit_once('.')
+        .map_or(Vec::new(), |(pkg, _)| pkg.split('.').collect());
+    let pkg_overlap = |candidate: &str| -> usize {
+        let cand_segs: Vec<&str> = candidate
+            .rsplit_once('.')
+            .map_or(Vec::new(), |(pkg, _)| pkg.split('.').collect());
+        req_pkg_segs
+            .iter()
+            .filter(|seg| cand_segs.contains(seg))
+            .count()
+    };
+    let mut ranked: Vec<(u8, std::cmp::Reverse<usize>, &String)> = Vec::new();
+    for c in &project.classes {
+        let c_simple = c.rsplit('.').next().unwrap_or(c);
+        let tier = if c_simple == simple {
+            Some(0u8)
+        } else if c_simple.eq_ignore_ascii_case(simple) {
+            Some(1u8)
+        } else if !simple.contains('$') && c_simple.rsplit('$').next() == Some(simple) {
+            Some(2u8)
+        } else if !simple.contains('$')
+            && c_simple
+                .rsplit('$')
                 .next()
-                .is_some_and(|n| n.eq_ignore_ascii_case(simple))
-        })
-        .collect();
-    let total = candidates.len();
-    let mut bytes = 0;
-    let suggestions: Vec<_> = candidates
+                .is_some_and(|inner| inner.eq_ignore_ascii_case(simple))
+        {
+            Some(3u8)
+        } else {
+            None
+        };
+        if let Some(tier) = tier {
+            ranked.push((tier, std::cmp::Reverse(pkg_overlap(c)), c));
+        }
+    }
+    ranked.sort_unstable_by_key(|&(tier, overlap, id)| (tier, overlap, id.as_str()));
+    let total = ranked.len();
+    let mut bytes = 0usize;
+    let suggestions: Vec<&String> = ranked
         .into_iter()
+        .map(|(_, _, id)| id)
         .take(20)
         .take_while(|id| {
             bytes += id.len();
             bytes <= 16384
         })
         .collect();
-    let detail = json!({"candidates":suggestions,"candidate_count":total,
-        "candidates_truncated":suggestions.len()<total,"scope":"loaded classes with the same simple name ignoring case","absence":"Requested identity is absent from the loaded DEX set; dynamic loading is one possible explanation",
-        "hint":"Did you mean one of these classes? Retry with an exact candidate class_id; get_all_classes lists loaded definitions"});
+    if !suggestions.is_empty() {
+        let list_preview = suggestions
+            .iter()
+            .take(5)
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let detail = json!({
+            "candidates": suggestions,
+            "candidate_count": total,
+            "candidates_truncated": suggestions.len() < total,
+            "hint": "Found loaded class(es) with matching simple name in other package(s); retry with an exact candidate class_id. (If none match, inspect get_all_classes; obfuscation or dynamic loading is also possible.)",
+            "scope": "loaded classes ranked by exact simple name in other packages, case-insensitive simple name, and nested inner name",
+        });
+        bail!(
+            "SYMBOL_NOT_FOUND: requested_class_id={requested} (same-simple-name candidates in other packages: {list_preview}); {detail}"
+        );
+    }
+    let detail = json!({
+        "candidates": suggestions,
+        "candidate_count": total,
+        "candidates_truncated": total > 0,
+        "hint": "No loaded class shares this simple name; inspect get_all_classes or search_classes_by_keyword (obfuscation or dynamic loading is also possible).",
+        "scope": "loaded classes with matching simple name",
+    });
     bail!("SYMBOL_NOT_FOUND: requested_class_id={requested}; {detail}")
 }
 // Hierarchy roots may be external, but only exact app-declared type edges qualify.
@@ -1241,6 +1402,170 @@ fn resolve_hierarchy_class(
         "Hierarchy root unavailable: {requested}; framework definitions may be absent from the APK. Use the exact FQCN or DEX descriptor of a superclass/interface declared by an app class; inspect get_all_classes for loaded definitions"
     ))
 }
+pub(super) struct ResolvedMethodTarget {
+    pub parameter: &'static str,
+    pub requested_method_id: String,
+    pub method_id: String,
+    pub exact: bool,
+    pub descriptor_corrected: bool,
+    pub owner_qualified: bool,
+    pub requested_class_name: String,
+    pub requested_owner: String,
+    pub requested_selector: Value,
+}
+
+impl ResolvedMethodTarget {
+    pub(super) fn attach(
+        &self,
+        result: &mut Value,
+        include_scope: bool,
+        include_member_resolution: bool,
+    ) -> Result<()> {
+        let status = if self.exact {
+            "exact"
+        } else {
+            "unique_candidate"
+        };
+        if self.parameter == "method_id" {
+            result["requested_method_id"] = json!(self.requested_method_id);
+            result["resolved_method_id"] = json!(self.method_id);
+            result["resolution_status"] = json!(status);
+        }
+        let mut sel = json!({
+            "parameter": self.parameter,
+            "requested_method_id": self.requested_method_id,
+            "resolved_method_id": self.method_id,
+            "method_id": self.method_id,
+            "status": status,
+            "owner_qualified": self.owner_qualified,
+        });
+        if include_scope {
+            sel["scope"] = json!(crate::method_lookup::SELECTION_SCOPE);
+        }
+        if self.descriptor_corrected {
+            let msg = format!(
+                "Supplied descriptor '{}' did not match any declaration; resolved to unique candidate '{}' via resolve=\"unique_candidate\".",
+                self.requested_method_id, self.method_id
+            );
+            sel["descriptor_corrected"] = json!(true);
+            sel["warning"] = json!(msg);
+            let warning_obj = json!({
+                "code": "METHOD_DESCRIPTOR_CORRECTED",
+                "requested_method_id": self.requested_method_id,
+                "resolved_method_id": self.method_id,
+                "message": msg,
+            });
+            match result.get_mut("warnings").and_then(Value::as_array_mut) {
+                Some(arr) => arr.push(warning_obj),
+                None => result["warnings"] = json!([warning_obj]),
+            }
+        }
+        result["method_selection"] = sel;
+        if include_member_resolution {
+            method_resolution(
+                result,
+                self.requested_selector.clone(),
+                &self.requested_class_name,
+                &self.requested_owner,
+                &self.method_id,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn resolve_method_target(
+    engine: &NativeEngine,
+    project: &Project,
+    args: &Value,
+    external_allowed: bool,
+    cancel: &AtomicBool,
+) -> Result<ResolvedMethodTarget> {
+    let unique_fallback = args["resolve"].as_str() == Some("unique_candidate");
+    if args.get("method_id").is_some() {
+        let requested = required(args, "method_id")?.to_owned();
+        let chosen = select_method_with_mode(
+            engine,
+            project,
+            &requested,
+            external_allowed,
+            unique_fallback,
+            cancel,
+        )?;
+        let requested_norm = crate::method_lookup::normalize(&requested)?;
+        let requested_class = crate::method_lookup::owner(&requested_norm)?.to_owned();
+        return Ok(ResolvedMethodTarget {
+            parameter: "method_id",
+            requested_method_id: requested.clone(),
+            method_id: chosen.method_id,
+            exact: chosen.exact,
+            descriptor_corrected: chosen.descriptor_corrected,
+            owner_qualified: chosen.owner_qualified,
+            requested_class_name: requested_class,
+            requested_owner: chosen.requested_owner,
+            requested_selector: json!({"method_id": requested}),
+        });
+    }
+    let class_name = required(args, "class_name")?;
+    let method_name = required(args, "method_name")?;
+    let descriptor = args["descriptor"].as_str();
+    crate::method_lookup::validate_named_method(method_name, descriptor)?;
+    let owner = resolve_class_id(project, class_name)?;
+    let mut selector = json!({"class_name": class_name, "method_name": method_name});
+    if let Some(d) = descriptor {
+        selector["descriptor"] = json!(d);
+    }
+    let requested_method_id = match descriptor {
+        Some(d) => format!("{class_name}.{method_name}{d}"),
+        None => format!("{class_name}.{method_name}"),
+    };
+    match review::named_member(
+        engine,
+        owner,
+        method_name,
+        descriptor,
+        review::MemberLookup::Method,
+    ) {
+        Ok(found) => {
+            let method_id = crate::method_lookup::normalize(&found)?;
+            Ok(ResolvedMethodTarget {
+                parameter: "method_id",
+                requested_method_id,
+                method_id,
+                exact: descriptor.is_some(),
+                descriptor_corrected: false,
+                owner_qualified: owner != class_name,
+                requested_class_name: class_name.to_owned(),
+                requested_owner: owner.to_owned(),
+                requested_selector: selector,
+            })
+        }
+        Err(err) => {
+            if unique_fallback && let Some(desc) = descriptor {
+                let qualified = format!("{owner}.{method_name}{desc}");
+                let sel = crate::method_lookup::select_with_mode(
+                    &qualified,
+                    true,
+                    |cand| external_allowed && engine.call_graph_root_resolves(cand, cancel),
+                    |n| engine.dex_class(n),
+                )?;
+                return Ok(ResolvedMethodTarget {
+                    parameter: "method_id",
+                    requested_method_id,
+                    method_id: sel.method_id,
+                    exact: sel.exact,
+                    descriptor_corrected: sel.descriptor_corrected,
+                    owner_qualified: owner != class_name,
+                    requested_class_name: class_name.to_owned(),
+                    requested_owner: owner.to_owned(),
+                    requested_selector: selector,
+                });
+            }
+            Err(err)
+        }
+    }
+}
+
 fn dispatch(
     engine: &mut NativeEngine,
     project: &Project,
@@ -1253,40 +1578,48 @@ fn dispatch(
         validate_graph_root(&normalized)?;
     }
     let method_text = matches!(name, "get_method_source" | "search_method_source");
-    let named_root =
-        (method_text || name == "get_call_graph") && normalized.get("method_id").is_none();
-    let mut selection = None;
-    let mut named_selection = None;
-    if named_root {
-        let class_name = required(&normalized, "class_name")?;
-        let method_name = required(&normalized, "method_name")?;
-        let descriptor = normalized["descriptor"].as_str();
-        let owner = resolve_class_id(project, class_name)?;
-        let method_id = review::named_member(
+    let resolved_target = if name == "export_source" {
+        // review::export resolves the method selector itself so live server and
+        // direct dispatch execute the exact same resolution and sidecar logic.
+        None
+    } else if method_text || name == "get_call_graph" {
+        let target = resolve_method_target(
             engine,
-            owner,
-            method_name,
-            descriptor,
-            review::MemberLookup::Method,
+            project,
+            &normalized,
+            name == "get_call_graph",
+            cancel,
         )?;
-        let method_id = crate::method_lookup::normalize(&method_id)?;
-        let mut selector = json!({"class_name":class_name,"method_name":method_name});
-        if let Some(descriptor) = descriptor {
-            selector["descriptor"] = json!(descriptor);
-        }
-        named_selection = Some((selector, owner, method_id.clone()));
+        let was_named = normalized.get("method_id").is_none();
         let object = normalized.as_object_mut().unwrap();
-        for key in ["class_name", "method_name", "descriptor"] {
-            object.remove(key);
+        if was_named {
+            for key in ["class_name", "method_name", "descriptor"] {
+                object.remove(key);
+            }
         }
-        object.insert("method_id".into(), json!(method_id));
+        object.insert("method_id".into(), json!(target.method_id));
+        Some(target)
     } else if let Some(key) = method_selector(name)
         && let Some(requested) = normalized[key].as_str().map(str::to_owned)
     {
-        let chosen = select_method(engine, project, &requested, name == "get_call_graph")?;
+        let chosen = select_method(engine, project, &requested, false)?;
         normalized[key] = json!(chosen.method_id);
-        selection = Some((key, requested, chosen));
-    }
+        let requested_norm = crate::method_lookup::normalize(&requested)?;
+        let requested_class = crate::method_lookup::owner(&requested_norm)?.to_owned();
+        Some(ResolvedMethodTarget {
+            parameter: key,
+            requested_method_id: requested.clone(),
+            method_id: chosen.method_id,
+            exact: chosen.exact,
+            descriptor_corrected: false,
+            owner_qualified: chosen.owner_qualified,
+            requested_class_name: requested_class,
+            requested_owner: chosen.requested_owner,
+            requested_selector: json!({key: requested}),
+        })
+    } else {
+        None
+    };
     if name == "get_call_graph" {
         let object = normalized.as_object_mut().unwrap();
         if let Some(filter) = object.remove("neighbor_class_name") {
@@ -1354,35 +1687,13 @@ fn dispatch(
             .cloned()
             .unwrap_or(Value::Null);
     }
-    if let Some((key, requested, chosen)) = selection {
-        if key == "method_id" {
-            result["requested_method_id"] = json!(requested);
-            if method_text || name == "get_call_graph" {
-                result["method_id"] = json!(chosen.method_id);
-            }
+    if let Some(target) = resolved_target {
+        if target.parameter == "method_id" && (method_text || name == "get_call_graph") {
+            result["method_id"] = json!(target.method_id);
         }
-        result["method_selection"] = json!({"parameter":key,"requested_method_id":requested,"method_id":chosen.method_id,
-            "status":if chosen.exact {"exact"} else {"unique_candidate"},"owner_qualified":chosen.owner_qualified});
-        if !compact_graph {
-            result["method_selection"]["scope"] = json!(crate::method_lookup::SELECTION_SCOPE);
-        }
-        if method_text {
-            let selector = json!({"method_id":requested});
-            let requested_id = crate::method_lookup::normalize(&requested)?;
-            let requested_class = crate::method_lookup::owner(&requested_id)?;
-            method_resolution(
-                &mut result,
-                selector,
-                requested_class,
-                &chosen.requested_owner,
-                &chosen.method_id,
-            )?;
-        }
-    }
-    if let Some((selector, owner, method_id)) = named_selection {
-        let class_name = required(&selector, "class_name")?.to_owned();
-        method_resolution(&mut result, selector, &class_name, owner, &method_id)?;
-        result["method_id"] = json!(method_id);
+        let include_member_res = method_text
+            || (name == "get_call_graph" && target.requested_selector.get("class_name").is_some());
+        target.attach(&mut result, !compact_graph, include_member_res)?;
     }
     if name == "get_call_graph" {
         budget::call_graph(&mut result, args)?;
@@ -1446,6 +1757,7 @@ fn method_selector(name: &str) -> Option<&'static str> {
 struct MethodSelection {
     method_id: String,
     exact: bool,
+    descriptor_corrected: bool,
     owner_qualified: bool,
     requested_owner: String,
 }
@@ -1457,6 +1769,24 @@ fn select_method(
     project: &Project,
     requested: &str,
     external_allowed: bool,
+) -> Result<MethodSelection> {
+    select_method_with_mode(
+        engine,
+        project,
+        requested,
+        external_allowed,
+        false,
+        &AtomicBool::new(false),
+    )
+}
+
+fn select_method_with_mode(
+    engine: &NativeEngine,
+    project: &Project,
+    requested: &str,
+    external_allowed: bool,
+    unique_fallback: bool,
+    cancel: &AtomicBool,
 ) -> Result<MethodSelection> {
     let id = crate::method_lookup::normalize(requested)?;
     let owner = crate::method_lookup::owner(&id)?.to_owned();
@@ -1474,11 +1804,17 @@ fn select_method(
             ),
         }
     };
-    let selection = crate::method_lookup::select(&qualified, |name| engine.dex_class(name))?;
+    let selection = crate::method_lookup::select_with_mode(
+        &qualified,
+        unique_fallback,
+        |cand| external_allowed && engine.call_graph_root_resolves(cand, cancel),
+        |name| engine.dex_class(name),
+    )?;
     Ok(MethodSelection {
         owner_qualified: qualified != id,
         method_id: selection.method_id,
         exact: selection.exact,
+        descriptor_corrected: selection.descriptor_corrected,
         requested_owner: crate::method_lookup::owner(&qualified)?.to_owned(),
     })
 }
@@ -1487,6 +1823,7 @@ fn class_scoped(name: &str) -> bool {
         name,
         "resolve_reference"
             | "get_class_source"
+            | "search_class_source"
             | "get_class_disassembly"
             | "get_methods_of_class"
             | "get_fields_of_class"
@@ -1619,6 +1956,7 @@ fn dispatch_resolved(
         },
         "search_code" => search_code(engine, project, args, cancel),
         "search_method_source" => method_search::query(engine,project,args,cancel),
+        "search_class_source" => method_search::query_class(engine,args,cancel),
         "get_all_classes" | "search_classes_by_keyword" => discovery::classes(project,args),
         "find_type_references" => discovery::types(engine,project,args,cancel),
         "search_kotlin_metadata" => discovery::metadata(engine,project,args,cancel),
@@ -1896,7 +2234,7 @@ fn tools_list() -> Value {
         ),
         (
             "find_type_references",
-            "Page original DEX type operands, declaration types, and explicit class/field/method/parameter annotations. Full projection includes raw evidence and decoded values. Compact keeps exact owners, reference kinds and site locations. For compact counts by owner and kind, set group_by=owner_and_kind. Annotation references follow identifier references. XML references use find_layout_references.",
+            "Page original DEX type operands, declaration types, and explicit class/field/method/parameter annotations. Use projection=\"compact\" to omit raw words and decoded values, or projection=\"compact\" with group_by=\"owner_and_kind\" for compact per-owner reference counts and an example site. Full projection includes raw evidence and decoded values. Annotation references follow identifier references. XML references use find_layout_references.",
             vec!["class_name"],
             true,
         ),
@@ -1938,7 +2276,7 @@ fn tools_list() -> Value {
         ),
         (
             "export_package_source",
-            "Start a source export for one package_prefix or a union of up to 64 prefixes. An empty string selects all classes. An unmatched scope returns NO_CLASSES and candidate scopes; the requested scope is used exactly. One worker per project exports each matching class once in deterministic order. Poll get_export_status; cancel with cancel_export. Durable export-status.json and completion.json describe progress, errors and interruption; resume=true validates the same out_path, APK, renderer and normalized package scope. Numeric paths and manifest.jsonl preserve case-colliding identities. background=false waits synchronously and remains subject to the transport deadline.",
+            "Start a source export for one package_prefix or a union of up to 64 prefixes (\"\" selects all classes; unmatched scope returns NO_CLASSES with candidates). Writes numbered class files, lightweight index.tsv (descriptor, runtime_binary_name, file), and manifest.jsonl in deterministic order. Poll get_export_status; cancel with cancel_export. Durable export-status.json and completion.json support resume=true with the same out_path, APK, renderer and scope. background=false waits synchronously within the transport deadline.",
             vec!["out_path", "package_prefix"],
             true,
         ),
@@ -1968,7 +2306,7 @@ fn tools_list() -> Value {
         ),
         (
             "export_source",
-            "Export complete class or method source plus coverage.json into a NEW absolute directory supplied as out_path. Set create_parents=true to create missing parent directories. Returns paths, hashes, byte size and project identity. Never overwrites existing paths. Select class_name (or class_id), method_id, or class_name plus method_name/descriptor. format=dex is available for method export.",
+            "Export complete class or method source plus coverage.json into a NEW absolute directory out_path (ideal for large documents exceeding inline slice limits; never overwrites existing paths). Set create_parents=true to create parent directories. Select class_name/class_id, method_id (including short selectors like Class.method when unique), or class_name plus method_name/descriptor; optional resolve=\"unique_candidate\" falls back to a sole same-owner declaration if a complete descriptor mismatches. format=dex is available for methods.",
             vec!["out_path"],
             true,
         ),
@@ -2058,7 +2396,7 @@ fn tools_list() -> Value {
         ),
         (
             "get_call_graph",
-            "Query static DEX calls. Select the root by method_id (dotted or smali signature), or by class_name plus method_name and optional descriptor from the loaded class hierarchy. Name selectors return bounded candidates on ambiguity. Use neighbor_class_name to filter neighbors of a named root; with method_id, class_name also retains its neighbor-filter meaning. Missing loaded-root signatures return SYMBOL_NOT_FOUND with bounded candidates. Check root_resolution_complete for external/inherited reference resolution; scan_complete describes DEX traversal separately. Direction: callers, callees (default), or both. direct_only selects depth 1. Paged projections default to depth 1. projection=compact returns caller/callee IDs, depth and relationship per edge, preserving multiplicity. projection=call_sites adds raw DEX evidence and supports optional source locations, constant arguments and forwarders. Both use next_offset and support explicit transitive depth. Optional package_prefix, class/method annotation and component_type filters select neighboring declarations after traversal. Caller queries reuse a project-owned disk invoke index; get_instance_info reports build progress. Default graph has component-path highlights and a 5000-node/20000-edge cap.",
+            "Query static DEX calls. Select the root by method_id (exact dotted/smali signature, or short selector like Class.method or Class.method(I) when unique) or by class_name + method_name + optional descriptor; optional resolve=\"unique_candidate\" corrects a mismatched complete descriptor when one same-owner declaration exists. Use neighbor_class_name to filter neighbors of a named root. Check root_resolution_complete and scan_complete before interpreting zero matches. Direction: callers, callees (default), or both; direct_only selects depth 1. projection=\"compact\" returns short edges; projection=\"call_sites\" adds raw DEX evidence, optional source locations, constant arguments and forwarders (both page via next_offset). Default graph caps at 5000 nodes/20000 edges.",
             vec!["method_id"],
             true,
         ),
@@ -2130,25 +2468,31 @@ fn tools_list() -> Value {
         ),
         (
             "get_manifest_components",
-            "Look up components in the decoded manifest. class_name uses match_mode=contains (default) or exact (relative/simple names normalized against manifest package). Includes matching aliases, declared/effective exported state and permissions, and original intent filters. component_type is exact; permission is a substring; query is case-insensitive. route_match_mode controls host/scheme/path literal matching independently of class_name. Defaults remain exact host/scheme and substring path; filters stay within one intent-filter. coverage.filters echoes effective rules; bounded zero-result hints never widen the returned results. Paginated matching records, limit <=500.",
+            "Look up components in the decoded manifest. Use projection=\"compact\" for concise component records, fields=\"name,exported_state,...\" to select specific columns, and max_bytes to bound page payload size. class_name uses match_mode=contains (default) or exact (relative/simple names normalized against manifest package). Includes matching aliases, declared/effective exported state, permissions and intent filters. component_type is exact; permission is a substring; query is case-insensitive. route_match_mode controls host/scheme/path matching (default exact host/scheme, substring path within one intent-filter). Paginated matching records, limit <=500.",
             vec![],
             true,
         ),
         (
             "get_method_source",
-            "Read a method selected by class_name plus method_name and optional descriptor (ambiguous names return candidates), or an exact DEX method_id, accepting pkg.Class.method(desc)ret or Lpkg/Class;->method(desc)ret. Missing/wrong signatures return bounded same-name candidate IDs, with matching parameters ranked first; no candidate is selected automatically. Returns the complete method by default; optional limit/offset paginates Unicode characters with a stable hash. format=auto (default) attempts Java with explicit DEX fallback; format=dex directly returns native RDX DEX disassembly of this method. The response distinguishes requested disassembly from reconstruction failure. Includes pinned project/APK identity; disassembly is not assemblable Smali.",
+            "Read a method selected by method_id (exact pkg.Class.method(desc)ret / Lpkg/Class;->method(desc)ret, or short selector like Class.method or Class.method(params) when unique), or class_name + method_name + optional descriptor; optional resolve=\"unique_candidate\" falls back to a sole same-owner declaration if a complete descriptor mismatches. Use one-based inclusive line_start/line_end for targeted line slices, search_method_source for regex within a method, limit/offset for character paging, or export_source for very large methods. format=auto (default) attempts Java with labelled DEX fallback; format=dex returns native RDX DEX disassembly.",
             vec!["method_id"],
             true,
         ),
         (
             "search_method_source",
-            "Search one selected method's rendered text with a line-oriented regex. Each row reports the first match on a full logical line and a bounded context window. Reuses get_method_source selectors and auto/dex rendering. Follow next_cursor as resume_cursor with the same query and source representation. Check coverage_complete and source_status before interpreting a zero-result search.",
+            "Search one selected method's rendered Java or DEX text with a line-oriented regex (context_lines 0..20, merging overlapping context windows without losing individual match locations). Accepts exact or unique short method_id selectors, class_name + method_name, and optional resolve=\"unique_candidate\". Follow next_cursor as resume_cursor; check coverage_complete and source_status before interpreting zero matches.",
             vec!["query"],
             true,
         ),
         (
+            "search_class_source",
+            "Search one class's rendered Java/mixed-DEX or format=dex text with a line-oriented regex (context_lines 0..20, merging overlapping context windows without losing individual match locations). Accepts class_id or class_name (FQCN, DEX descriptor or unique short name). Preserves Java/DEX fallback coverage, source_hash and stable next_cursor/resume_cursor pagination; pair matching line numbers with get_class_source(line_start, line_end).",
+            vec!["class_id", "query"],
+            true,
+        ),
+        (
             "get_class_source",
-            "Read Java or mixed Java/DEX source with per-method decompiled/dex-fallback/omitted status and reasons. class_id or class_name accepts FQCN or unique short name. Set method_name and optional full DEX descriptor to start near a declaration owned by this class. Explicit offset remains absolute; follow next_offset and reuse source_hash for safe continuation. limit (alias max_chars) counts Unicode characters. full_text_in_response distinguishes a whole document from a slice. Coverage describes the entire class, not just this page; decompiled status is not a proof of semantic equivalence.",
+            "Read Java or mixed Java/DEX class source with per-method decompiled/dex-fallback/omitted coverage. Accepts class_id or class_name (FQCN, DEX descriptor or unique short name). Use one-based inclusive line_start/line_end to read specific lines, search_class_source for regex within this class, method_name (+ optional descriptor) to anchor near a declaration, limit/max_chars + offset for character paging, or export_source / export_package_source for very large classes.",
             vec!["class_id"],
             true,
         ),
@@ -2260,8 +2604,12 @@ fn tools_list() -> Value {
             properties.insert("create_parents".into(),json!({"type":"boolean","default":false,"description":"Create missing parent directories after resolving and rendering the requested source. out_path must still name a new directory."}));
         }
         if name=="get_class_source" {
-            properties.insert("method_name".into(),json!({"type":"string","minLength":1,"description":"Anchor an initial Unicode text window near this class's own method declaration. An explicit offset selects an absolute position in the same full class source."}));
-            properties.insert("descriptor".into(),json!({"type":"string","minLength":1,"description":"With method_name, select a full DEX descriptor, for example (I)I. An ambiguous name returns candidate IDs."}));
+            properties.insert("method_name".into(),json!({"type":"string","minLength":1,"description":"Anchor an initial Unicode text window near this class's own method declaration. Incompatible with line_start/line_end."}));
+            properties.insert("descriptor".into(),json!({"type":"string","minLength":1,"description":"With method_name, select a full DEX descriptor, e.g. (I)I. Ambiguous names return candidate IDs."}));
+        }
+        if ["get_class_source","get_method_source"].contains(&name) {
+            properties.insert("line_start".into(),json!({"type":"integer","minimum":1,"description":"One-based inclusive starting line (defaults to 1 when line_end is set). Incompatible with character offset/limit/max_chars and method_name anchoring."}));
+            properties.insert("line_end".into(),json!({"type":"integer","minimum":1,"description":"One-based inclusive ending line (clamped to total_lines). Incompatible with character offset/limit/max_chars and method_name anchoring."}));
         }
         if name=="find_implementations" {
             properties.insert("declares_method".into(),json!({"type":"string","minLength":1,"description":"Exact own declaration selector with method name, parameter and return descriptors, e.g. draw(Landroid/graphics/Canvas;)V. Includes matching bridge declarations and excludes inherited-only methods."}));
@@ -2277,6 +2625,12 @@ fn tools_list() -> Value {
             let member = if name=="find_field_references" {"field_name"} else {"method_name"};
             required.retain(|k| *k!=id);
             for key in [id,"class_name",member,"descriptor"] { properties.insert(key.into(),json!({"type":"string","minLength":1})); }
+            if id == "method_id" {
+                properties["method_id"]["description"] = json!("Method selector: exact pkg.Class.method(params)ret or Lpkg/Class;->method(params)ret, or short selector like Class.method or pkg.Class.method(params) when unique");
+            }
+        }
+        if ["get_method_source","search_method_source","get_call_graph","export_source"].contains(&name) {
+            properties.insert("resolve".into(),json!({"type":"string","enum":["strict","unique_candidate"],"default":"strict","description":"strict (default) requires supplied complete descriptors to match exactly; unique_candidate falls back to a sole same-owner, same-name declaration with an explicit warning when a complete descriptor mismatches"}));
         }
         if ["find_type_references","search_kotlin_metadata","find_webview_chooser_flows","find_network_stacks","list_nav_deeplinks"].contains(&name) { properties.insert("package_prefix".into(),json!({"type":"string"})); }
         if name=="find_type_references" {
@@ -2308,16 +2662,17 @@ fn tools_list() -> Value {
             properties.insert("config".into(),json!({"type":"string","minLength":1}));
             if name=="get_resource_value" {for key in ["resource_id","resource_name"] {properties.insert(key.into(),json!({"type":"string","minLength":1}));}}
         }
-        if ["get_method_source","search_method_source","export_source"].contains(&name) {
+        if ["get_method_source","search_method_source","search_class_source","export_source"].contains(&name) {
             properties.insert("format".into(),json!({"type":"string","enum":["auto","dex"],"default":"auto","description":"auto attempts Java with explicit DEX fallback; dex requests native RDX DEX disassembly directly"}));
         }
         if name=="get_method_source" {
             properties.insert("include_dex_summary".into(),json!({"type":"boolean","default":false,"description":"Add physical p-register aliases and up to 32 Bundle getString/getBoolean key/result-register records with bounded constant proof"}));
             properties.insert("include_call_sites".into(),json!({"type":"boolean","default":false,"description":"Add call_sites: every invoke of this method with its DEX offset, callee, argument registers with proven constants, and the position in this text when the callee is referenced once (rdx-dex text maps every offset)"}));
         }
-        if name=="search_method_source" {
+        if ["search_method_source","search_class_source"].contains(&name) {
+            properties.insert("regex".into(),json!({"type":"boolean","default":true,"description":"Interpret query as a regular expression (default true); set false for literal matching"}));
             properties.insert("case_sensitive".into(),json!({"type":"boolean","default":true}));
-            properties.insert("context_lines".into(),json!({"type":"integer","minimum":0,"maximum":8,"default":2,"description":"Context lines before and after each matching line"}));
+            properties.insert("context_lines".into(),json!({"type":"integer","minimum":0,"maximum":method_search::MAX_CONTEXT_LINES,"default":2,"description":"Context lines before and after each matching line (0..20); overlapping windows are merged"}));
             properties.insert("start_line".into(),json!({"type":"integer","minimum":1,"description":"One-based line to start a suffix search. Omit when resuming."}));
             properties.insert("resume_cursor".into(),json!({"type":"string","minLength":1,"description":"Opaque next_cursor from a previous page. Preserve selector, query, case sensitivity and format."}));
         }
@@ -2382,7 +2737,7 @@ fn tools_list() -> Value {
             properties.insert("exported_only".into(),json!({"type":"boolean","default":false,"description":"Convenience alias: true sets exported_state=\"true\"; false adds no restriction and preserves an explicit exported_state. true conflicts with exported_state=\"false\" or \"unresolved\"."}));
             properties.insert("exported_state".into(),json!({"type":"string","enum":["true","false","unresolved"],"description":"Effective resolved android:exported state; selects component records only, so permission records are excluded"}));
             properties.insert("route_match_mode".into(),json!({"type":"string","enum":["exact","contains"],"description":"Case-sensitive literal matching for host, scheme and declared path attributes. If omitted, host/scheme are exact and path uses contains. This searches declarations, not Android runtime URI matching."}));
-            properties.insert("projection".into(),json!({"type":"string","enum":["full","compact"],"default":"full"}));
+            properties.insert("projection".into(),json!({"type":"string","enum":["full","compact"],"default":"full","description":"compact omits raw attribute/filter detail for low-overhead component listing; full retains complete decoded declarations"}));
             properties.insert("fields".into(),json!({"type":"string","minLength":1,"description":"Comma-separated record field names; overrides projection. Activity launch fields preserve declared/default/inherited/unresolved state; unknown fields return allowed_fields.","x-allowed-fields":crate::manifest_summary::RECORD_FIELDS}));
         }
         if name=="get_manifest_components" {
@@ -2426,11 +2781,11 @@ fn tools_list() -> Value {
             properties.insert("max_output_bytes".into(),json!({"type":"integer","minimum":16384,"maximum":1048576,"default":65536}));
         }
         if ["get_source_search_status","cancel_source_search","release_source_search"].contains(&name) { properties.remove("offset"); properties.remove("limit"); }
-        if name=="search_method_source" {
+        if ["search_method_source","search_class_source"].contains(&name) {
             properties.remove("offset");
-            properties.insert("limit".into(),json!({"type":"integer","minimum":1,"maximum":100,"default":50,"description":"Maximum matching lines on this page. Each record has the first match only."}));
+            properties.insert("limit".into(),json!({"type":"integer","minimum":1,"maximum":100,"default":50,"description":"Maximum matching lines on this page. Each record reports the first match on that line."}));
         }
-        if ["get_method_source","search_method_source","get_class_source","get_class_disassembly","get_android_manifest","get_resource_file","get_manifest_summary"].contains(&name) {
+        if ["get_method_source","search_method_source","search_class_source","get_class_source","get_class_disassembly","get_android_manifest","get_resource_file","get_manifest_summary"].contains(&name) {
             properties.insert("source_hash".into(),json!({"type":"string","minLength":1,"description":"Optional source_hash from an earlier page of the same document; the request fails with SOURCE_CHANGED when the current text hashes differently"}));
         }
         if ["get_call_graph","get_call_graph_batch"].contains(&name) {
@@ -2480,6 +2835,11 @@ fn tools_list() -> Value {
                         property["description"] = json!("Alias for limit; counts Unicode characters, and conflicting values are rejected");
                         property
                     },
+                    "start_line" => {
+                        let mut property = properties[canonical].clone();
+                        property["description"] = json!("Alias for start_line; one-based starting line, and conflicting values are rejected");
+                        property
+                    },
                     "values" => json!({"anyOf":[{"type":"integer"},{"type":"string","minLength":1,"maxLength":32},{"type":"array","minItems":1,"maxItems":64,"items":{"anyOf":[{"type":"integer"},{"type":"string","minLength":1,"maxLength":32}]}}],"description":"Alias for values; one value or a list"}),
                     "method_ids" => json!({"type":["string","array"],"description":"Alias for method_ids; one method selector or a list"}),
                     _ => json!({"type":"string","minLength":1,"description":format!("Alias for {canonical}; conflicting values are rejected")}),
@@ -2524,9 +2884,9 @@ fn tools_list() -> Value {
     }).collect::<Vec<_>>()})
 }
 #[derive(Debug)]
-struct ArgumentError {
-    message: String,
-    details: Value,
+pub(super) struct ArgumentError {
+    pub(super) message: String,
+    pub(super) details: Value,
 }
 impl std::fmt::Display for ArgumentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2535,24 +2895,24 @@ impl std::fmt::Display for ArgumentError {
 }
 impl std::error::Error for ArgumentError {}
 
-fn source_argument_hint(name: &str) -> Option<&'static str> {
-    match name {
-        "get_class_source" => Some(
-            "Use class_id or class_name to select a class. Set limit or max_chars to page its source in Unicode characters. Set method_name and optional descriptor to anchor the initial page.",
-        ),
-        "export_source" => Some(
-            "Use class_name or class_id for a class, or method_id or class_name plus method_name for a method. Supply a new absolute out_path.",
-        ),
-        _ => None,
+fn arg_error(tool: &str, message: impl Into<String>, mut details: Value) -> anyhow::Error {
+    if let Some(obj) = details.as_object_mut() {
+        obj.entry("tool").or_insert_with(|| json!(tool));
     }
+    ArgumentError {
+        message: message.into(),
+        details,
+    }
+    .into()
 }
 
+#[cfg(test)]
 fn input_schema(name: &str) -> Option<Value> {
     tools_list()["tools"]
         .as_array()?
         .iter()
-        .find(|tool| tool["name"] == name)
-        .map(|tool| tool["inputSchema"].clone())
+        .find(|t| t["name"] == name)
+        .map(|t| t["inputSchema"].clone())
 }
 
 fn validate(name: &str, args: &Value) -> Result<()> {
@@ -2560,9 +2920,13 @@ fn validate(name: &str, args: &Value) -> Result<()> {
         if error.is::<ArgumentError>() {
             error
         } else {
+            let msg = format!("{error:#}");
             ArgumentError {
-                message: format!("{error:#}"),
-                details: json!({"tool":name,"accepted_parameters":input_schema(name),"hint":source_argument_hint(name).unwrap_or("Use the named parameters and one required selector combination in accepted_parameters")}),
+                message: msg,
+                details: json!({
+                    "tool": name,
+                    "hint": "Inspect tools/list for accepted parameters and selector combinations."
+                }),
             }
             .into()
         }
@@ -2571,192 +2935,585 @@ fn validate(name: &str, args: &Value) -> Result<()> {
 
 fn validate_arguments(name: &str, args: &Value) -> Result<()> {
     let provided = args;
-    let normalized = feedback::aliases(name, args)?;
-    let args = &normalized;
+    let Some(provided_obj) = provided.as_object() else {
+        return Err(arg_error(
+            name,
+            "Arguments must be a JSON object",
+            json!({"expected_type": "object", "received": feedback::bounded_received(provided)}),
+        ));
+    };
     let tools = tools_list();
-    let tool = tools["tools"]
+    let Some(tool) = tools["tools"]
         .as_array()
         .unwrap()
         .iter()
         .find(|t| t["name"] == name)
-        .context("Unknown tool")?;
+    else {
+        return Err(arg_error(
+            name,
+            format!("Unknown tool: {name}"),
+            json!({"hint": "Call tools/list to inspect available MCP tools."}),
+        ));
+    };
     let schema = &tool["inputSchema"];
-    let object = args.as_object().context("Arguments must be an object")?;
-    // A misspelled parameter is reported before any missing selector, with the
-    // accepted names, so the retry needs no schema lookup.
-    for key in object.keys() {
-        if schema["properties"][key].is_null() {
-            if source_argument_hint(name).is_some() {
-                bail!("Unknown argument: {key}");
-            }
-            let accepted = schema["properties"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
-            bail!("Unknown argument: {key}; accepted arguments: {accepted}");
+    let properties = schema["properties"].as_object().unwrap();
+
+    // Report unknown/misspelled parameters first (on raw input keys before alias rewriting)
+    // with the closest valid parameter, expected type, enum choices, and numeric bounds.
+    for key in provided_obj.keys() {
+        if !properties.contains_key(key) {
+            let (suggestion, custom_hint) = feedback::suggest_parameter(name, key, properties);
+            let mut details = json!({
+                "tool": name,
+                "parameter": key,
+            });
+            let message = if let Some(sug) = &suggestion {
+                details["suggestion"] = json!(sug);
+                let sug_prop = &properties[sug];
+                if let Some(exp) = feedback::property_expected_type(sug_prop) {
+                    details["expected_type"] = json!(exp);
+                }
+                if let Some(choices) = sug_prop["enum"].as_array() {
+                    details["allowed_values"] = json!(choices);
+                }
+                if let Some(min) = sug_prop.get("minimum") {
+                    details["minimum"] = min.clone();
+                }
+                if let Some(max) = sug_prop.get("maximum") {
+                    details["maximum"] = max.clone();
+                }
+                if let Some(hint) = custom_hint {
+                    details["hint"] = json!(hint);
+                }
+                format!("Unknown parameter '{key}'. Did you mean '{sug}'?")
+            } else {
+                let aliases_set: std::collections::HashSet<&str> = feedback::argument_aliases(name)
+                    .into_iter()
+                    .flat_map(|(_, names)| names.iter().copied())
+                    .collect();
+                let valid_names: Vec<&str> = properties
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|k| !aliases_set.contains(k))
+                    .take(12)
+                    .collect();
+                details["hint"] = json!(custom_hint.map_or_else(
+                    || format!("Valid parameters include: {}", valid_names.join(", ")),
+                    str::to_owned,
+                ));
+                format!("Unknown parameter '{key}'")
+            };
+            return Err(ArgumentError { message, details }.into());
         }
     }
+
+    let normalized = feedback::aliases(name, args)?;
+    let args = &normalized;
+    let object = args.as_object().unwrap();
+
+    let display_key = |canonical: &str| -> String {
+        if provided_obj.contains_key(canonical) {
+            return canonical.to_owned();
+        }
+        for (can, aliases) in feedback::argument_aliases(name) {
+            if can == canonical {
+                for al in aliases {
+                    if provided_obj.contains_key(*al) {
+                        return (*al).to_owned();
+                    }
+                }
+            }
+        }
+        canonical.to_owned()
+    };
+
     for key in schema["required"].as_array().unwrap() {
         let key = key.as_str().unwrap();
-        ensure!(object.contains_key(key), "Missing {key}");
+        if !object.contains_key(key) {
+            let mut details = json!({"parameter": key});
+            if let Some(exp) = feedback::property_expected_type(&properties[key]) {
+                details["expected_type"] = json!(exp);
+            }
+            return Err(arg_error(name, format!("Missing {key}"), details));
+        }
     }
-    if class_scoped(name) && name != "find_instantiations" {
-        ensure!(
-            object.contains_key("class_id") || object.contains_key("class_name"),
-            "Missing class selector: accepted parameters are class_id or class_name (FQCN or unique short name)"
-        );
+    if class_scoped(name)
+        && name != "find_instantiations"
+        && !object.contains_key("class_id")
+        && !object.contains_key("class_name")
+    {
+        return Err(arg_error(
+            name,
+            "Missing class selector: supply class_id or class_name (FQCN, DEX descriptor or unique short name)",
+            json!({
+                "parameter": "class_id",
+                "expected_type": "string",
+                "hint": "Supply class_id or class_name."
+            }),
+        ));
+    }
+    // Reject stringified JSON arrays early (before anyOf checks) so callers
+    // passing e.g. queries="[\"a\",\"b\"]" get an exact type error rather than
+    // a generic missing-selector error.
+    for (key, value) in object {
+        let property = &properties[key];
+        if (property["type"] == "array" || property["type"] == json!(["string", "array"]))
+            && feedback::is_stringified_json_array(value)
+        {
+            let reported_key = display_key(key);
+            return Err(arg_error(
+                name,
+                format!(
+                    "Invalid {reported_key}: expected array, received a stringified JSON array"
+                ),
+                json!({
+                    "parameter": reported_key,
+                    "received": feedback::bounded_received(value),
+                    "expected_type": "array",
+                    "hint": "Pass a native JSON array instead of a JSON-encoded string."
+                }),
+            ));
+        }
     }
     if let Some(alternatives) = schema["anyOf"].as_array() {
-        ensure!(
-            alternatives.iter().any(|a| a["required"]
+        let satisfied = alternatives.iter().any(|a| {
+            a["required"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|k| object.contains_key(k.as_str().unwrap()))),
-            "Missing selector; accepted combinations: {}",
-            schema["anyOf"]
-        );
+                .all(|k| object.contains_key(k.as_str().unwrap()))
+        });
+        if !satisfied {
+            let aliases_set: std::collections::HashSet<&str> = feedback::argument_aliases(name)
+                .into_iter()
+                .flat_map(|(_, names)| names.iter().copied())
+                .collect();
+            let combos: Vec<String> = alternatives
+                .iter()
+                .filter_map(|a| {
+                    let reqs: Vec<&str> = a["required"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    (!reqs.iter().any(|r| aliases_set.contains(r))).then(|| reqs.join(" + "))
+                })
+                .take(4)
+                .collect();
+            let primary = alternatives
+                .first()
+                .and_then(|a| a["required"].as_array())
+                .and_then(|r| r.first())
+                .and_then(Value::as_str)
+                .unwrap_or("selector");
+            return Err(arg_error(
+                name,
+                format!(
+                    "Missing required selector; supply one of: {}",
+                    combos.join(", or ")
+                ),
+                json!({
+                    "parameter": primary,
+                    "hint": format!("Accepted selector combinations: {}", combos.join(" | "))
+                }),
+            ));
+        }
     }
     for (key, value) in object {
-        let property = &schema["properties"][key];
+        let property = &properties[key];
+        let reported_key = display_key(key);
         if name == "get_call_graph_batch" && key == "method_ids" {
-            let methods = value.as_array().context("method_ids must be an array")?;
-            ensure!(
-                (1..=16).contains(&methods.len())
-                    && methods
-                        .iter()
-                        .all(|m| m.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 4096)),
-                "method_ids must contain 1..16 nonempty method selectors of at most 4096 bytes"
-            );
-        } else if name == "search_resources" && key == "queries" {
-            scan::asset_queries(args)?;
-        } else if name == "find_integer_references" && key == "values" {
-            ensure!(value.is_array(), "values must be an array");
-        } else if name == "get_call_graph" && key == "argument_literal" {
-            ensure!(
-                value
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty() && s.len() <= 4096)
-                    || value.as_i64().is_some_and(|v| i32::try_from(v).is_ok()),
-                "argument_literal must be a nonempty string of at most 4096 bytes or a signed 32-bit integer"
-            );
-        } else if name == "resolve_switch_case_callers" && key == "case" {
-            ensure!(
-                value.as_i64().is_some_and(|v| i32::try_from(v).is_ok()),
-                "case must be a signed 32-bit integer"
-            );
-        } else if property["type"] == json!(["string", "array"]) {
-            ensure!(
-                value.is_string()
-                    || value
-                        .as_array()
-                        .is_some_and(|items| items.iter().all(Value::is_string)),
-                "{key} must be a string or an array of strings"
-            );
-        } else if property["type"] == "string" {
-            ensure!(value.is_string(), "{key} must be a string");
-            if let Some(choices) = property["enum"].as_array() {
-                ensure!(choices.contains(value), "Invalid {key}");
+            let Some(methods) = value.as_array() else {
+                return Err(arg_error(
+                    name,
+                    format!("{reported_key} must be an array"),
+                    json!({
+                        "parameter": reported_key,
+                        "received": feedback::bounded_received(value),
+                        "expected_type": "array"
+                    }),
+                ));
+            };
+            if !(1..=16).contains(&methods.len())
+                || !methods
+                    .iter()
+                    .all(|m| m.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 4096))
+            {
+                return Err(arg_error(
+                    name,
+                    "method_ids must contain 1..16 nonempty method selectors of at most 4096 bytes",
+                    json!({
+                        "parameter": reported_key,
+                        "expected_type": "array",
+                        "minimum": 1,
+                        "maximum": 16
+                    }),
+                ));
             }
-            if property["minLength"] == 1 {
-                ensure!(
-                    !value.as_str().unwrap().is_empty(),
-                    "{key} must not be empty"
-                );
+        } else if name == "search_resources" && key == "queries" {
+            if let Err(err) = scan::asset_queries(args) {
+                return Err(arg_error(
+                    name,
+                    format!("{err:#}"),
+                    json!({
+                        "parameter": "queries",
+                        "received": feedback::bounded_received(value),
+                        "expected_type": "array",
+                        "minimum": 1,
+                        "maximum": scan::MAX_ASSET_QUERIES
+                    }),
+                ));
+            }
+        } else if name == "find_integer_references" && key == "values" {
+            if !value.is_array() {
+                return Err(arg_error(
+                    name,
+                    format!("{reported_key} must be an array"),
+                    json!({
+                        "parameter": reported_key,
+                        "received": feedback::bounded_received(value),
+                        "expected_type": "array"
+                    }),
+                ));
+            }
+        } else if name == "get_call_graph" && key == "argument_literal" {
+            if !(value
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && s.len() <= 4096)
+                || value.as_i64().is_some_and(|v| i32::try_from(v).is_ok()))
+            {
+                return Err(arg_error(
+                    name,
+                    "argument_literal must be a nonempty string of at most 4096 bytes or a signed 32-bit integer",
+                    json!({
+                        "parameter": "argument_literal",
+                        "received": feedback::bounded_received(value),
+                        "expected_type": "string | integer"
+                    }),
+                ));
+            }
+        } else if name == "resolve_switch_case_callers" && key == "case" {
+            if value.as_i64().is_none_or(|v| i32::try_from(v).is_err()) {
+                return Err(arg_error(
+                    name,
+                    "Invalid case: case must be a signed 32-bit integer",
+                    json!({
+                        "parameter": "case",
+                        "received": feedback::bounded_received(value),
+                        "expected_type": "integer",
+                        "minimum": i32::MIN,
+                        "maximum": i32::MAX
+                    }),
+                ));
+            }
+        } else if property["type"] == json!(["string", "array"]) {
+            if !(value.is_string()
+                || value
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(Value::is_string)))
+            {
+                return Err(arg_error(
+                    name,
+                    format!("{reported_key} must be a string or an array of strings"),
+                    json!({
+                        "parameter": reported_key,
+                        "received": feedback::bounded_received(value),
+                        "expected_type": "string | array"
+                    }),
+                ));
+            }
+        } else if property["type"] == "string" {
+            let Some(s) = value.as_str() else {
+                let mut details = json!({
+                    "parameter": reported_key,
+                    "received": feedback::bounded_received(value),
+                    "expected_type": "string",
+                });
+                if let Some(choices) = property["enum"].as_array() {
+                    details["allowed_values"] = json!(choices);
+                }
+                return Err(arg_error(
+                    name,
+                    format!("{reported_key} must be a string"),
+                    details,
+                ));
+            };
+            if let Some(choices) = property["enum"].as_array()
+                && !choices.contains(value)
+            {
+                let allowed_str = choices
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(arg_error(
+                    name,
+                    format!("Invalid {reported_key}: expected one of {allowed_str}"),
+                    json!({
+                        "parameter": reported_key,
+                        "received": feedback::bounded_received(value),
+                        "expected_type": "string",
+                        "allowed_values": choices
+                    }),
+                ));
+            }
+            if property["minLength"] == 1 && s.is_empty() {
+                return Err(arg_error(
+                    name,
+                    format!("{reported_key} must not be empty"),
+                    json!({
+                        "parameter": reported_key,
+                        "received": "",
+                        "expected_type": "string"
+                    }),
+                ));
             }
         } else if property["type"] == "object" {
-            ensure!(value.is_object(), "{key} must be an object");
+            if !value.is_object() {
+                return Err(arg_error(
+                    name,
+                    format!("{reported_key} must be an object"),
+                    json!({
+                        "parameter": reported_key,
+                        "received": feedback::bounded_received(value),
+                        "expected_type": "object"
+                    }),
+                ));
+            }
         } else if property["type"] == "boolean" {
-            ensure!(value.is_boolean(), "{key} must be a boolean");
+            if !value.is_boolean() {
+                return Err(arg_error(
+                    name,
+                    format!("{reported_key} must be a boolean"),
+                    json!({
+                        "parameter": reported_key,
+                        "received": feedback::bounded_received(value),
+                        "expected_type": "boolean"
+                    }),
+                ));
+            }
         } else {
             let minimum = property["minimum"].as_u64().unwrap_or(0);
             let maximum = property["maximum"].as_u64().unwrap_or(usize::MAX as u64);
-            if !value
+            let enum_choices = property["enum"].as_array();
+            let valid_int = value
                 .as_u64()
                 .is_some_and(|number| (minimum..=maximum).contains(&number))
-            {
-                let key = if name == "get_class_source"
-                    && key == "limit"
-                    && provided.get("limit").is_none()
-                    && provided.get("max_chars").is_some()
-                {
-                    "max_chars"
+                && enum_choices.is_none_or(|choices| choices.contains(value));
+            if !valid_int {
+                let mut details = json!({
+                    "parameter": reported_key,
+                    "received": feedback::bounded_received(value),
+                    "expected_type": "integer",
+                    "minimum": minimum,
+                });
+                if property.get("maximum").is_some() {
+                    details["maximum"] = json!(maximum);
+                }
+                let message = if let Some(choices) = enum_choices {
+                    details["allowed_values"] = json!(choices);
+                    let list = choices
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    details["hint"] = json!(format!("Set {reported_key} to one of: {list}"));
+                    format!("Invalid {reported_key}: expected one of {list}")
+                } else if property.get("maximum").is_some() {
+                    details["hint"] = json!(format!(
+                        "Set {reported_key} to an integer between {minimum} and {maximum}"
+                    ));
+                    format!(
+                        "Invalid {reported_key}: expected an integer from {minimum} to {maximum}"
+                    )
                 } else {
-                    key
+                    details["hint"] =
+                        json!(format!("Set {reported_key} to an integer >= {minimum}"));
+                    format!("Invalid {reported_key}: expected an integer >= {minimum}")
                 };
-                let mut details = json!({"tool":name,"parameter":key,"received":value,
-                    "expected_type":"integer","minimum":minimum,"maximum":maximum,
-                    "hint":format!("Set {key} to an integer between {minimum} and {maximum}")});
-                if source_argument_hint(name).is_some() {
-                    details["accepted_parameters"] = schema.clone();
-                }
-                return Err(ArgumentError {
-                    message: format!(
-                        "Invalid {key}: expected an integer from {minimum} to {maximum}"
-                    ),
-                    details,
-                }
-                .into());
+                return Err(arg_error(name, message, details));
             }
         }
     }
     if name == "open_apk" {
-        open_load_profile(args)?;
+        open_load_profile(args).map_err(|e| {
+            arg_error(
+                name,
+                format!("{e:#}"),
+                json!({
+                    "parameter": "load_profile",
+                    "allowed_values": ["standard", "large"],
+                    "hint": "load_profile accepts \"standard\" or \"large\" and requires headless=true."
+                }),
+            )
+        })?;
     }
     if name == "resolve_instance" {
         let hash = required(args, "apk_sha256")?;
-        ensure!(
-            hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "apk_sha256 must be the exact 64-character hexadecimal APK digest"
-        );
+        if !(hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+            return Err(arg_error(
+                name,
+                "apk_sha256 must be the exact 64-character hexadecimal APK digest",
+                json!({
+                    "parameter": "apk_sha256",
+                    "expected_type": "string",
+                    "hint": "Pass the 64-character lowercase hex SHA-256 of the APK."
+                }),
+            ));
+        }
     }
     if name == "search_method_source" {
-        method_search::validate(args)?;
+        method_search::validate(args).map_err(|e| {
+            let msg = format!("{e:#}");
+            let param = if msg.contains("start_line") || msg.contains("resume_cursor") {
+                "resume_cursor"
+            } else if msg.contains("method_id") {
+                "method_id"
+            } else {
+                "query"
+            };
+            arg_error(name, msg, json!({"parameter": param}))
+        })?;
+    }
+    if name == "search_class_source" {
+        method_search::validate_class(args).map_err(|e| {
+            let msg = format!("{e:#}");
+            let param = if msg.contains("start_line") || msg.contains("resume_cursor") {
+                "resume_cursor"
+            } else {
+                "query"
+            };
+            arg_error(name, msg, json!({"parameter": param}))
+        })?;
+    }
+    if ["get_class_source", "get_method_source"].contains(&name)
+        && (args.get("line_start").is_some() || args.get("line_end").is_some())
+    {
+        if args.get("offset").is_some() || args.get("limit").is_some() {
+            let offending = if provided_obj.contains_key("offset") {
+                "offset"
+            } else if provided_obj.contains_key("max_chars") {
+                "max_chars"
+            } else {
+                "limit"
+            };
+            return Err(arg_error(
+                name,
+                format!(
+                    "CONFLICTING_ARGUMENTS: {offending} cannot be combined with line_start/line_end"
+                ),
+                json!({
+                    "parameter": offending,
+                    "hint": "Use line_start/line_end for one-based inclusive line ranges, or offset/limit for Unicode character paging, not both."
+                }),
+            ));
+        }
+        if let (Some(start), Some(end)) = (args["line_start"].as_u64(), args["line_end"].as_u64())
+            && end < start
+        {
+            return Err(arg_error(
+                name,
+                format!("INVALID_LINE_RANGE: line_end ({end}) must be >= line_start ({start})"),
+                json!({
+                    "parameter": "line_end",
+                    "received": end,
+                    "expected_type": "integer",
+                    "minimum": start,
+                    "hint": "Specify one-based inclusive line numbers with line_end >= line_start."
+                }),
+            ));
+        }
     }
     if name == "get_class_source" {
+        if (args.get("line_start").is_some() || args.get("line_end").is_some())
+            && (args.get("method_name").is_some() || args.get("descriptor").is_some())
+        {
+            return Err(arg_error(
+                name,
+                "CONFLICTING_ARGUMENTS: method_name/descriptor anchoring cannot be combined with line_start/line_end",
+                json!({
+                    "parameter": "method_name",
+                    "hint": "Use method_name to anchor near a declaration, or line_start/line_end to fetch a specific line range."
+                }),
+            ));
+        }
         let descriptor = args["descriptor"].as_str();
         if let Some(method_name) = args["method_name"].as_str() {
-            crate::method_lookup::validate_named_method(method_name, descriptor)?;
-        } else {
-            ensure!(descriptor.is_none(), "descriptor requires method_name");
+            crate::method_lookup::validate_named_method(method_name, descriptor).map_err(|e| {
+                arg_error(name, format!("{e:#}"), json!({"parameter": "method_name"}))
+            })?;
+        } else if descriptor.is_some() {
+            return Err(arg_error(
+                name,
+                "descriptor requires method_name",
+                json!({
+                    "parameter": "descriptor",
+                    "hint": "Supply method_name alongside descriptor, or omit descriptor."
+                }),
+            ));
         }
     }
     if name == "find_implementations"
         && let Some(selector) = args["declares_method"].as_str()
     {
-        review::declaration_filter(selector)?;
+        review::declaration_filter(selector).map_err(|e| {
+            arg_error(
+                name,
+                format!("{e:#}"),
+                json!({"parameter": "declares_method"}),
+            )
+        })?;
     }
-    if name == "find_network_stacks" && args["include_observer"] == true {
-        ensure!(
-            args["projection"] == "hook_maps",
-            "include_observer requires projection=hook_maps"
-        );
+    if name == "find_network_stacks"
+        && args["include_observer"] == true
+        && args["projection"] != "hook_maps"
+    {
+        return Err(arg_error(
+            name,
+            "include_observer requires projection=hook_maps",
+            json!({
+                "parameter": "include_observer",
+                "hint": "Set projection=\"hook_maps\" when include_observer=true."
+            }),
+        ));
     }
     if name == "get_guard_summary" {
         let method = args.get("method_id").is_some();
         let caller = args.get("caller_method_id").is_some();
         let site = args.get("call_site_offset").is_some();
-        ensure!(
-            if method {
-                !caller && !site
-            } else {
-                caller && site
-            },
-            "Supply either exact method_id or caller_method_id and call_site_offset"
-        );
+        if !if method {
+            !caller && !site
+        } else {
+            caller && site
+        } {
+            return Err(arg_error(
+                name,
+                "Supply either exact method_id or caller_method_id and call_site_offset",
+                json!({
+                    "parameter": if method { "caller_method_id" } else { "call_site_offset" },
+                    "hint": "Pass method_id alone, or pass caller_method_id + call_site_offset without method_id."
+                }),
+            ));
+        }
     }
     if name == "get_call_graph_batch" {
         let mut query = args.clone();
         let object = query.as_object_mut().unwrap();
         let methods = object.remove("method_ids").unwrap();
         object.remove("method_offset");
-        ensure!(
-            args["method_offset"].as_u64().unwrap_or(0) <= methods.as_array().unwrap().len() as u64,
-            "method_offset exceeds method_ids length"
-        );
+        let len = methods.as_array().unwrap().len() as u64;
+        if args["method_offset"].as_u64().unwrap_or(0) > len {
+            return Err(arg_error(
+                name,
+                "method_offset exceeds method_ids length",
+                json!({
+                    "parameter": "method_offset",
+                    "minimum": 0,
+                    "maximum": len,
+                    "expected_type": "integer"
+                }),
+            ));
+        }
         object.entry("projection").or_insert(json!("call_sites"));
         object.entry("direction").or_insert(json!("callers"));
         for method in methods.as_array().unwrap() {
@@ -2765,56 +3522,104 @@ fn validate_arguments(name: &str, args: &Value) -> Result<()> {
         }
     }
     if name == "resolve_reference" {
-        ensure!(
-            args.get("source_offset").is_some() != args.get("line").is_some(),
-            "Supply source_offset or line (optionally column)"
-        );
-        ensure!(
-            args.get("column").is_none() || args.get("line").is_some(),
-            "column requires line"
-        );
-        ensure!(
-            args.get("format").is_none() || args.get("method_id").is_some(),
-            "format requires method_id"
-        );
+        if (args.get("source_offset").is_some()) == (args.get("line").is_some()) {
+            return Err(arg_error(
+                name,
+                "Supply source_offset or line (optionally column)",
+                json!({
+                    "parameter": "line",
+                    "hint": "Provide either source_offset (zero-based chars) or line (one-based, with optional column), not both."
+                }),
+            ));
+        }
+        if args.get("column").is_some() && args.get("line").is_none() {
+            return Err(arg_error(
+                name,
+                "column requires line",
+                json!({"parameter": "column", "hint": "Supply one-based line alongside column."}),
+            ));
+        }
+        if args.get("format").is_some() && args.get("method_id").is_none() {
+            return Err(arg_error(
+                name,
+                "format requires method_id",
+                json!({"parameter": "format", "hint": "format applies only to method-scoped resolve_reference."}),
+            ));
+        }
     }
     if name == "get_call_graph"
         && (args["include_source_locations"] == true || args["include_forwarders"] == true)
+        && args["projection"] != "call_sites"
     {
-        ensure!(
-            args["projection"] == "call_sites",
-            "Source locations and forwarders require projection=call_sites"
-        );
+        let param = if args["include_source_locations"] == true {
+            "include_source_locations"
+        } else {
+            "include_forwarders"
+        };
+        return Err(arg_error(
+            name,
+            "Source locations and forwarders require projection=call_sites",
+            json!({"parameter": param, "hint": "Set projection=\"call_sites\"."}),
+        ));
     }
-    if name == "get_call_graph" && args["include_const_args"] == true {
-        ensure!(
-            args["projection"] == "call_sites",
-            "include_const_args requires projection=call_sites"
-        );
+    if name == "get_call_graph"
+        && args["include_const_args"] == true
+        && args["projection"] != "call_sites"
+    {
+        return Err(arg_error(
+            name,
+            "include_const_args requires projection=call_sites",
+            json!({"parameter": "include_const_args", "hint": "Set projection=\"call_sites\"."}),
+        ));
     }
     if name == "get_call_graph"
         && (args.get("argument_index").is_some() || args.get("argument_literal").is_some())
     {
-        ensure!(
-            args.get("argument_index").is_some() && args.get("argument_literal").is_some(),
-            "argument_index and argument_literal must be supplied together"
-        );
-        ensure!(
-            args["projection"] == "call_sites",
-            "argument_index/argument_literal require projection=call_sites"
-        );
+        if !(args.get("argument_index").is_some() && args.get("argument_literal").is_some()) {
+            let missing = if args.get("argument_index").is_none() {
+                "argument_index"
+            } else {
+                "argument_literal"
+            };
+            return Err(arg_error(
+                name,
+                "argument_index and argument_literal must be supplied together",
+                json!({"parameter": missing, "hint": "Pass both argument_index and argument_literal with projection=\"call_sites\"."}),
+            ));
+        }
+        if args["projection"] != "call_sites" {
+            return Err(arg_error(
+                name,
+                "argument_index/argument_literal require projection=call_sites",
+                json!({"parameter": "argument_index", "hint": "Set projection=\"call_sites\"."}),
+            ));
+        }
     }
     if name == "find_integer_references" {
-        crate::integer_references::validate(args)?;
+        crate::integer_references::validate(args)
+            .map_err(|e| arg_error(name, format!("{e:#}"), json!({"parameter": "values"})))?;
     }
-    if name == "find_type_references" {
-        ensure!(
-            args["group_by"] != "owner_and_kind" || args["projection"] == "compact",
-            "group_by=owner_and_kind requires projection=compact"
-        );
+    if name == "find_type_references"
+        && args["group_by"] == "owner_and_kind"
+        && args["projection"] != "compact"
+    {
+        return Err(arg_error(
+            name,
+            "group_by=owner_and_kind requires projection=compact",
+            json!({
+                "parameter": "group_by",
+                "hint": "Set projection=\"compact\" when group_by=\"owner_and_kind\"."
+            }),
+        ));
     }
     if name == "export_package_source" {
-        crate::package_scope::PackageScope::for_export(&args["package_prefix"])?;
+        crate::package_scope::PackageScope::for_export(&args["package_prefix"]).map_err(|e| {
+            arg_error(
+                name,
+                format!("{e:#}"),
+                json!({"parameter": "package_prefix"}),
+            )
+        })?;
     }
     if [
         "search_code",
@@ -2824,33 +3629,53 @@ fn validate_arguments(name: &str, args: &Value) -> Result<()> {
     ]
     .contains(&name)
     {
-        crate::package_scope::PackageScope::from_args(args)?;
+        crate::package_scope::PackageScope::from_args(args).map_err(|e| {
+            arg_error(
+                name,
+                format!("{e:#}"),
+                json!({"parameter": "package_prefix"}),
+            )
+        })?;
     }
     if name == "start_source_search" {
-        source_jobs::validate_start(args)?;
+        source_jobs::validate_start(args)
+            .map_err(|e| arg_error(name, format!("{e:#}"), json!({"parameter": "query"})))?;
     }
     if name == "search_code" {
         if args["mode"] == "identifiers" {
-            ensure!(
-                ["regex", "scope", "resource_prefix"]
-                    .iter()
-                    .all(|key| args.get(key).is_none()),
-                "Source options require mode=source"
-            );
-            crate::identifier_search::validate(args)?;
-        } else {
-            ensure!(
-                [
-                    "match_mode",
-                    "symbol_kind",
-                    "occurrence",
-                    "projection",
-                    "search_mode"
-                ]
-                .iter()
-                .all(|key| args.get(key).is_none()),
-                "Identifier filters require mode=identifiers"
-            );
+            if let Some(bad) = ["regex", "scope", "resource_prefix"]
+                .into_iter()
+                .find(|key| args.get(*key).is_some())
+            {
+                return Err(arg_error(
+                    name,
+                    "Source options require mode=source",
+                    json!({
+                        "parameter": bad,
+                        "hint": "Omit regex, scope and resource_prefix when mode=\"identifiers\", or use mode=\"source\"."
+                    }),
+                ));
+            }
+            crate::identifier_search::validate(args)
+                .map_err(|e| arg_error(name, format!("{e:#}"), json!({"parameter": "query"})))?;
+        } else if let Some(bad) = [
+            "match_mode",
+            "symbol_kind",
+            "occurrence",
+            "projection",
+            "search_mode",
+        ]
+        .into_iter()
+        .find(|key| args.get(*key).is_some())
+        {
+            return Err(arg_error(
+                name,
+                "Identifier filters require mode=identifiers",
+                json!({
+                    "parameter": bad,
+                    "hint": "Set mode=\"identifiers\" to use identifier filters, or omit them for source search."
+                }),
+            ));
         }
     }
 
@@ -2870,52 +3695,98 @@ fn validate_arguments(name: &str, args: &Value) -> Result<()> {
             }
         }
         if name == "get_manifest_summary" {
-            ensure!(
-                args["format"] != "exposure" || !manifest_filtered(args),
-                "exposure format requires an unfiltered manifest query"
-            );
-            ensure!(
-                (args.get("projection").is_none() && args.get("fields").is_none())
-                    || manifest_filtered(args),
-                "projection and fields require records format or a manifest filter"
-            );
-            ensure!(
-                args["format"] != "counts"
-                    || ["projection", "fields", "offset", "limit"]
-                        .iter()
-                        .all(|key| args.get(*key).is_none()),
-                "counts format returns one unpaged object; projection, fields, offset and limit do not apply"
-            );
+            if args["format"] == "exposure" && manifest_filtered(args) {
+                return Err(arg_error(
+                    name,
+                    "exposure format requires an unfiltered manifest query",
+                    json!({"parameter": "format", "hint": "Omit manifest filters with format=\"exposure\", or use format=\"records\"."}),
+                ));
+            }
+            if (args.get("projection").is_some() || args.get("fields").is_some())
+                && !manifest_filtered(args)
+            {
+                let param = if args.get("projection").is_some() {
+                    "projection"
+                } else {
+                    "fields"
+                };
+                return Err(arg_error(
+                    name,
+                    "projection and fields require records format or a manifest filter",
+                    json!({"parameter": param, "hint": "Set format=\"records\" or supply a component filter, or call get_manifest_components."}),
+                ));
+            }
+            if args["format"] == "counts"
+                && let Some(bad) = ["projection", "fields", "offset", "limit"]
+                    .into_iter()
+                    .find(|key| args.get(*key).is_some())
+            {
+                return Err(arg_error(
+                    name,
+                    "counts format returns one unpaged object; projection, fields, offset and limit do not apply",
+                    json!({"parameter": bad, "hint": "Omit projection, fields, offset and limit when format=\"counts\"."}),
+                ));
+            }
         }
     }
-    if name == "get_manifest_summary" && manifest_filtered(args) {
-        ensure!(
-            args["limit"].as_u64().unwrap_or(100) <= 500,
-            "Filtered manifest record limit must be <=500"
-        );
+    if name == "get_manifest_summary"
+        && manifest_filtered(args)
+        && args["limit"].as_u64().unwrap_or(100) > 500
+    {
+        return Err(arg_error(
+            name,
+            "Filtered manifest record limit must be <=500",
+            json!({
+                "parameter": "limit",
+                "received": args["limit"],
+                "expected_type": "integer",
+                "minimum": 1,
+                "maximum": 500
+            }),
+        ));
     }
     if name == "get_call_graph" {
-        validate_graph_root(args)?;
-        ensure!(
-            args["direct_only"] != true || args["depth"].as_u64().unwrap_or(1) == 1,
-            "direct_only requires depth=1 when depth is supplied"
-        );
-        if args["semantic_edges"] == true {
-            ensure!(
-                args["direction"] == "callers",
-                "semantic_edges requires direction=callers"
-            );
-            ensure!(
-                args["dispatch_through_interfaces"] != true
-                    && args["dispatch_through_superclasses"] != true,
-                "semantic_edges already includes transitive interface and virtual dispatch; omit dispatch_through_interfaces and dispatch_through_superclasses"
-            );
+        validate_graph_root(args)
+            .map_err(|e| arg_error(name, format!("{e:#}"), json!({"parameter": "method_id"})))?;
+        if args["direct_only"] == true && args["depth"].as_u64().unwrap_or(1) != 1 {
+            return Err(arg_error(
+                name,
+                "direct_only requires depth=1 when depth is supplied",
+                json!({"parameter": "depth", "hint": "Omit depth or set depth=1 when direct_only=true."}),
+            ));
         }
-        ensure!(
-            matches!(args["projection"].as_str(), Some("call_sites" | "compact"))
-                || (args.get("offset").is_none() && args.get("limit").is_none()),
-            "offset and limit require projection=call_sites or projection=compact"
-        );
+        if args["semantic_edges"] == true {
+            if args["direction"] != "callers" {
+                return Err(arg_error(
+                    name,
+                    "semantic_edges requires direction=callers",
+                    json!({"parameter": "semantic_edges", "hint": "Set direction=\"callers\" when semantic_edges=true."}),
+                ));
+            }
+            if args["dispatch_through_interfaces"] == true
+                || args["dispatch_through_superclasses"] == true
+            {
+                return Err(arg_error(
+                    name,
+                    "semantic_edges already includes transitive interface and virtual dispatch; omit dispatch_through_interfaces and dispatch_through_superclasses",
+                    json!({"parameter": "semantic_edges", "hint": "Omit dispatch_through_interfaces and dispatch_through_superclasses when semantic_edges=true."}),
+                ));
+            }
+        }
+        if !matches!(args["projection"].as_str(), Some("call_sites" | "compact"))
+            && (args.get("offset").is_some() || args.get("limit").is_some())
+        {
+            let param = if args.get("offset").is_some() {
+                "offset"
+            } else {
+                "limit"
+            };
+            return Err(arg_error(
+                name,
+                "offset and limit require projection=call_sites or projection=compact",
+                json!({"parameter": param, "hint": "Set projection=\"call_sites\" or projection=\"compact\" to paginate."}),
+            ));
+        }
     }
     Ok(())
 }
@@ -3084,6 +3955,8 @@ fn gateway_call(
     opened: &mut std::collections::HashMap<String, OpenedInstance>,
 ) -> Result<Value> {
     validate(name, args)?;
+    let normalized = feedback::aliases(name, args)?;
+    let args = &normalized;
     if name == "close_project" {
         return close_project_request(args, opened);
     }
@@ -4809,7 +5682,7 @@ mod tests {
         args.as_object_mut().unwrap().extend(json!({"method_ids":["sample.Target.doubleValue(I)I"],"argument_index":0,"argument_literal":21}).as_object().unwrap().clone());
         assert!(
             format!("{:#}", validate("get_call_graph_batch", &args).unwrap_err())
-                .contains("Unknown argument: argument_index")
+                .contains("Unknown parameter 'argument_index'")
         );
         let out =
             std::env::temp_dir().join(format!("rdx-reviewer-service-{}", random_id().unwrap()));

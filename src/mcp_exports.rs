@@ -129,6 +129,37 @@ impl Controller {
     }
 }
 
+const INDEX_HEADER: &[u8] = b"descriptor\truntime_binary_name\tfile\n";
+
+fn escape_tsv_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn write_index_row(
+    writer: &mut impl Write,
+    descriptor: &str,
+    runtime_binary_name: &str,
+    relative_file: &str,
+) -> Result<()> {
+    writer.write_all(escape_tsv_field(descriptor).as_bytes())?;
+    writer.write_all(b"\t")?;
+    writer.write_all(escape_tsv_field(runtime_binary_name).as_bytes())?;
+    writer.write_all(b"\t")?;
+    writer.write_all(escape_tsv_field(relative_file).as_bytes())?;
+    writer.write_all(b"\n")?;
+    Ok(())
+}
+
 fn options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
@@ -348,6 +379,9 @@ impl Session {
                 .create_new(true)
                 .open(out.join("manifest.jsonl"))?;
             manifest.sync_all()?;
+            let mut index_file = options().create_new(true).open(out.join("index.tsv"))?;
+            index_file.write_all(INDEX_HEADER)?;
+            index_file.sync_all()?;
             json!({"checkpoint_version":checkpoint_version,"apk_sha256":apk_hash,"renderer_sha256":renderer,
                 "package_prefix":prefix,"selection_hash":selection_hash,"total":names.len(),"selected":names.len(),
                 "next_class":0,"manifest_bytes":0,"exported":0,"failed":0})
@@ -357,6 +391,7 @@ impl Session {
         state["project_id"] = args["project_id"].clone();
         state["out_path"] = json!(out);
         state["manifest_path"] = json!(out.join("manifest.jsonl"));
+        state["index_path"] = json!(out.join("index.tsv"));
         state["status_path"] = json!(out.join("export-status.json"));
         state["completion_path"] = json!(out.join("completion.json"));
         state["status"] = json!("running");
@@ -364,6 +399,7 @@ impl Session {
         state["error"] = Value::Null;
         state["persistence_error"] = Value::Null;
         state["manifest_sha256"] = Value::Null;
+        state["index_sha256"] = Value::Null;
         state["updated_at_unix_ms"] = json!(unix_ms());
         state["recovery"] = json!(
             "Resume with export_package_source(resume=true) and the same APK, executable, output directory and package scope. Single-prefix exports also support rdx --export-source INPUT OUTPUT --resume with the original prefix. A persisted running status without a live job marks interrupted work."
@@ -401,57 +437,85 @@ impl Session {
             .as_u64()
             .context("Invalid export cursor")? as usize;
         let manifest_path = self.out.join("manifest.jsonl");
+        let index_path = self.out.join("index.tsv");
         regular(&manifest_path)?;
+        if index_path.symlink_metadata().is_ok() {
+            regular(&index_path)?;
+        }
         let mut manifest = options().open(&manifest_path)?;
         let checkpoint = self.state["manifest_bytes"].as_u64().unwrap();
         ensure!(
             manifest.metadata()?.len() >= checkpoint,
             "EXPORT_CHECKPOINT_CORRUPT: manifest is shorter than checkpoint"
         );
-        let mut reader = BufReader::new((&mut manifest).take(checkpoint));
-        let mut exported = 0;
-        let mut failed = 0;
-        for (i, name) in names.iter().take(next).enumerate() {
-            ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
-            let mut line = String::new();
-            reader.by_ref().take(MAX_FRAME).read_line(&mut line)?;
-            ensure!(
-                line.ends_with('\n'),
-                "EXPORT_CHECKPOINT_CORRUPT: incomplete manifest record"
-            );
-            let row: Value = serde_json::from_str(&line)?;
-            ensure!(
-                row["class_id"] == name.as_str(),
-                "EXPORT_CHECKPOINT_CORRUPT: class order differs"
-            );
-            if row.get("error").is_some() {
-                failed += 1;
-            } else {
-                let path = self.out.join(format!("class-{i:08}.txt"));
-                regular(&path)?;
-                ensure!(
-                    row["source_path"] == json!(path) && row["sha256"] == digest(&path)?,
-                    "EXPORT_CHECKPOINT_CORRUPT: source file changed"
-                );
-                exported += 1;
-            }
+        let mut temp_index = tempfile::NamedTempFile::new_in(&self.out)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(temp_index.path(), fs::Permissions::from_mode(0o600))?;
         }
-        let mut extra = [0u8; 1];
-        ensure!(
-            reader.read(&mut extra)? == 0,
-            "EXPORT_CHECKPOINT_CORRUPT: extra committed records"
-        );
-        ensure!(
-            self.state["exported"] == exported && self.state["failed"] == failed,
-            "EXPORT_CHECKPOINT_CORRUPT: counts differ"
-        );
+        {
+            let mut staged = std::io::BufWriter::new(temp_index.as_file_mut());
+            staged.write_all(INDEX_HEADER)?;
+            let mut reader = BufReader::new((&mut manifest).take(checkpoint));
+            let mut exported = 0;
+            let mut failed = 0;
+            for (i, name) in names.iter().take(next).enumerate() {
+                ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
+                let mut line = String::new();
+                reader.by_ref().take(MAX_FRAME).read_line(&mut line)?;
+                ensure!(
+                    line.ends_with('\n'),
+                    "EXPORT_CHECKPOINT_CORRUPT: incomplete manifest record"
+                );
+                let row: Value = serde_json::from_str(&line)?;
+                ensure!(
+                    row["class_id"] == name.as_str(),
+                    "EXPORT_CHECKPOINT_CORRUPT: class order differs"
+                );
+                if row.get("error").is_some() {
+                    failed += 1;
+                } else {
+                    let rel = format!("class-{i:08}.txt");
+                    let path = self.out.join(&rel);
+                    regular(&path)?;
+                    ensure!(
+                        row["source_path"] == json!(path) && row["sha256"] == digest(&path)?,
+                        "EXPORT_CHECKPOINT_CORRUPT: source file changed"
+                    );
+                    let descriptor = row["descriptor"]
+                        .as_str()
+                        .context("EXPORT_CHECKPOINT_CORRUPT: missing descriptor")?;
+                    let runtime_name = row["runtime_binary_name"]
+                        .as_str()
+                        .context("EXPORT_CHECKPOINT_CORRUPT: missing runtime_binary_name")?;
+                    write_index_row(&mut staged, descriptor, runtime_name, &rel)?;
+                    exported += 1;
+                }
+            }
+            let mut extra = [0u8; 1];
+            ensure!(
+                reader.read(&mut extra)? == 0,
+                "EXPORT_CHECKPOINT_CORRUPT: extra committed records"
+            );
+            ensure!(
+                self.state["exported"] == exported && self.state["failed"] == failed,
+                "EXPORT_CHECKPOINT_CORRUPT: counts differ"
+            );
+            staged.flush()?;
+        }
+        let mut index_file = temp_index.persist(&index_path).map_err(|e| e.error)?;
+        index_file.seek(SeekFrom::End(0))?;
+        let mut index_writer = std::io::BufWriter::new(&mut index_file);
         // Discard only the uncommitted journal tail; committed files were verified.
         manifest.set_len(checkpoint)?;
         manifest.seek(SeekFrom::Start(checkpoint))?;
         for (index, name) in names.iter().enumerate().skip(next) {
             ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
             verify()?;
-            let path = self.out.join(format!("class-{index:08}.txt"));
+            let rel = format!("class-{index:08}.txt");
+            let path = self.out.join(&rel);
+            let mut index_entry: Option<(String, String)> = None;
             let record = match engine.decompile_native_class_source_report(name, cancel) {
                 Ok((code, coverage)) => {
                     ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
@@ -473,6 +537,12 @@ impl Session {
                         file.as_file().sync_all()?;
                         file.persist_noclobber(&path).map_err(|e| e.error)?;
                     }
+                    if let (Some(desc), Some(runtime)) = (
+                        identity["descriptor"].as_str(),
+                        identity["runtime_binary_name"].as_str(),
+                    ) {
+                        index_entry = Some((desc.to_owned(), runtime.to_owned()));
+                    }
                     json!({"class_id":name,"descriptor":identity["descriptor"],"runtime_binary_name":identity["runtime_binary_name"],"source_path":path,
                         "sha256":hash,"size_bytes":code.source.len(),"coverage":coverage})
                 }
@@ -489,6 +559,10 @@ impl Session {
             manifest.write_all(&serialized)?;
             manifest.write_all(b"\n")?;
             manifest.sync_all()?;
+            if let Some((desc, runtime)) = index_entry {
+                write_index_row(&mut index_writer, &desc, &runtime, &rel)?;
+                index_writer.flush()?;
+            }
             let key = if record.get("error").is_some() {
                 "failed"
             } else {
@@ -499,8 +573,11 @@ impl Session {
             self.state["manifest_bytes"] = json!(manifest.stream_position()?);
             self.publish(progress)?;
         }
+        drop(index_writer);
+        index_file.sync_all()?;
         verify()?;
         self.state["manifest_sha256"] = json!(digest(&manifest_path)?);
+        self.state["index_sha256"] = json!(digest(&index_path)?);
         Ok(())
     }
     fn finish(&mut self, result: Result<()>, cancel: &AtomicBool, progress: Option<&Mutex<Value>>) {
@@ -1004,5 +1081,141 @@ mod tests {
                 );
             }
         }
+        // Verify index.tsv is exposed in completion status and matches manifest.jsonl.
+        let status = remote(&registration, "get_export_status", &poll).unwrap()["data"].clone();
+        let index_path = PathBuf::from(status["index_path"].as_str().unwrap());
+        assert!(index_path.exists());
+        assert_eq!(
+            status["index_sha256"].as_str().unwrap(),
+            digest(&index_path).unwrap()
+        );
+    }
+
+    #[test]
+    fn export_index_tsv_preserves_order_case_collisions_escaping_and_clean_resume() {
+        // 1. Escape helper handles tabs, CR/LF, backslashes, spaces, and Unicode losslessly.
+        assert_eq!(
+            escape_tsv_field("Ldemo/Tab\tName\nLine\rEnd\\Slash Ω;"),
+            "Ldemo/Tab\\tName\\nLine\\rEnd\\\\Slash Ω;"
+        );
+
+        // 2. Case-colliding classes + unusual DEX name with tab/newline/backslash/Unicode.
+        let make_class = |desc: &str| crate::native_dex::DexClass {
+            symbols: Arc::new(crate::native_dex::DexSymbols::default()),
+            descriptor: desc.into(),
+            superclass: Some("Ljava/lang/Object;".into()),
+            interfaces: vec![],
+            access_flags: 1,
+            annotations_offset: 0,
+            static_values_offset: 0,
+            static_values: vec![],
+            fields: vec![],
+            methods: vec![],
+        };
+        let weird_desc = "Ldemo/Weird\tName\nLine\\Ω;";
+        let weird_name = "demo.Weird\tName\nLine\\Ω";
+        let classes = std::collections::BTreeMap::from([
+            ("demo.Foo".into(), make_class("Ldemo/Foo;")),
+            ("demo.foo".into(), make_class("Ldemo/foo;")),
+            (weird_name.into(), make_class(weird_desc)),
+        ]);
+        let names: Vec<String> = classes.keys().cloned().collect();
+        let mut engine = NativeEngine::from_test_classes(classes);
+        let project = Project {
+            classes: names,
+            resources: vec![],
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("export_cases");
+        let args = json!({"out_path": out, "package_prefix": "demo"});
+        let cancel = AtomicBool::new(false);
+
+        // Interrupt after 1 class, inject duplicate/corrupt tail into index.tsv, then resume.
+        let mut session = Session::open(&engine, &project, &args, "synthetic-hash").unwrap();
+        let visits = AtomicUsize::new(0);
+        let interrupted = session.run(&mut engine, &project, &cancel, None, || {
+            if visits.fetch_add(1, Ordering::Relaxed) == 1 {
+                cancel.store(true, Ordering::Relaxed);
+                bail!("CANCELLED");
+            }
+            Ok(())
+        });
+        session.finish(interrupted, &cancel, None);
+        assert_eq!(session.state["status"], "cancelled");
+        assert_eq!(session.state["next_class"], 1);
+        assert_eq!(session.state["index_path"], json!(out.join("index.tsv")));
+        drop(session);
+
+        // Corrupt index.tsv with stale/duplicate rows and a partial manifest tail before resuming.
+        OpenOptions::new()
+            .append(true)
+            .open(out.join("index.tsv"))
+            .unwrap()
+            .write_all(b"Ldemo/Foo;\tdemo.Foo\tclass-00000000.txt\nLstale/Bogus;\tstale.Bogus\tclass-00009999.txt\n")
+            .unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(out.join("manifest.jsonl"))
+            .unwrap()
+            .write_all(b"{uncommitted tail")
+            .unwrap();
+
+        let mut resume = args.clone();
+        resume["resume"] = json!(true);
+        let mut resumed = Session::open(&engine, &project, &resume, "synthetic-hash").unwrap();
+        let cancel2 = AtomicBool::new(false);
+        let finished = resumed.run(&mut engine, &project, &cancel2, None, || Ok(()));
+        resumed.finish(finished, &cancel2, None);
+        assert_eq!(resumed.state["status"], "complete", "{}", resumed.state);
+
+        // Check completion.json and export-status.json both carry index_path and index_sha256.
+        let index_path = out.join("index.tsv");
+        let expected_sha = digest(&index_path).unwrap();
+        assert_eq!(resumed.state["index_path"], json!(&index_path));
+        assert_eq!(resumed.state["index_sha256"], json!(&expected_sha));
+        let completion: Value =
+            serde_json::from_slice(&fs::read(out.join("completion.json")).unwrap()).unwrap();
+        assert_eq!(completion["index_path"], json!(&index_path));
+        assert_eq!(completion["index_sha256"], json!(&expected_sha));
+
+        // Verify exact TSV header, deterministic order matching manifest.jsonl,
+        // relative numbered filenames for case collisions, and escaped weird DEX name.
+        let manifest_rows: Vec<Value> = fs::read_to_string(out.join("manifest.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let tsv = fs::read_to_string(&index_path).unwrap();
+        let tsv_lines: Vec<&str> = tsv.lines().collect();
+        assert_eq!(tsv_lines[0], "descriptor\truntime_binary_name\tfile");
+        assert_eq!(tsv_lines.len(), manifest_rows.len() + 1);
+        assert_eq!(manifest_rows.len(), 3);
+
+        let mut seen_files = std::collections::HashSet::new();
+        for (idx, (row, tsv_line)) in manifest_rows.iter().zip(&tsv_lines[1..]).enumerate() {
+            let cols: Vec<&str> = tsv_line.split('\t').collect();
+            assert_eq!(cols.len(), 3, "row {idx} broke 3-column TSV: {tsv_line:?}");
+            assert_eq!(
+                cols[0],
+                escape_tsv_field(row["descriptor"].as_str().unwrap())
+            );
+            assert_eq!(
+                cols[1],
+                escape_tsv_field(row["runtime_binary_name"].as_str().unwrap())
+            );
+            let expected_rel = format!("class-{idx:08}.txt");
+            assert_eq!(cols[2], expected_rel);
+            assert!(
+                !cols[2].contains('/') && !cols[2].contains('\\'),
+                "filename must be relative: {}",
+                cols[2]
+            );
+            assert!(seen_files.insert(cols[2].to_owned()));
+            assert!(out.join(cols[2]).exists());
+        }
+        assert!(tsv.contains("Ldemo/Foo;\tdemo.Foo\t"));
+        assert!(tsv.contains("Ldemo/foo;\tdemo.foo\t"));
+        assert!(tsv.contains("Ldemo/Weird\\tName\\nLine\\\\Ω;\tdemo.Weird\\tName\\nLine\\\\Ω\t"));
+        assert!(!tsv.contains("stale.Bogus"));
     }
 }

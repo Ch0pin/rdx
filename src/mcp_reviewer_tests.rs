@@ -83,10 +83,8 @@ fn source_aliases_keep_numeric_limits_and_class_identity() {
         let error = validate("get_class_source", &invalid).unwrap_err();
         let error = error.downcast_ref::<ArgumentError>().unwrap();
         assert_eq!(error.details["parameter"], "max_chars");
-        assert_eq!(
-            error.details["accepted_parameters"]["properties"]["max_chars"]["maximum"],
-            128000
-        );
+        assert_eq!(error.details["maximum"], 128000);
+        assert!(error.details.get("accepted_parameters").is_none());
     }
     let mut both = args;
     both["limit"] = json!(13);
@@ -653,7 +651,9 @@ fn discovery_tools_validate_and_dispatch_without_unknown_tools() {
         assert!(result.is_object(), "{tool}");
     }
     let err = validate("get_method_source", &json!({"field":"x"})).unwrap_err();
-    assert!(err.downcast_ref::<ArgumentError>().unwrap().details["accepted_parameters"]["properties"]["method_id"].is_object());
+    let details = &err.downcast_ref::<ArgumentError>().unwrap().details;
+    assert_eq!(details["parameter"], "field");
+    assert!(details.get("accepted_parameters").is_none());
 }
 
 #[test]

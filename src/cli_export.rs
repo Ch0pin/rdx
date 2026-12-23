@@ -118,6 +118,7 @@ pub fn execute(args: &[String]) -> Result<u8> {
         eprintln!("Checkpoint error: {error}");
     }
     eprintln!("Manifest: {}", result["manifest_path"]);
+    eprintln!("Index: {}", result["index_path"]);
     eprintln!("Status: {}", result["status_path"]);
     serde_json::to_writer(std::io::stdout().lock(), &result)?;
     writeln!(std::io::stdout().lock())?;

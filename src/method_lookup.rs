@@ -245,25 +245,98 @@ pub(crate) fn missing_graph_declaration<'a>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Selection {
     pub method_id: String,
-    /// False when an incomplete selector matched exactly one declaration.
+    /// False when an incomplete selector or opt-in unique candidate matched one declaration.
     pub exact: bool,
+    /// True when a supplied complete descriptor did not match and was corrected via `resolve="unique_candidate"`.
+    pub descriptor_corrected: bool,
 }
 
-/// Complete selectors stay exact without lookup. An incomplete selector
-/// (no return descriptor) selects the single same-name declaration that
-/// matches its parameters, if any. Several matches return `AMBIGUOUS_METHOD`
-/// with the overloads; none returns `SYMBOL_NOT_FOUND` with the same-name
-/// declarations. Nothing is guessed when the owner is not loaded.
-pub(crate) fn select<'a>(
+/// Complete selectors stay exact by default (`unique_candidate_fallback = false`).
+/// When `unique_candidate_fallback` is true and a supplied complete descriptor
+/// does not match any declaration (or valid external/call-graph target) on the
+/// requested loaded owner, resolves only when the owner declares a unique
+/// same-name method with no distinct overloads in the hierarchy. Never selects
+/// among multiple overloads and never substitutes a different declaring class.
+pub(crate) fn select_with_mode<'a>(
     requested: &str,
+    unique_candidate_fallback: bool,
+    valid_complete_target: impl Fn(&str) -> bool,
     class_for: impl Fn(&str) -> Option<&'a DexClass>,
 ) -> Result<Selection> {
     let id = normalize(requested)?;
     if complete(&id) {
-        return Ok(Selection {
-            method_id: id,
-            exact: true,
+        if !unique_candidate_fallback {
+            return Ok(Selection {
+                method_id: id,
+                exact: true,
+                descriptor_corrected: false,
+            });
+        }
+        let owner_name = owner(&id)?;
+        let Some(owner_class) = class_for(owner_name) else {
+            return Ok(Selection {
+                method_id: id,
+                exact: true,
+                descriptor_corrected: false,
+            });
+        };
+        if owner_class.methods.iter().any(|m| method_id(m) == id) || valid_complete_target(&id) {
+            return Ok(Selection {
+                method_id: id,
+                exact: true,
+                descriptor_corrected: false,
+            });
+        }
+        let head = id.split_once('(').map_or(id.as_str(), |(h, _)| h);
+        let name = head.rsplit('.').next().unwrap();
+        let own_declarations: std::collections::BTreeSet<String> = owner_class
+            .methods
+            .iter()
+            .filter(|m| m.name.as_ref() == name)
+            .map(method_id)
+            .collect();
+        let (hierarchy_declarations, _) = same_name_declarations(&id, &class_for)?;
+        let distinct_descriptors: std::collections::BTreeSet<&str> = hierarchy_declarations
+            .iter()
+            .filter_map(|m| m.find('(').map(|idx| &m[idx..]))
+            .collect();
+        if own_declarations.len() == 1 && distinct_descriptors.len() == 1 {
+            let only = own_declarations.into_iter().next().unwrap();
+            return Ok(Selection {
+                method_id: only,
+                exact: false,
+                descriptor_corrected: true,
+            });
+        }
+        if own_declarations.len() > 1
+            || (!own_declarations.is_empty() && distinct_descriptors.len() > 1)
+        {
+            let shown = bounded(&hierarchy_declarations);
+            let total = hierarchy_declarations.len();
+            let detail = serde_json::json!({
+                "candidates": shown,
+                "candidate_count": total,
+                "candidates_truncated": shown.len() < total,
+                "scope": SELECTION_SCOPE,
+                "hint": "Multiple overloads share this name; resolve=\"unique_candidate\" never guesses among overloads. Retry with one exact candidate."
+            });
+            anyhow::bail!("AMBIGUOUS_METHOD: method_id={id}; {detail}");
+        }
+        let shown = bounded(&hierarchy_declarations);
+        let total = hierarchy_declarations.len();
+        let hint = if hierarchy_declarations.is_empty() {
+            "No declaration has this name on the requested class; get_methods_of_class lists declarations"
+        } else {
+            "Requested class declares no method with this name (superclass candidate listed, not substituted automatically); retry with the declaring class candidate"
+        };
+        let detail = serde_json::json!({
+            "candidates": shown,
+            "candidate_count": total,
+            "candidates_truncated": shown.len() < total,
+            "scope": SELECTION_SCOPE,
+            "hint": hint,
         });
+        anyhow::bail!("SYMBOL_NOT_FOUND: method_id={id}; {detail}");
     }
     let (candidates, owner_loaded) = same_name_declarations(&id, &class_for)?;
     ensure!(
@@ -280,6 +353,7 @@ pub(crate) fn select<'a>(
         return Ok(Selection {
             method_id: (*only).clone(),
             exact: false,
+            descriptor_corrected: false,
         });
     }
     let (code, shown, hint) = if matching.is_empty() {
@@ -678,5 +752,197 @@ mod tests {
                 .to_string()
                 .contains("AMBIGUOUS_METHOD")
         );
+    }
+
+    #[test]
+    fn unique_candidate_mode_handles_exact_unique_override_overload_superclass_and_external() {
+        let mut base = fixture();
+        base.descriptor = "Lsample/Base;".into();
+        base.superclass = Some("Ljava/lang/Object;".into());
+        base.methods = vec![
+            DexMethod {
+                declaring_type: "Lsample/Base;".into(),
+                name: "shared".into(),
+                parameters: vec!["I".into()],
+                return_type: "V".into(),
+                thrown_types: vec![],
+                access_flags: 1,
+                code: None,
+            },
+            DexMethod {
+                declaring_type: "Lsample/Base;".into(),
+                name: "baseOnly".into(),
+                parameters: vec!["I".into()],
+                return_type: "V".into(),
+                thrown_types: vec![],
+                access_flags: 1,
+                code: None,
+            },
+            DexMethod {
+                declaring_type: "Lsample/Base;".into(),
+                name: "overloadedInHierarchy".into(),
+                parameters: vec!["J".into()],
+                return_type: "V".into(),
+                thrown_types: vec![],
+                access_flags: 1,
+                code: None,
+            },
+        ];
+        let mut sub = fixture();
+        sub.descriptor = "Lsample/Sub;".into();
+        sub.superclass = Some("Lsample/Base;".into());
+        sub.methods = vec![
+            DexMethod {
+                declaring_type: "Lsample/Sub;".into(),
+                name: "only".into(),
+                parameters: vec!["I".into()],
+                return_type: "I".into(),
+                thrown_types: vec![],
+                access_flags: 1,
+                code: None,
+            },
+            DexMethod {
+                declaring_type: "Lsample/Sub;".into(),
+                name: "shared".into(),
+                parameters: vec!["I".into()],
+                return_type: "V".into(),
+                thrown_types: vec![],
+                access_flags: 1,
+                code: None,
+            },
+            DexMethod {
+                declaring_type: "Lsample/Sub;".into(),
+                name: "multi".into(),
+                parameters: vec!["I".into()],
+                return_type: "V".into(),
+                thrown_types: vec![],
+                access_flags: 1,
+                code: None,
+            },
+            DexMethod {
+                declaring_type: "Lsample/Sub;".into(),
+                name: "multi".into(),
+                parameters: vec!["Ljava/lang/String;".into()],
+                return_type: "V".into(),
+                thrown_types: vec![],
+                access_flags: 1,
+                code: None,
+            },
+            DexMethod {
+                declaring_type: "Lsample/Sub;".into(),
+                name: "overloadedInHierarchy".into(),
+                parameters: vec!["I".into()],
+                return_type: "V".into(),
+                thrown_types: vec![],
+                access_flags: 1,
+                code: None,
+            },
+        ];
+        let lookup = |name: &str| match name {
+            "sample.Base" => Some(&base),
+            "sample.Sub" => Some(&sub),
+            _ => None,
+        };
+
+        // Strict mode keeps exact complete descriptors untouched.
+        let strict = select_with_mode(
+            "sample.Sub.only(Ljava/lang/String;)V",
+            false,
+            |_| false,
+            lookup,
+        )
+        .unwrap();
+        assert_eq!(strict.method_id, "sample.Sub.only(Ljava/lang/String;)V");
+        assert!(strict.exact);
+        assert!(!strict.descriptor_corrected);
+
+        // Exact match is always preferred first without correction.
+        let exact = select_with_mode("sample.Sub.only(I)I", true, |_| false, lookup).unwrap();
+        assert_eq!(exact.method_id, "sample.Sub.only(I)I");
+        assert!(exact.exact);
+        assert!(!exact.descriptor_corrected);
+
+        // Unique declaration on requested owner corrects a wrong complete descriptor.
+        let unique = select_with_mode(
+            "sample.Sub.only(Ljava/lang/String;)V",
+            true,
+            |_| false,
+            lookup,
+        )
+        .unwrap();
+        assert_eq!(unique.method_id, "sample.Sub.only(I)I");
+        assert!(!unique.exact);
+        assert!(unique.descriptor_corrected);
+
+        // Overriding a superclass method with the SAME descriptor is still unique on Sub.
+        let overridden = select_with_mode(
+            "sample.Sub.shared(Ljava/lang/String;)Z",
+            true,
+            |_| false,
+            lookup,
+        )
+        .unwrap();
+        assert_eq!(overridden.method_id, "sample.Sub.shared(I)V");
+        assert!(overridden.descriptor_corrected);
+
+        // Multiple overloads on owner -> AMBIGUOUS_METHOD, never guessed.
+        let multi = select_with_mode("sample.Sub.multi(Z)V", true, |_| false, lookup)
+            .unwrap_err()
+            .to_string();
+        assert!(multi.contains("AMBIGUOUS_METHOD"), "{multi}");
+
+        // Inherited overload with distinct descriptor -> AMBIGUOUS_METHOD, never guessed.
+        let inherited_overload = select_with_mode(
+            "sample.Sub.overloadedInHierarchy(Z)V",
+            true,
+            |_| false,
+            lookup,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            inherited_overload.contains("AMBIGUOUS_METHOD"),
+            "{inherited_overload}"
+        );
+
+        // Method declared only on superclass -> never silently substituted.
+        let superclass_only = select_with_mode("sample.Sub.baseOnly(Z)V", true, |_| false, lookup)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            superclass_only.contains("SYMBOL_NOT_FOUND"),
+            "{superclass_only}"
+        );
+        assert!(
+            superclass_only.contains("sample.Base.baseOnly(I)V"),
+            "{superclass_only}"
+        );
+
+        // External/framework target is preserved verbatim even when unique_candidate is set.
+        let external = select_with_mode(
+            "android.util.Log.d(Ljava/lang/String;Ljava/lang/String;)I",
+            true,
+            |_| false,
+            lookup,
+        )
+        .unwrap();
+        assert_eq!(
+            external.method_id,
+            "android.util.Log.d(Ljava/lang/String;Ljava/lang/String;)I"
+        );
+        assert!(external.exact);
+        assert!(!external.descriptor_corrected);
+
+        // Valid inherited call-graph target is preserved when valid_complete_target is true.
+        let inherited_graph = select_with_mode(
+            "sample.Sub.baseOnly(I)V",
+            true,
+            |cand| cand == "sample.Sub.baseOnly(I)V",
+            lookup,
+        )
+        .unwrap();
+        assert_eq!(inherited_graph.method_id, "sample.Sub.baseOnly(I)V");
+        assert!(inherited_graph.exact);
+        assert!(!inherited_graph.descriptor_corrected);
     }
 }

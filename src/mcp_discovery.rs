@@ -41,21 +41,48 @@ pub(super) fn classes(project: &Project, args: &Value) -> Result<Value> {
     result["case_sensitive"] = json!(sensitive);
     result["package_scope"] = scope.describe();
     if absent {
-        // Near matches stay project-wide so a class excluded by the scope is
-        // still discoverable.
-        result["suggestions_scope"] =
-            json!("all loaded classes, case-insensitive, ignoring package_prefix");
-        result["suggestions"] = json!(
-            project
-                .classes
-                .iter()
-                .filter(|c| c.to_lowercase().contains(&folded))
-                .take(20)
-                .collect::<Vec<_>>()
+        // Near matches stay project-wide so a class excluded by the scope or
+        // queried under an outdated package name is still discoverable, ranking
+        // same-simple-name candidates from other packages first.
+        let simple = query.rsplit(['.', '/']).next().unwrap_or(query);
+        let simple_folded = simple.to_lowercase();
+        let mut suggestions: Vec<&String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if !simple.is_empty() {
+            for c in &project.classes {
+                let c_simple = c.rsplit('.').next().unwrap_or(c);
+                if c_simple == simple && seen.insert(c.as_str()) {
+                    suggestions.push(c);
+                }
+            }
+            for c in &project.classes {
+                let c_simple = c.rsplit('.').next().unwrap_or(c);
+                if c_simple.to_lowercase() == simple_folded && seen.insert(c.as_str()) {
+                    suggestions.push(c);
+                }
+            }
+        }
+        for c in &project.classes {
+            if c.to_lowercase().contains(&folded) && seen.insert(c.as_str()) {
+                suggestions.push(c);
+            }
+            if suggestions.len() >= 20 {
+                break;
+            }
+        }
+        suggestions.truncate(20);
+        result["suggestions_scope"] = json!(
+            "all loaded classes, prioritizing same-simple-name matches in other packages before case-insensitive substring matches, ignoring package_prefix"
         );
-        result["scope_note"] = json!(
-            "No matching definition in the loaded DEX set. Runtime loading is possible but is not established by absence."
-        );
+        result["suggestions"] = json!(suggestions);
+        result["scope_note"] = json!(if result["suggestions"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+        {
+            "No exact match in the requested scope; inspect same-simple-name or near-match candidates from other loaded packages first. Runtime/dynamic loading is also possible if none match."
+        } else {
+            "No matching definition in the loaded DEX set (check obfuscated packages; runtime/dynamic loading is also possible)."
+        });
     }
     Ok(result)
 }

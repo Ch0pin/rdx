@@ -41,6 +41,7 @@ fn cli_export_writes_complete_sources_and_preserves_class_decompile_command() {
     assert_eq!(result["exported"], 1);
     assert!(String::from_utf8_lossy(&output.stderr).contains("[1/1]"));
     assert!(String::from_utf8_lossy(&output.stderr).contains("Manifest:"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Index:"));
     let manifest = fs::read_to_string(result["manifest_path"].as_str().unwrap()).unwrap();
     let rows: Vec<Value> = manifest
         .lines()
@@ -49,6 +50,16 @@ fn cli_export_writes_complete_sources_and_preserves_class_decompile_command() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["class_id"], "sample.Target");
     assert!(rows[0]["coverage"].is_object());
+    let index_path = Path::new(result["index_path"].as_str().unwrap());
+    let index_tsv = fs::read_to_string(index_path).unwrap();
+    let index_lines: Vec<&str> = index_tsv.lines().collect();
+    assert_eq!(index_lines.len(), 2);
+    assert_eq!(index_lines[0], "descriptor\truntime_binary_name\tfile");
+    assert_eq!(
+        index_lines[1],
+        "Lsample/Target;\tsample.Target\tclass-00000000.txt"
+    );
+    assert!(result["index_sha256"].is_string());
     let source = fs::read_to_string(rows[0]["source_path"].as_str().unwrap()).unwrap();
     assert!(source.contains("doubleValue"));
     assert_eq!(
@@ -119,9 +130,12 @@ fn cli_export_resumes_a_durable_checkpoint_and_reports_integrity_failure() {
     };
     let first = summary(&run());
     let manifest_path = out.join("manifest.jsonl");
+    let index_path = out.join("index.tsv");
     let original = fs::read_to_string(&manifest_path).unwrap();
+    let original_index = fs::read_to_string(&index_path).unwrap();
     let first_line = original.split_inclusive('\n').next().unwrap();
     assert!(original.lines().count() > 1);
+    assert_eq!(original_index.lines().count(), original.lines().count() + 1);
     let status_path = out.join("export-status.json");
     let mut checkpoint = read_json(&status_path);
     checkpoint["next_class"] = json!(1);
@@ -131,8 +145,13 @@ fn cli_export_resumes_a_durable_checkpoint_and_reports_integrity_failure() {
     checkpoint["complete"] = json!(false);
     checkpoint["status"] = json!("running");
     fs::write(&status_path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
-    // Simulate interruption after durable source files but before their journal checkpoint.
+    // Simulate interruption after durable source files and stale index entries before journal checkpoint.
     fs::write(&manifest_path, format!("{first_line}{{partial record")).unwrap();
+    fs::write(
+        &index_path,
+        format!("{original_index}Lstale/Extra;\tstale.Extra\tclass-00009999.txt\n"),
+    )
+    .unwrap();
     let resumed = command()
         .arg("--export-source")
         .arg(fixture("navigation.apk"))
@@ -143,6 +162,8 @@ fn cli_export_resumes_a_durable_checkpoint_and_reports_integrity_failure() {
     let result = summary(&resumed);
     assert_eq!(result["exported"], first["exported"]);
     assert_eq!(fs::read_to_string(&manifest_path).unwrap(), original);
+    assert_eq!(fs::read_to_string(&index_path).unwrap(), original_index);
+    assert_eq!(result["index_sha256"], first["index_sha256"]);
     // An existing file changed by a user must survive, and the CLI must report failure.
     let mut checkpoint = read_json(&status_path);
     checkpoint["status"] = json!("incomplete");

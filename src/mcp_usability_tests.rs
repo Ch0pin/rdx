@@ -845,3 +845,892 @@ fn core_discovery_class_literal_hints_keep_search_shape_and_filters() {
         assert!(page.get("class_literal_search_hint").is_none(), "{args}");
     }
 }
+
+#[test]
+fn compact_validation_errors_aliases_and_strict_array_rejection() {
+    let check_compact = |tool: &str, args: Value| -> Value {
+        let err = validate(tool, &args).unwrap_err();
+        let response = gateway::tool_response(Err(err));
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.len() < 500,
+            "{tool} validation error exceeded 500 chars ({}): {text}",
+            text.len()
+        );
+        assert!(
+            !text.contains("accepted_parameters"),
+            "{tool} leaked accepted_parameters: {text}"
+        );
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed, response["result"]["structuredContent"]);
+        assert_eq!(parsed["error"]["code"], "INVALID_ARGUMENT");
+        parsed["error"].clone()
+    };
+
+    // 1. Prompt test examples: annotation, component_types, line_offset.
+    let ann = check_compact(
+        "find_annotation_usages",
+        json!({"instance_id":"i","project_id":"p","annotation":"retrofit2.http.GET"}),
+    );
+    assert_eq!(ann["parameter"], "annotation");
+    assert_eq!(ann["suggestion"], "annotation_type");
+    assert_eq!(ann["expected_type"], "string");
+    assert!(ann["message"].as_str().unwrap().contains("annotation_type"));
+
+    let comp = check_compact(
+        "get_manifest_components",
+        json!({"instance_id":"i","project_id":"p","component_types":"activity"}),
+    );
+    assert_eq!(comp["parameter"], "component_types");
+    assert_eq!(comp["suggestion"], "component_type");
+    assert!(comp["allowed_values"].is_array());
+
+    let line_off = check_compact(
+        "get_method_source",
+        json!({"instance_id":"i","project_id":"p","method_id":"sample.Target.doubleValue(I)I","line_offset":5}),
+    );
+    assert_eq!(line_off["parameter"], "line_offset");
+    assert_eq!(line_off["suggestion"], "line_start");
+
+    // 2. Stringified JSON arrays are strictly rejected without arbitrary coercion.
+    for (tool, args, param) in [
+        (
+            "search_resources",
+            json!({"instance_id":"i","project_id":"p","queries":"[\"a\",\"b\"]"}),
+            "queries",
+        ),
+        (
+            "get_call_graph_batch",
+            json!({"instance_id":"i","project_id":"p","method_ids":"[\"sample.Target.doubleValue(I)I\"]"}),
+            "method_ids",
+        ),
+        (
+            "search_code",
+            json!({"instance_id":"i","project_id":"p","query":"foo","package_prefix":"[\"sample\"]"}),
+            "package_prefix",
+        ),
+        (
+            "find_integer_references",
+            json!({"instance_id":"i","project_id":"p","values":"[1,2]"}),
+            "values",
+        ),
+    ] {
+        let err = check_compact(tool, args);
+        assert_eq!(err["parameter"], param);
+        assert_eq!(err["expected_type"], "array");
+    }
+
+    // 3. Invalid enum values and numeric limits.
+    let bad_enum = check_compact(
+        "get_call_graph",
+        json!({"instance_id":"i","project_id":"p","method_id":"sample.Target.doubleValue(I)I","projection":"invalid"}),
+    );
+    assert_eq!(bad_enum["parameter"], "projection");
+    assert!(bad_enum["allowed_values"].is_array());
+
+    let bad_resolve = check_compact(
+        "get_method_source",
+        json!({"instance_id":"i","project_id":"p","method_id":"sample.Target.doubleValue(I)I","resolve":"fuzzy"}),
+    );
+    assert_eq!(bad_resolve["parameter"], "resolve");
+    assert_eq!(
+        bad_resolve["allowed_values"],
+        json!(["strict", "unique_candidate"])
+    );
+
+    let bad_ctx = check_compact(
+        "search_class_source",
+        json!({"instance_id":"i","project_id":"p","class_id":"sample.Target","query":"foo","context_lines":21}),
+    );
+    assert_eq!(bad_ctx["parameter"], "context_lines");
+    assert_eq!(bad_ctx["minimum"], 0);
+    assert_eq!(bad_ctx["maximum"], 20);
+
+    let bad_range = check_compact(
+        "get_class_source",
+        json!({"instance_id":"i","project_id":"p","class_id":"sample.Target","line_start":10,"line_end":5}),
+    );
+    assert_eq!(bad_range["parameter"], "line_end");
+
+    let bad_case = check_compact(
+        "resolve_switch_case_callers",
+        json!({"instance_id":"i","project_id":"p","class_id":"sample.Target","method_id":"sample.Target.doubleValue(I)I","case":3_000_000_000i64}),
+    );
+    assert_eq!(bad_case["parameter"], "case");
+    assert_eq!(bad_case["minimum"], i32::MIN);
+    assert_eq!(bad_case["maximum"], i32::MAX);
+
+    // 4. Unambiguous aliases are accepted, and conflicting aliases are explicitly rejected.
+    validate(
+        "get_class_source",
+        &json!({"instance_id":"i","project_id":"p","class_id":"sample.Target","max_chars":512}),
+    )
+    .unwrap();
+    validate(
+        "search_method_source",
+        &json!({"instance_id":"i","project_id":"p","method_id":"sample.Target.doubleValue(I)I","query":"return","line_start":1}),
+    )
+    .unwrap();
+    validate(
+        "search_class_source",
+        &json!({"instance_id":"i","project_id":"p","class_id":"sample.Target","query":"return","line_start":1}),
+    )
+    .unwrap();
+    validate(
+        "open_apk",
+        &json!({"apk_path":"/tmp/sample.apk","request_key":"k1"}),
+    )
+    .unwrap();
+    validate(
+        "get_resource_file",
+        &json!({"instance_id":"i","project_id":"p","path":"res/xml/a.xml"}),
+    )
+    .unwrap();
+    validate(
+        "run_plugin_analysis",
+        &json!({"instance_id":"i","project_id":"p","plugin_id":"webview_sinks","class_name":"sample.Target"}),
+    )
+    .unwrap();
+
+    for (tool, args) in [
+        (
+            "get_class_source",
+            json!({"instance_id":"i","project_id":"p","class_id":"sample.Target","max_chars":100,"limit":200}),
+        ),
+        (
+            "search_method_source",
+            json!({"instance_id":"i","project_id":"p","method_id":"sample.Target.doubleValue(I)I","query":"a","line_start":1,"start_line":2}),
+        ),
+        (
+            "open_apk",
+            json!({"apk_path":"/a.apk","path":"/b.apk","request_key":"k1"}),
+        ),
+        (
+            "get_resource_file",
+            json!({"instance_id":"i","project_id":"p","path":"a.xml","resource_path":"b.xml"}),
+        ),
+    ] {
+        let err = check_compact(tool, args);
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("conflict"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn search_class_source_and_line_ranges_cover_unicode_windows_pagination_and_dex_fallback() {
+    // Build a synthetic class with a Unicode static string constant, multiple methods,
+    // AND a DEX fallback method.
+    let mut mixed = class("Ldemo/UnicodeFallback;", "Ljava/lang/Object;", &[], 1);
+    mixed.symbols = Arc::new(DexSymbols {
+        strings: vec!["héllo_α_ω_🙂".into()],
+        ..Default::default()
+    });
+    mixed.fields = vec![DexField {
+        declaring_type: mixed.descriptor.clone(),
+        name: "UNICODE_TAG".into(),
+        field_type: "Ljava/lang/String;".into(),
+        access_flags: 0x19,
+        is_static: true,
+    }];
+    mixed.static_values = vec![DexValue::String(0)];
+    let ok_methods: Vec<DexMethod> = (0..6)
+        .map(|i| {
+            method(
+                &mixed,
+                &format!("step_{i}"),
+                &[],
+                "I",
+                1,
+                Some(body(1, 1, &[0x0012, 0x000f])),
+            )
+        })
+        .collect();
+    // Invalid opcode 0x00ff forces native DEX fallback for `brokenFallback`.
+    let fallback_method = method(
+        &mixed,
+        "brokenFallback",
+        &[],
+        "V",
+        1,
+        Some(body(1, 1, &[0x00ff])),
+    );
+    mixed.methods = ok_methods;
+    mixed.methods.push(fallback_method);
+
+    let (mut engine, project) = project(BTreeMap::from([("demo.UnicodeFallback".into(), mixed)]));
+    let cancel = AtomicBool::new(false);
+
+    // 1. get_class_source full source + 1-based inclusive line_start/line_end verification.
+    let full = dispatch(
+        &mut engine,
+        &project,
+        "get_class_source",
+        &json!({"class_id":"demo.UnicodeFallback","limit":100_000}),
+        &cancel,
+    )
+    .unwrap();
+    let full_text = full["text"].as_str().unwrap();
+    let all_lines: Vec<&str> = full_text.split_inclusive('\n').collect();
+    let total_lines = all_lines.len();
+    assert!(total_lines >= 15, "expected multi-line class source");
+    assert_eq!(full["coverage"]["counts"]["dex-fallback"], 1);
+
+    let slice = dispatch(
+        &mut engine,
+        &project,
+        "get_class_source",
+        &json!({"class_name":"UnicodeFallback","line_start":2,"line_end":6}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(slice["line_start"], 2);
+    assert_eq!(slice["line_end"], 6);
+    assert_eq!(slice["total_lines"], total_lines);
+    assert_eq!(slice["has_more"], true);
+    assert_eq!(slice["next_line_start"], 7);
+    assert_eq!(slice["text"], all_lines[1..6].concat());
+    assert_eq!(slice["source_hash"], full["source_hash"]);
+    assert_eq!(slice["coverage"]["counts"]["dex-fallback"], 1);
+
+    // Clamping line_end > total_lines and line_start-only.
+    let tail = dispatch(
+        &mut engine,
+        &project,
+        "get_class_source",
+        &json!({"class_id":"demo.UnicodeFallback","line_start":total_lines - 2,"line_end":total_lines + 500}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(tail["line_start"], total_lines - 2);
+    assert_eq!(tail["line_end"], total_lines);
+    assert_eq!(tail["has_more"], false);
+    assert_eq!(tail["text"], all_lines[total_lines - 3..].concat());
+
+    // Out-of-bounds line_start fails cleanly.
+    assert!(
+        dispatch(
+            &mut engine,
+            &project,
+            "get_class_source",
+            &json!({"class_id":"demo.UnicodeFallback","line_start":total_lines + 1}),
+            &cancel,
+        )
+        .is_err()
+    );
+
+    // Incompatible selector/pagination combinations are rejected clearly.
+    for bad in [
+        json!({"instance_id":"i","project_id":"p","class_id":"demo.UnicodeFallback","line_start":1,"offset":0}),
+        json!({"instance_id":"i","project_id":"p","class_id":"demo.UnicodeFallback","line_start":1,"limit":100}),
+        json!({"instance_id":"i","project_id":"p","class_id":"demo.UnicodeFallback","line_start":1,"max_chars":100}),
+        json!({"instance_id":"i","project_id":"p","class_id":"demo.UnicodeFallback","line_start":1,"method_name":"step_0_α"}),
+    ] {
+        assert!(validate("get_class_source", &bad).is_err(), "{bad}");
+    }
+
+    // 2. get_method_source line_start/line_end on both decompiled and DEX fallback methods.
+    let m_full = dispatch(
+        &mut engine,
+        &project,
+        "get_method_source",
+        &json!({"method_id":"demo.UnicodeFallback.brokenFallback()V","format":"dex","limit":100_000}),
+        &cancel,
+    )
+    .unwrap();
+    let m_lines: Vec<&str> = m_full["text"]
+        .as_str()
+        .unwrap()
+        .split_inclusive('\n')
+        .collect();
+    assert!(m_lines.len() >= 2);
+    let m_slice = dispatch(
+        &mut engine,
+        &project,
+        "get_method_source",
+        &json!({"method_id":"demo.UnicodeFallback.brokenFallback()V","format":"dex","line_start":1,"line_end":2}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(m_slice["line_start"], 1);
+    assert_eq!(m_slice["line_end"], 2);
+    assert_eq!(m_slice["text"], m_lines[0..2].concat());
+    assert!(
+        validate(
+            "get_method_source",
+            &json!({"instance_id":"i","project_id":"p","method_id":"demo.UnicodeFallback.brokenFallback()V","line_start":1,"limit":50})
+        )
+        .is_err()
+    );
+
+    // 3. search_class_source: class_name & class_id, Unicode regex, case_sensitive=false,
+    //    empty matches, context_lines=20 with overlapping window merge, pagination, cache hit,
+    //    source_hash check, DEX fallback coverage, and cancellation.
+    let search_args = json!({
+        "instance_id":"i","project_id":"p",
+        "class_name":"Ldemo/UnicodeFallback;",
+        "query":"STEP_\\d+",
+        "case_sensitive":false,
+        "context_lines":20,
+        "limit":20
+    });
+    validate("search_class_source", &search_args).unwrap();
+    let page1 = dispatch(
+        &mut engine,
+        &project,
+        "search_class_source",
+        &search_args,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(page1["class_id"], "demo.UnicodeFallback");
+    assert_eq!(page1["source_coverage"]["counts"]["dex-fallback"], 1);
+    assert_eq!(page1["source_status"], "mixed_dex_fallback");
+    assert_eq!(page1["source_cache_hit"], false);
+    let items = page1["items"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        6,
+        "every individual match location must remain"
+    );
+    assert!(
+        items[0]["merged_match_lines"].as_array().unwrap().len() > 1,
+        "overlapping context_lines=20 windows must merge onto head"
+    );
+    assert_eq!(items[1]["merged_into_line"], items[0]["line"]);
+    // Verify original 1-based line numbers match the full class source.
+    for item in items {
+        let ln = item["line"].as_u64().unwrap() as usize;
+        assert!(all_lines[ln - 1].contains("step_"));
+    }
+
+    // Unicode regex search with case_sensitive=false hits the static UTF-8 string literal.
+    let unicode_hit = dispatch(
+        &mut engine,
+        &project,
+        "search_class_source",
+        &json!({"class_id":"demo.UnicodeFallback","query":"HÉLLO_α_ω_🙂","case_sensitive":false,"context_lines":1}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(unicode_hit["source_cache_hit"], true);
+    assert_eq!(unicode_hit["items"].as_array().unwrap().len(), 1);
+    let u_line = unicode_hit["items"][0]["line"].as_u64().unwrap() as usize;
+    assert!(all_lines[u_line - 1].contains("héllo_α_ω_🙂"));
+
+    // Pagination + cache hit + stable continuation cursor + source_hash check.
+    let paged1 = dispatch(
+        &mut engine,
+        &project,
+        "search_class_source",
+        &json!({"class_id":"demo.UnicodeFallback","query":"step_","regex":false,"context_lines":0,"limit":2}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(paged1["source_cache_hit"], true);
+    assert_eq!(paged1["items"].as_array().unwrap().len(), 2);
+    assert_eq!(paged1["scan_complete"], false);
+    let cursor = paged1["next_cursor"].as_str().unwrap().to_owned();
+    let paged2 = dispatch(
+        &mut engine,
+        &project,
+        "search_class_source",
+        &json!({
+            "class_id":"demo.UnicodeFallback","query":"step_","regex":false,
+            "context_lines":0,"limit":2,"resume_cursor":cursor,"source_hash":paged1["source_hash"]
+        }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(paged2["items"].as_array().unwrap().len(), 2);
+    assert!(
+        paged2["items"][0]["line"].as_u64().unwrap() > paged1["items"][1]["line"].as_u64().unwrap()
+    );
+    assert!(
+        dispatch(
+            &mut engine,
+            &project,
+            "search_class_source",
+            &json!({
+                "class_id":"demo.UnicodeFallback","query":"step_","regex":false,
+                "resume_cursor":paged1["next_cursor"],"source_hash":"deadbeef"
+            }),
+            &cancel,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("SOURCE_CHANGED")
+    );
+
+    // Empty matches (^$) and DEX format on search_class_source.
+    let empty_matches = dispatch(
+        &mut engine,
+        &project,
+        "search_class_source",
+        &json!({"class_id":"demo.UnicodeFallback","query":"^$","context_lines":0,"limit":5}),
+        &cancel,
+    )
+    .unwrap();
+    assert!(empty_matches["items"].is_array());
+    let dex_search = dispatch(
+        &mut engine,
+        &project,
+        "search_class_source",
+        &json!({"class_id":"demo.UnicodeFallback","query":"brokenFallback","format":"dex","context_lines":1}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(dex_search["format"], "rdx-dex");
+    assert!(!dex_search["items"].as_array().unwrap().is_empty());
+
+    // Cancellation stops search_class_source cleanly.
+    let cancelled = AtomicBool::new(true);
+    assert!(
+        dispatch(
+            &mut engine,
+            &project,
+            "search_class_source",
+            &json!({"class_id":"demo.UnicodeFallback","query":"step_"}),
+            &cancelled,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("CANCELLED")
+    );
+
+    // search_method_source accepts context_lines=20 and line_start alias.
+    let ms = dispatch(
+        &mut engine,
+        &project,
+        "search_method_source",
+        &json!({"method_id":"demo.UnicodeFallback.step_0()I","query":"return","context_lines":20,"line_start":1}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(ms["items"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn tools_list_advertises_compact_projections_search_and_export_discoverability() {
+    let list = tools_list();
+    let tools = list["tools"].as_array().unwrap();
+    let find = |name: &str| -> &Value {
+        tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+    };
+
+    // Keep catalog lean (sanity ceiling so descriptions stay concise).
+    let serialized = serde_json::to_string(&list).unwrap();
+    assert!(
+        serialized.len() < 110_000,
+        "tools/list grew too large: {} bytes",
+        serialized.len()
+    );
+
+    let ftr = find("find_type_references");
+    let ftr_desc = ftr["description"].as_str().unwrap();
+    assert!(ftr_desc.contains("compact"));
+    assert!(ftr_desc.contains("owner_and_kind"));
+    assert!(
+        ftr["inputSchema"]["properties"]["projection"]["description"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("compact")
+    );
+    assert!(
+        ftr["inputSchema"]["properties"]["group_by"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("owner_and_kind")
+    );
+
+    let gmc = find("get_manifest_components");
+    let gmc_desc = gmc["description"].as_str().unwrap();
+    assert!(gmc_desc.contains("compact"));
+    assert!(gmc_desc.contains("fields"));
+    assert!(gmc_desc.contains("max_bytes"));
+
+    let scs = find("search_class_source");
+    assert!(scs["description"].as_str().unwrap().contains("regex"));
+    assert_eq!(
+        scs["inputSchema"]["properties"]["context_lines"]["maximum"],
+        20
+    );
+
+    let sms = find("search_method_source");
+    assert!(sms["description"].as_str().unwrap().contains("regex"));
+    assert_eq!(
+        sms["inputSchema"]["properties"]["context_lines"]["maximum"],
+        20
+    );
+    assert_eq!(
+        sms["inputSchema"]["properties"]["resolve"]["enum"],
+        json!(["strict", "unique_candidate"])
+    );
+
+    for name in ["get_class_source", "get_method_source"] {
+        let t = find(name);
+        assert!(t["description"].as_str().unwrap().contains("line_start"));
+        assert!(t["description"].as_str().unwrap().contains("export_source"));
+        assert_eq!(t["inputSchema"]["properties"]["line_start"]["minimum"], 1);
+        assert_eq!(t["inputSchema"]["properties"]["line_end"]["minimum"], 1);
+    }
+
+    for name in ["get_method_source", "get_call_graph", "export_source"] {
+        let t = find(name);
+        assert!(
+            t["description"].as_str().unwrap().contains("short")
+                || t["inputSchema"]["properties"]["method_id"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Class.method")
+        );
+        assert_eq!(
+            t["inputSchema"]["properties"]["resolve"]["enum"],
+            json!(["strict", "unique_candidate"])
+        );
+    }
+
+    let eps = find("export_package_source");
+    assert!(eps["description"].as_str().unwrap().contains("index.tsv"));
+
+    // Verify existing default projections remain unchanged on real navigation.apk fixture.
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/navigation.apk");
+    let snapshot = ProjectSnapshot::open(&input).unwrap();
+    let mut engine = snapshot.engine.clone();
+    let cancel = AtomicBool::new(false);
+    let default_refs = dispatch(
+        &mut engine,
+        &snapshot.project,
+        "find_type_references",
+        &json!({"class_name":"sample.Target"}),
+        &cancel,
+    )
+    .unwrap();
+    assert!(default_refs.get("items").is_some());
+    let compact_refs = dispatch(
+        &mut engine,
+        &snapshot.project,
+        "find_type_references",
+        &json!({"class_name":"sample.Target","projection":"compact"}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(compact_refs["projection"], "compact");
+    let grouped_refs = dispatch(
+        &mut engine,
+        &snapshot.project,
+        "find_type_references",
+        &json!({"class_name":"sample.Target","projection":"compact","group_by":"owner_and_kind"}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(grouped_refs["group_by"], "owner_and_kind");
+}
+
+#[test]
+fn unique_candidate_resolution_and_missing_class_diagnostics_across_all_four_tools() {
+    // 1. Test resolve="strict" vs resolve="unique_candidate" across all 4 tools on navigation.apk.
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/navigation.apk");
+    let snapshot = ProjectSnapshot::open(&input).unwrap();
+    let mut engine = snapshot.engine.clone();
+    let project = snapshot.project.clone();
+    let cancel = AtomicBool::new(false);
+
+    let exact_id = "sample.Caller.compute()I";
+    let wrong_id = "sample.Caller.compute(Ljava/lang/String;)V";
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Real-APK overload check: sample.Target.doubleValue has 2 overloads, so
+    // resolve="unique_candidate" refuses to guess with AMBIGUOUS_METHOD.
+    let overloaded_err = dispatch(
+        &mut engine,
+        &project,
+        "get_method_source",
+        &json!({"method_id": "sample.Target.doubleValue(Ljava/lang/String;)V", "resolve": "unique_candidate"}),
+        &cancel,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        overloaded_err.contains("AMBIGUOUS_METHOD"),
+        "{overloaded_err}"
+    );
+
+    // Default (strict) rejects wrong complete descriptor on get_method_source, search_method_source, export_source.
+    for (tool, args) in [
+        ("get_method_source", json!({"method_id": wrong_id})),
+        (
+            "search_method_source",
+            json!({"method_id": wrong_id, "query": "return"}),
+        ),
+        (
+            "export_source",
+            json!({"method_id": wrong_id, "out_path": tmp.path().join("strict_fail")}),
+        ),
+    ] {
+        assert!(
+            dispatch(&mut engine, &project, tool, &args, &cancel)
+                .unwrap_err()
+                .to_string()
+                .contains("SYMBOL_NOT_FOUND"),
+            "{tool} strict should fail for {wrong_id}"
+        );
+    }
+
+    // Exact match with resolve="unique_candidate" stays exact with NO warning.
+    let exact_src = dispatch(
+        &mut engine,
+        &project,
+        "get_method_source",
+        &json!({"method_id": exact_id, "resolve": "unique_candidate"}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(exact_src["requested_method_id"], exact_id);
+    assert_eq!(exact_src["resolved_method_id"], exact_id);
+    assert_eq!(exact_src["resolution_status"], "exact");
+    assert!(exact_src.get("warnings").is_none());
+
+    // Unique candidate resolves wrong complete descriptor across all 4 tools + returns warning & resolved data.
+    let src = dispatch(
+        &mut engine,
+        &project,
+        "get_method_source",
+        &json!({"method_id": wrong_id, "resolve": "unique_candidate"}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(src["requested_method_id"], wrong_id);
+    assert_eq!(src["resolved_method_id"], exact_id);
+    assert_eq!(src["resolution_status"], "unique_candidate");
+    assert_eq!(src["method_selection"]["descriptor_corrected"], true);
+    assert_eq!(src["warnings"][0]["code"], "METHOD_DESCRIPTOR_CORRECTED");
+    assert!(src["text"].as_str().unwrap().contains("compute"));
+
+    // Also works with class_name + method_name + wrong descriptor.
+    let named_src = dispatch(
+        &mut engine,
+        &project,
+        "get_method_source",
+        &json!({"class_name":"sample.Caller","method_name":"compute","descriptor":"(Ljava/lang/String;)V","resolve":"unique_candidate"}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(named_src["resolved_method_id"], exact_id);
+    assert_eq!(
+        named_src["warnings"][0]["code"],
+        "METHOD_DESCRIPTOR_CORRECTED"
+    );
+
+    let search = dispatch(
+        &mut engine,
+        &project,
+        "search_method_source",
+        &json!({"method_id": wrong_id, "query": "compute", "resolve": "unique_candidate"}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(search["requested_method_id"], wrong_id);
+    assert_eq!(search["resolved_method_id"], exact_id);
+    assert_eq!(search["resolution_status"], "unique_candidate");
+    assert_eq!(search["warnings"][0]["code"], "METHOD_DESCRIPTOR_CORRECTED");
+    assert!(!search["items"].as_array().unwrap().is_empty());
+
+    let graph = dispatch(
+        &mut engine,
+        &project,
+        "get_call_graph",
+        &json!({"method_id": wrong_id, "direction": "callees", "resolve": "unique_candidate"}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(graph["requested_method_id"], wrong_id);
+    assert_eq!(graph["resolved_method_id"], exact_id);
+    assert_eq!(graph["resolution_status"], "unique_candidate");
+    assert_eq!(graph["warnings"][0]["code"], "METHOD_DESCRIPTOR_CORRECTED");
+    let root_idx = graph["root"].as_u64().unwrap() as usize;
+    assert_eq!(graph["nodes"][root_idx]["method_id"], exact_id);
+    assert_eq!(graph["root_method_id"], exact_id);
+    assert!(
+        !graph["edges"].as_array().unwrap().is_empty(),
+        "call graph should return callees of resolved method"
+    );
+
+    // Valid external/framework target on get_call_graph is preserved verbatim even with unique_candidate.
+    let ext_id = "java.lang.Object.<init>()V";
+    let ext_graph = dispatch(
+        &mut engine,
+        &project,
+        "get_call_graph",
+        &json!({"method_id": ext_id, "direction": "callers", "resolve": "unique_candidate"}),
+        &cancel,
+    )
+    .unwrap();
+    let ext_root_idx = ext_graph["root"].as_u64().unwrap() as usize;
+    assert_eq!(ext_graph["nodes"][ext_root_idx]["method_id"], ext_id);
+    assert_eq!(ext_graph["root_method_id"], ext_id);
+    assert_eq!(ext_graph["resolution_status"], "exact");
+    assert!(ext_graph.get("warnings").is_none());
+
+    // export_source resolves unique candidate, writes resolved method source, and records warning in result & coverage.json.
+    let export_dir = tmp.path().join("resolved_export");
+    let exported = dispatch(
+        &mut engine,
+        &project,
+        "export_source",
+        &json!({"method_id": wrong_id, "out_path": &export_dir, "resolve": "unique_candidate"}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(exported["requested_method_id"], wrong_id);
+    assert_eq!(exported["resolved_method_id"], exact_id);
+    assert_eq!(exported["resolution_status"], "unique_candidate");
+    assert_eq!(
+        exported["warnings"][0]["code"],
+        "METHOD_DESCRIPTOR_CORRECTED"
+    );
+    let written = fs::read_to_string(exported["source_path"].as_str().unwrap()).unwrap();
+    assert!(written.contains("compute"));
+    let sidecar: Value =
+        serde_json::from_slice(&fs::read(exported["coverage_path"].as_str().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(sidecar["resolved_method_id"], exact_id);
+    assert_eq!(
+        sidecar["warnings"][0]["code"],
+        "METHOD_DESCRIPTOR_CORRECTED"
+    );
+
+    // Existing abbreviated selectors still work unchanged (no descriptor_corrected warning).
+    let abbrev = dispatch(
+        &mut engine,
+        &project,
+        "get_method_source",
+        &json!({"method_id": "sample.Caller.compute"}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(abbrev["resolved_method_id"], exact_id);
+    assert!(abbrev.get("warnings").is_none());
+
+    // 2. Ambiguous overloads and superclass-only declarations are NEVER guessed/substituted.
+    let mut base = class("Ldemo/Base;", "Ljava/lang/Object;", &[], 1);
+    base.methods = vec![method(
+        &base,
+        "inheritedOnly",
+        &["I"],
+        "V",
+        1,
+        Some(body(2, 2, &[0x000e])),
+    )];
+    let mut sub = class("Ldemo/Sub;", "Ldemo/Base;", &[], 1);
+    sub.methods = vec![
+        method(
+            &sub,
+            "overloaded",
+            &["I"],
+            "V",
+            1,
+            Some(body(2, 2, &[0x000e])),
+        ),
+        method(
+            &sub,
+            "overloaded",
+            &["J"],
+            "V",
+            1,
+            Some(body(3, 3, &[0x000e])),
+        ),
+    ];
+    let (mut syn_engine, syn_project) = self::project(BTreeMap::from([
+        ("demo.Base".into(), base),
+        ("demo.Sub".into(), sub),
+        (
+            "com.alpha.feature.SessionManager".into(),
+            class(
+                "Lcom/alpha/feature/SessionManager;",
+                "Ljava/lang/Object;",
+                &[],
+                1,
+            ),
+        ),
+        (
+            "com.beta.other.SessionManager".into(),
+            class(
+                "Lcom/beta/other/SessionManager;",
+                "Ljava/lang/Object;",
+                &[],
+                1,
+            ),
+        ),
+    ]));
+
+    let ambig = dispatch(
+        &mut syn_engine,
+        &syn_project,
+        "get_method_source",
+        &json!({"method_id": "demo.Sub.overloaded(Z)V", "resolve": "unique_candidate"}),
+        &cancel,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(ambig.contains("AMBIGUOUS_METHOD"), "{ambig}");
+
+    let no_sub = dispatch(
+        &mut syn_engine,
+        &syn_project,
+        "get_method_source",
+        &json!({"method_id": "demo.Sub.inheritedOnly(Z)V", "resolve": "unique_candidate"}),
+        &cancel,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(no_sub.contains("SYMBOL_NOT_FOUND"), "{no_sub}");
+    assert!(no_sub.contains("demo.Base.inheritedOnly(I)V"), "{no_sub}");
+
+    // 3. Missing-class diagnostics prioritize same-simple-name candidates in other packages before dynamic loading.
+    let missing = resolve_class_id(&syn_project, "com.alpha.moved.SessionManager")
+        .unwrap_err()
+        .to_string();
+    let cand_pos = missing
+        .find("com.alpha.feature.SessionManager")
+        .expect("missing exact simple-name candidate");
+    let dyn_pos = missing
+        .find("dynamic loading")
+        .expect("expected dynamic loading note after candidates");
+    assert!(
+        cand_pos < dyn_pos,
+        "candidates must precede dynamic loading: {missing}"
+    );
+    let detail: Value = serde_json::from_str(missing.split_once("; ").unwrap().1).unwrap();
+    // Shared package segment "com.alpha" ranks ahead of "com.beta".
+    assert_eq!(detail["candidates"][0], "com.alpha.feature.SessionManager");
+    assert_eq!(detail["candidates"][1], "com.beta.other.SessionManager");
+
+    let discovered = dispatch(
+        &mut syn_engine,
+        &syn_project,
+        "search_classes_by_keyword",
+        &json!({"keyword": "com.alpha.moved.SessionManager"}),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        discovered["suggestions"][0],
+        "com.alpha.feature.SessionManager"
+    );
+    let scope_note = discovered["scope_note"].as_str().unwrap();
+    assert!(
+        scope_note.find("other loaded packages").unwrap()
+            < scope_note.find("dynamic loading").unwrap(),
+        "{scope_note}"
+    );
+}

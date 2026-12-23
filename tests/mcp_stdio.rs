@@ -95,7 +95,7 @@ fn stdio_handshake_tools_and_errors_are_machine_readable() {
         );
     }
     let tools = replies[2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 61);
+    assert_eq!(tools.len(), 62);
     let schema = |name: &str| {
         &tools
             .iter()
@@ -379,8 +379,14 @@ fn stdio_handshake_tools_and_errors_are_machine_readable() {
     );
     let method_source = schema("get_method_source");
     let method_search = schema("search_method_source");
+    let class_search = schema("search_class_source");
     assert_eq!(method_search["anyOf"], method_source["anyOf"]);
-    assert_eq!(method_search["properties"]["context_lines"]["maximum"], 8);
+    assert_eq!(method_search["properties"]["context_lines"]["maximum"], 20);
+    assert_eq!(class_search["properties"]["context_lines"]["maximum"], 20);
+    assert_eq!(
+        class_search["anyOf"],
+        json!([{"required":["class_id"]},{"required":["class_name"]}])
+    );
     assert_eq!(method_search["properties"]["limit"]["maximum"], 100);
     assert_eq!(method_search["properties"]["start_line"]["minimum"], 1);
     assert_eq!(

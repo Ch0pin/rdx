@@ -209,6 +209,11 @@ pub(super) fn class_source(
 ) -> Result<Value> {
     let class = required(args, "class_id")?;
     let descriptor = args["descriptor"].as_str();
+    let has_line_range = args.get("line_start").is_some() || args.get("line_end").is_some();
+    ensure!(
+        !(has_line_range && (args.get("method_name").is_some() || descriptor.is_some())),
+        "line_start/line_end cannot be combined with method_name or descriptor"
+    );
     let selected = if let Some(name) = args["method_name"].as_str() {
         crate::method_lookup::validate_named_method(name, descriptor)?;
         let id = named_member(
@@ -458,9 +463,9 @@ pub(super) fn export(
     }
     ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
     let method = args.get("method_id").is_some() || args.get("method_name").is_some();
-    let (source, coverage, symbol) = if method {
-        let id = member_selector(engine, project, args, true)?;
-        let id = crate::method_lookup::normalize(&id)?;
+    let (source, coverage, symbol, resolved_method) = if method {
+        let resolved = super::resolve_method_target(engine, project, args, false, cancel)?;
+        let id = resolved.method_id.clone();
         let format =
             crate::engine::MethodSourceFormat::parse(args["format"].as_str().unwrap_or("auto"))?;
         let report = engine.method_source(&id, format, cancel)?;
@@ -468,6 +473,7 @@ pub(super) fn export(
             report.code.source,
             json!({"format":report.format,"fallback_reason":report.fallback_reason,"reconstruction_attempted":report.reconstruction_attempted}),
             id,
+            Some(resolved),
         )
     } else {
         ensure!(
@@ -480,7 +486,7 @@ pub(super) fn export(
         );
         let id = resolve_class_id(project, required(args, "class_name")?)?;
         let (code, coverage) = engine.decompile_class_source_report(id, cancel)?;
-        (code.source, coverage, id.to_owned())
+        (code.source, coverage, id.to_owned(), None)
     };
     let owner = if method {
         crate::method_lookup::owner(&symbol)?
@@ -492,6 +498,9 @@ pub(super) fn export(
     identity[if method { "method_id" } else { "class_id" }] = json!(symbol);
     ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
     let mut metadata = json!({"identity":identity,"apk_identity":apk_identity,"coverage":coverage,"instance_id":args["instance_id"],"project_id":args["project_id"],"sha256":format!("{:x}",Sha256::digest(source.as_bytes())),"size_bytes":source.len()});
+    if let Some(resolved) = &resolved_method {
+        resolved.attach(&mut metadata, true, false)?;
+    }
     ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
     if create_parents {
         fs::create_dir_all(parent).with_context(|| {

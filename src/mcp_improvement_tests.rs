@@ -251,7 +251,9 @@ fn exported_only_alias_validates_booleans_and_conflicts() {
                     let error = validate(tool, &args).unwrap_err();
                     assert!(error.to_string().contains("CONFLICTING_ARGUMENTS"));
                     assert!(error.to_string().contains("exported_only=true"));
-                    assert!(error.downcast_ref::<ArgumentError>().unwrap().details["accepted_parameters"]["properties"]["exported_only"].is_object());
+                    let details = &error.downcast_ref::<ArgumentError>().unwrap().details;
+                    assert_eq!(details["parameter"], "exported_only");
+                    assert!(details.get("accepted_parameters").is_none());
                 } else {
                     validate(tool, &args).unwrap();
                     assert_eq!(

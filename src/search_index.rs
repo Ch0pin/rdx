@@ -11,8 +11,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 // Floors for small projects. A project-sized index grows them so that every
 // class of a large APK can hold a filter and a payload: measured generated Java
@@ -60,6 +61,9 @@ struct SharedState {
     renders: AtomicU64,
     source_page_active: Mutex<bool>,
     source_page_wake: std::sync::Condvar,
+    interactive_active: AtomicUsize,
+    interactive_idle: Mutex<Option<Instant>>,
+    interactive_wake: std::sync::Condvar,
 }
 impl Default for SharedState {
     fn default() -> Self {
@@ -71,8 +75,46 @@ impl Default for SharedState {
             renders: AtomicU64::new(0),
             source_page_active: Mutex::new(false),
             source_page_wake: std::sync::Condvar::new(),
+            interactive_active: AtomicUsize::new(0),
+            interactive_idle: Mutex::new(None),
+            interactive_wake: std::sync::Condvar::new(),
         }
     }
+}
+
+/// RAII priority guard held while an interactive operation (GUI class open, navigation,
+/// foreground search, Find usages, Save Project pre-decompile, or interactive MCP request)
+/// is active against this project. Background indexing yields immediately while any guard is held.
+pub struct InteractiveActivityGuard {
+    index: SharedIndex,
+}
+impl Drop for InteractiveActivityGuard {
+    fn drop(&mut self) {
+        let prev = self
+            .index
+            .0
+            .interactive_active
+            .fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            let mut idle = self
+                .index
+                .0
+                .interactive_idle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *idle = Some(Instant::now());
+            self.index.0.interactive_wake.notify_all();
+        }
+    }
+}
+
+/// Outcome of inserting a complete class render into the bounded disk cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CacheInsertOutcome {
+    Inserted,
+    AlreadyComplete,
+    CapacityExhausted,
+    StoreUnavailable,
 }
 pub(crate) struct RenderClaim {
     index: SharedIndex,
@@ -141,6 +183,105 @@ impl SharedIndex {
     pub(crate) fn rendered(&self) {
         self.0.renders.fetch_add(1, Ordering::Relaxed);
     }
+    /// Signal that an interactive operation has begun against this project.
+    /// Background indexing yields immediately until all guards drop and idle cooldown elapses.
+    pub fn begin_interactive(&self) -> InteractiveActivityGuard {
+        self.0.interactive_active.fetch_add(1, Ordering::AcqRel);
+        self.0.interactive_wake.notify_all();
+        InteractiveActivityGuard {
+            index: self.clone(),
+        }
+    }
+
+    /// True if any interactive operation (GUI or MCP) is currently active on this project.
+    pub fn interactive_active(&self) -> bool {
+        self.0.interactive_active.load(Ordering::Acquire) > 0
+    }
+
+    /// Wake any background worker waiting on interactive-idle transitions (e.g. on cancel/toggle).
+    pub(crate) fn notify_interactive_waiters(&self) {
+        self.0.interactive_wake.notify_all();
+    }
+
+    /// Sleep on a condvar (no busy polling) until no interactive operation is active AND
+    /// `idle_delay` has elapsed since the last interactive guard dropped, or `should_stop()` is true.
+    /// Returns `false` if interrupted by `should_stop()`.
+    pub(crate) fn wait_until_idle(
+        &self,
+        idle_delay: Duration,
+        should_stop: impl Fn() -> bool,
+    ) -> bool {
+        let mut guard = self
+            .0
+            .interactive_idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        loop {
+            if should_stop() {
+                return false;
+            }
+            if self.interactive_active() {
+                guard = self
+                    .0
+                    .interactive_wake
+                    .wait_timeout(guard, Duration::from_millis(200))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
+            }
+            if idle_delay.is_zero() {
+                return true;
+            }
+            let Some(last) = *guard else {
+                return true;
+            };
+            let elapsed = last.elapsed();
+            if elapsed >= idle_delay {
+                return true;
+            }
+            let wait = (idle_delay - elapsed).min(Duration::from_millis(200));
+            guard = self
+                .0
+                .interactive_wake
+                .wait_timeout(guard, wait)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// Non-blocking render claim: returns `None` immediately if another worker is already
+    /// rendering `key`, allowing background indexing to avoid blocking on interactive work.
+    pub(crate) fn try_claim(&self, key: SearchTarget) -> Option<RenderClaim> {
+        let mut active = self.0.active.lock().unwrap();
+        if active.insert(key.clone()) {
+            Some(RenderClaim {
+                index: self.clone(),
+                key,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// O(1) check whether disk, metadata, or entry budgets are already exhausted or store is disabled.
+    pub(crate) fn capacity_exhausted(&self) -> bool {
+        self.0.disk.lock().unwrap().capacity_exhausted()
+    }
+
+    /// Insert a complete prepared class entry and report whether admission succeeded or
+    /// hit cache budget / storage limits so background indexing never retries uncacheable work.
+    pub(crate) fn try_insert_complete_class(
+        &self,
+        key: SearchTarget,
+        prepared: PreparedEntry,
+    ) -> CacheInsertOutcome {
+        self.0
+            .disk
+            .lock()
+            .unwrap()
+            .try_insert_complete_class(key, prepared)
+    }
+
     pub(crate) fn claim(
         &self,
         key: SearchTarget,
@@ -280,6 +421,13 @@ impl SharedIndex {
             .unwrap()
             .backing_directory()
             .map(Path::to_path_buf)
+    }
+    #[cfg(test)]
+    pub fn set_limits_for_test(&self, disk_limit: usize, meta_limit: usize, entry_limit: usize) {
+        let mut disk = self.0.disk.lock().unwrap();
+        disk.disk_limit = disk_limit;
+        disk.meta_limit = meta_limit;
+        disk.entry_limit = entry_limit;
     }
 }
 #[derive(Default)]
@@ -857,6 +1005,58 @@ impl DiskIndex {
         self.store_len = 0;
         if let Some(store) = &mut self.store {
             let _ = store.set_len(0);
+        }
+    }
+
+    pub(super) fn capacity_exhausted(&self) -> bool {
+        self.disabled
+            || self.entries.len() >= self.entry_limit
+            || self.metadata >= self.meta_limit
+            || self.bytes >= self.disk_limit
+            || self.store_len >= self.disk_limit
+    }
+
+    pub(super) fn try_insert_complete_class(
+        &mut self,
+        key: SearchTarget,
+        prepared: PreparedEntry,
+    ) -> CacheInsertOutcome {
+        if let Some(existing) = self.entries.get(&key)
+            && existing.bytes != 0
+            && existing.complete
+            && !existing.partial
+        {
+            return CacheInsertOutcome::AlreadyComplete;
+        }
+        if self.disabled {
+            return CacheInsertOutcome::StoreUnavailable;
+        }
+        if self.entries.len() >= self.entry_limit
+            || self.metadata >= self.meta_limit
+            || self.bytes >= self.disk_limit
+            || self.store_len >= self.disk_limit
+        {
+            return CacheInsertOutcome::CapacityExhausted;
+        }
+        let had_payload = prepared.bytes.is_some();
+        let payload_len = prepared.bytes.as_ref().map_or(0, Vec::len);
+        self.insert_or_upgrade_complete(key.clone(), prepared);
+        if self.disabled {
+            return CacheInsertOutcome::StoreUnavailable;
+        }
+        match self.entries.get(&key) {
+            Some(entry) if entry.bytes != 0 && entry.complete => CacheInsertOutcome::Inserted,
+            Some(_) if !had_payload || payload_len > DOC_LIMIT => CacheInsertOutcome::Inserted,
+            Some(_) => {
+                if self.bytes + payload_len > self.disk_limit
+                    || self.store_len + payload_len > self.disk_limit
+                {
+                    CacheInsertOutcome::CapacityExhausted
+                } else {
+                    CacheInsertOutcome::StoreUnavailable
+                }
+            }
+            None => CacheInsertOutcome::CapacityExhausted,
         }
     }
 

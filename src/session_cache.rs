@@ -38,6 +38,7 @@ pub const DEFAULT_CLEANUP_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 const CLEANUP_LOCK_NAME: &str = ".cleanup.lock";
 const TRASH_DIR_NAME: &str = ".trash";
+pub(crate) const BG_PERMITS_DIR_NAME: &str = ".bg-index-permits";
 const SESSION_LOCK_NAME: &str = "session.lock";
 const SESSION_META_NAME: &str = "session.json";
 const SESSION_META_TMP_NAME: &str = "session.json.tmp";
@@ -514,7 +515,10 @@ impl SessionManager {
                         report.skipped_uncertain += 1;
                         continue;
                     };
-                    if name == CLEANUP_LOCK_NAME || name == TRASH_DIR_NAME {
+                    if name == CLEANUP_LOCK_NAME
+                        || name == TRASH_DIR_NAME
+                        || name == BG_PERMITS_DIR_NAME
+                    {
                         continue;
                     }
                     if !is_valid_session_id(name) {
@@ -1393,7 +1397,7 @@ fn create_private_dir_new(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
-fn ensure_private_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if !is_safe_owned_dir(&meta) {
@@ -1457,7 +1461,7 @@ fn open_lock_file_existing(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn open_lock_file_create(path: &Path) -> io::Result<File> {
+pub(crate) fn open_lock_file_create(path: &Path) -> io::Result<File> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && !is_safe_owned_file(&meta)
     {

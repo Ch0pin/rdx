@@ -1320,6 +1320,7 @@ pub fn run_search_interactive(
     mut interactive: impl FnMut(&mut NativeEngine, &mut SearchCache),
     options: &ScanOptions,
 ) -> SearchSummary {
+    let _interactive = engine.search_index().begin_interactive();
     cache.reset(project_id, classes.len());
     cache.attach(engine, true);
     let q = &query.query;

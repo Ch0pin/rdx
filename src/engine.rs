@@ -865,6 +865,7 @@ impl NativeEngine {
         if let Some(code) = self.source_cache.get(&key) {
             return Ok(code);
         }
+        let _interactive = self.search_index.begin_interactive();
         let native_class = !alternate_engine.enabled()
             && !class.starts_with("dex://")
             && !class.starts_with(crate::resource_table::PREFIX);
@@ -881,6 +882,32 @@ impl NativeEngine {
             }
             return Ok(code);
         }
+        // Coordinate with any in-flight background or search render for the exact same class
+        // so interactive requests reuse freshly completed work instead of duplicating it.
+        let _render_claim = if native_class {
+            let claim = self
+                .search_index
+                .claim(crate::search::SearchTarget::Class(class.to_owned()), || {
+                    cancel.load(std::sync::atomic::Ordering::Relaxed)
+                })
+                .context("CANCELLED")?;
+            if let Some(cached) = self.search_index.load_class_code(class) {
+                let mut code = SharedCode::from(cached);
+                code.retention = self.retained_budget.reserve(code.retained_bytes());
+                if code.retention.is_none() {
+                    self.source_cache.trim(0);
+                    code.retention = self.retained_budget.reserve(code.retained_bytes());
+                }
+                let code = std::sync::Arc::new(code);
+                if code.retention.is_some() {
+                    self.source_cache.insert(&key, code.clone());
+                }
+                return Ok(code);
+            }
+            Some(claim)
+        } else {
+            None
+        };
         let mut cacheable = true;
         let mut code = SharedCode::from(
             if !alternate_engine.enabled()

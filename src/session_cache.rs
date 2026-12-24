@@ -1349,9 +1349,6 @@ fn current_euid() -> u32 {
 }
 
 fn is_symlink_or_reparse(meta: &Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -1359,7 +1356,7 @@ fn is_symlink_or_reparse(meta: &Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 fn is_owned_by_current_user(meta: &Metadata) -> bool {
@@ -1384,13 +1381,15 @@ fn is_safe_owned_file(meta: &Metadata) -> bool {
 }
 
 fn create_private_dir_new(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        fs::DirBuilder::new().mode(0o700).create(path)
     }
-    builder.create(path)
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
 }
 
 fn ensure_private_dir(path: &Path) -> io::Result<()> {

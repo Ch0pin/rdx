@@ -442,7 +442,7 @@ impl Server {
                             let s = status.lock().unwrap();
                             return Ok(
                                 json!({"instance_id":entry.instance_id,"project_id":s.project_id,"state":s.state,
-                                "instance_mode":entry.instance_mode,"apk_path":path,"load_profile":s.load_profile.name(),"apk_sha256":s.apk_sha256,"package_selection":s.package_selection,"package_name":s.package_name,
+                                "instance_mode":entry.instance_mode,"apk_path":path,"load_profile":s.load_profile.name(),"retained_dex_limit_bytes":s.load_profile.retained_bytes(),"apk_sha256":s.apk_sha256,"package_selection":s.package_selection,"package_name":s.package_name,
                                 "invoke_index":loaded.as_ref().map(|project|project.analysis_snapshot.invoke_index.status()),
                                 "source_search_jobs":loaded.as_ref().map(|project|project.source_jobs.summaries()),
                                 "literal_index":loaded.as_ref().map(|project| project.literals.status()).unwrap_or_else(|| s.literal_index.clone()),"active_requests":s.active_requests,
@@ -3788,7 +3788,7 @@ impl Drop for OpenedInstance {
 
 fn open_load_profile(args: &Value) -> Result<LoadLimits> {
     let profile = match args.get("load_profile") {
-        None if args["headless"] != true => LoadLimits::GUI,
+        None if args["headless"] != true => LoadLimits::Large,
         None => LoadLimits::Standard,
         Some(value) if value == "standard" => LoadLimits::Standard,
         Some(value) if value == "large" => LoadLimits::Large,

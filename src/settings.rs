@@ -72,6 +72,7 @@ pub struct Settings {
     pub tabs_auto_hide: bool,
     pub menu_auto_hide: bool,
     pub search: SearchPreferences,
+    pub dex_memory: crate::dex_memory::Preference,
     /// Render pool size for Code searches; `0` sizes it automatically.
     pub search_workers: usize,
 }
@@ -90,6 +91,7 @@ impl Default for Settings {
             tabs_auto_hide: false,
             menu_auto_hide: false,
             search: SearchPreferences::default(),
+            dex_memory: Default::default(),
             search_workers: 0,
         }
     }
@@ -109,6 +111,7 @@ impl Settings {
         if !self.font_size.is_finite() || !(10.0..=28.0).contains(&self.font_size) {
             self.font_size = 15.0;
         }
+        self.dex_memory.normalize();
         self.search_workers = self.search_workers.min(crate::search::MAX_WORKERS);
         self.search.max_results = self
             .search
@@ -343,6 +346,7 @@ mod tests {
                 keep_open: true,
                 max_results: 5000,
             },
+            dex_memory: crate::dex_memory::Preference::Custom(1),
             search_workers: 4,
         };
         store.0.save(&settings).unwrap();

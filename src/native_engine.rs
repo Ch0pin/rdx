@@ -327,7 +327,7 @@ impl NativeDexEngine {
         let total_dex_limit = self
             .test_total_dex_limits
             .map_or(total_dex_limit, |values| {
-                values[usize::from(limits == LoadLimits::Large)]
+                values[usize::from(limits != LoadLimits::Standard)]
             });
         let mut classes = BTreeMap::new();
         let mut class_origins = BTreeMap::<String, String>::new();
@@ -592,6 +592,23 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn desktop_parsing_enforces_the_selected_budget_without_a_fixed_600k_cutoff() {
+        let path = fixture("navigation.apk");
+        let mut engine = NativeDexEngine::default();
+        let small = LoadLimits::Desktop { dex_bytes: 32 };
+        let error = engine.open_input(&path, None, small).unwrap_err();
+        let failure = error.downcast_ref::<LoadLimitExceeded>().unwrap();
+        assert_eq!(failure.resource, LoadResource::RetainedDex);
+        assert_eq!(failure.limit, 32);
+        assert!(!engine.opened);
+        let larger = LoadLimits::Desktop { dex_bytes: 1 << 30 };
+        assert!(larger.classes() > LoadLimits::Large.classes());
+        assert_eq!(larger.classes(), crate::native_hierarchy::MAX_CLASSES);
+        let project = engine.open_input(&path, None, larger).unwrap();
+        assert_eq!(project.classes.len(), engine.graph_classes().count());
+    }
+
     #[test]
     fn explicit_larger_profile_retries_limit_failure_without_partial_project() {
         let mut engine = NativeDexEngine {

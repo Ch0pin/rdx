@@ -810,7 +810,7 @@ launch another window. A different path, mode or profile with the same key is
 rejected. A failed launch keeps that key's identity; retrying with higher limits
 requires a new key.
 
-Desktop projects automatically use the large profile, including when launched through MCP.
+Desktop projects use the large input and resource limits with the desktop DEX memory preference. `get_instance_info.retained_dex_limit_bytes` reports the actual per-project DEX limit.
 Headless loads default to the standard profile. To use the large profile in a headless session, pass
 `{"path":"/absolute/path/app.apk","request_key":"large-retry-1","headless":true,"load_profile":"large"}`.
 Only headless launches accept an explicit `load_profile`. Launch responses and

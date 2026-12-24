@@ -75,6 +75,7 @@ enum Tab {
     Appearance,
     Decompilation,
     Scanning,
+    Memory,
     General,
 }
 
@@ -86,6 +87,8 @@ pub struct PreferencesWindow {
 }
 
 pub struct Controls<'a> {
+    pub dex_memory: &'a mut crate::dex_memory::Preference,
+    pub active_dex_bytes: Option<usize>,
     pub theme: &'a mut CodeTheme,
     pub font: &'a mut CodeFont,
     pub font_size: &'a mut f32,
@@ -121,6 +124,7 @@ impl PreferencesWindow {
         let was_adjusting = self.adjusting;
         self.adjusting = ctx.input(|i| i.pointer.primary_down());
         let before = (
+            *controls.dex_memory,
             *controls.theme,
             *controls.font,
             *controls.font_size,
@@ -142,6 +146,7 @@ impl PreferencesWindow {
                     (Tab::Appearance, "Appearance"),
                     (Tab::Decompilation, "Decompilation"),
                     (Tab::Scanning, "Search & Scanning"),
+                    (Tab::Memory, "Memory"),
                     (Tab::General, "General"),
                 ] {
                     ui.selectable_value(&mut self.tab, tab, label);
@@ -234,6 +239,7 @@ impl PreferencesWindow {
                         ui.add_space(8.0);
                         ui.label("More workers can speed up code searches while using more CPU and memory.");
                     }
+                    Tab::Memory => controls.dex_memory.show(ui, controls.active_dex_bytes),
                     Tab::General => {
                         ui.heading("General");
                         ui.weak("Changes apply immediately.");
@@ -247,6 +253,7 @@ impl PreferencesWindow {
         });
         // Preference edits must redraw the main code view as well as this window.
         let after = (
+            *controls.dex_memory,
             *controls.theme,
             *controls.font,
             *controls.font_size,

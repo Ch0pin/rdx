@@ -692,6 +692,7 @@ pub struct App {
     tabs: Vec<Tab>,
     selected: usize,
     revealed_tab: Option<Target>,
+    dex_memory: crate::dex_memory::Preference,
     tabs_auto_hide: bool,
     menu_auto_hide: bool,
     /// Requested Code search pool size; `0` is automatic.
@@ -795,6 +796,7 @@ impl App {
             search.preferences(),
             usages.keep_open,
         );
+        last_preferences.dex_memory = preferences.dex_memory;
         last_preferences.tabs_auto_hide = preferences.tabs_auto_hide;
         last_preferences.menu_auto_hide = preferences.menu_auto_hide;
         last_preferences.search_workers = preferences.search_workers;
@@ -803,6 +805,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         Self {
             source_policies: Default::default(),
+            dex_memory: preferences.dex_memory,
             alternate_fallback: preferences.alternate_fallback,
             render_recovery: Default::default(),
             toolbar_icon: None,
@@ -972,6 +975,7 @@ impl App {
             self.search.preferences(),
             self.usages.keep_open,
         );
+        preferences.dex_memory = self.dex_memory;
         preferences.tabs_auto_hide = self.tabs_auto_hide;
         preferences.menu_auto_hide = self.menu_auto_hide;
         preferences.search_workers = self.search_workers;
@@ -982,6 +986,7 @@ impl App {
         // Commit a drag when released rather than syncing disk for every pixel moved.
         if (preferences.font_size != self.last_preferences.font_size
             || preferences.search_workers != self.last_preferences.search_workers
+            || preferences.dex_memory != self.last_preferences.dex_memory
             || preferences.search.max_results != self.last_preferences.search.max_results)
             && (ctx.input(|input| input.pointer.primary_down())
                 || self.preferences_window.adjusting)
@@ -1427,7 +1432,7 @@ impl App {
         saved_project: Option<LoadedProject>,
     ) {
         self.stop();
-        let limits = rdx::load_limits::LoadLimits::GUI;
+        let limits = self.dex_memory.limits();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(WINDOW_TITLE.into()));
         self.project = None;
         self.archive = None;
@@ -1526,7 +1531,7 @@ impl App {
                 }
                 Ok(snapshot)
             })
-            .map_err(|e: anyhow::Error| format!("{e:#}"));
+            .map_err(|e: anyhow::Error| crate::dex_memory::load_error(&e));
             let _ = tx.send(Event::Opened(generation, result));
             ctx.request_repaint();
         });
@@ -5546,6 +5551,11 @@ impl eframe::App for App {
                 theme: &mut self.theme,
                 font: &mut self.code_font,
                 font_size: &mut self.font_size,
+                dex_memory: &mut self.dex_memory,
+                active_dex_bytes: self
+                    .shared_project
+                    .as_ref()
+                    .map(|p| p.engine().load_limits().retained_bytes()),
                 fallback: &mut self.alternate_fallback,
                 workers: &mut self.search_workers,
                 tabs_auto_hide: &mut self.tabs_auto_hide,
@@ -6717,6 +6727,7 @@ fn snapshot_preferences(
         usages_keep_open,
         tabs_auto_hide: false,
         menu_auto_hide: false,
+        dex_memory: Default::default(),
         search_workers: 0,
         search_keep_open: search.keep_open,
         search,
@@ -6782,7 +6793,7 @@ mod settings_tests {
         assert!(app.project.is_some(), "{:?}", app.diagnostics);
         assert_eq!(
             app.engine.as_ref().unwrap().load_limits(),
-            rdx::load_limits::LoadLimits::Large
+            app.dex_memory.limits()
         );
         assert!(
             app.diagnostics
@@ -6807,18 +6818,18 @@ mod settings_tests {
         let app = open_desktop_fixture(path);
         let count = app.project.as_ref().unwrap().classes.len();
         eprintln!("Loaded {count} classes");
-        assert!((250_001..=600_000).contains(&count));
+        assert!(count > 250_000);
     }
 
     #[test]
     fn desktop_reports_hard_limit_and_ignores_stale_load_errors() {
-        use rdx::load_limits::{LoadLimitExceeded, LoadLimits, LoadResource};
+        use rdx::load_limits::{LoadLimitExceeded, LoadResource};
         let mut app = navigation_test_app();
         let ctx = egui::Context::default();
         let error = LoadLimitExceeded {
             resource: LoadResource::Classes,
-            limit: LoadLimits::GUI.classes() as u64,
-            required_at_least: 600_001,
+            limit: app.dex_memory.limits().classes() as u64,
+            required_at_least: app.dex_memory.limits().classes() as u64 + 1,
         }
         .to_string();
         app.loading_project = true;
@@ -7238,6 +7249,7 @@ mod settings_tests {
             preferences_window: Default::default(),
             about_window: Default::default(),
             settings_store: SettingsStore::new(),
+            dex_memory: Default::default(),
             search_workers: 0,
             last_preferences: Settings::default(),
             tx,

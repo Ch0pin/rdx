@@ -6,16 +6,16 @@ pub enum LoadLimits {
     #[default]
     Standard,
     Large,
+    /// Desktop projects share the large input/resource bounds with a user-selected DEX budget.
+    Desktop {
+        dex_bytes: usize,
+    },
 }
 impl LoadLimits {
-    /// Open desktop projects once with the full bounded profile. These are
-    /// upper bounds, not preallocated buffers.
-    pub const GUI: Self = Self::Large;
-
     pub const fn name(self) -> &'static str {
         match self {
             Self::Standard => "standard",
-            Self::Large => "large",
+            Self::Large | Self::Desktop { .. } => "large",
         }
     }
 
@@ -23,30 +23,32 @@ impl LoadLimits {
         match self {
             Self::Standard => 1024 * 1024 * 1024,
             Self::Large => 2 * 1024 * 1024 * 1024,
+            Self::Desktop { dex_bytes } => dex_bytes,
         }
     }
     pub const fn classes(self) -> usize {
         match self {
             Self::Standard => 250_000,
             Self::Large => 600_000,
+            Self::Desktop { .. } => crate::native_hierarchy::MAX_CLASSES,
         }
     }
     pub const fn resource_index_bytes(self) -> usize {
         match self {
             Self::Standard => 256 * 1024 * 1024,
-            Self::Large => 512 * 1024 * 1024,
+            Self::Large | Self::Desktop { .. } => 512 * 1024 * 1024,
         }
     }
     pub const fn resource_table_bytes(self) -> u64 {
         match self {
             Self::Standard => 64 * 1024 * 1024,
-            Self::Large => 128 * 1024 * 1024,
+            Self::Large | Self::Desktop { .. } => 128 * 1024 * 1024,
         }
     }
     pub const fn total_dex_bytes(self) -> u64 {
         match self {
             Self::Standard => 256 * 1024 * 1024,
-            Self::Large => 512 * 1024 * 1024,
+            Self::Large | Self::Desktop { .. } => 512 * 1024 * 1024,
         }
     }
     pub const fn allowance(self, resource: LoadResource) -> u64 {

@@ -22,7 +22,7 @@ pub(crate) use constructor_recovery::recovered_function_reference;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
-const MAX_CLASSES: usize = 1_000_000;
+pub(crate) const MAX_CLASSES: usize = 1_000_000;
 const MAX_EDGES: usize = 4_000_000;
 const MAX_QUERY_NODES: usize = 131_072;
 const MAX_QUERY_EDGES: usize = 524_288;

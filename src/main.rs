@@ -4,6 +4,7 @@ mod call_graph_window;
 mod cli_export;
 mod code_fonts;
 mod code_view;
+mod dex_memory;
 mod icons;
 mod manifest_links;
 mod manifest_view;

@@ -8,9 +8,13 @@ RDX is alpha software. Unsupported methods remain explicitly labelled DEX disass
 
 While a project opens, a persistent indexing banner shows its filename, current loading stage, and elapsed time. Archive files can be browsed as soon as they are available; class navigation, code search, and analysis wait for the project index. The banner remains visible while navigating or auto-hiding the toolbar and clears when loading completes or fails. Stages are reported directly; no estimated percentage is displayed.
 
-RDX automatically opens desktop projects with limits of 600,000 classes, 2 GiB of retained parsed DEX data and 512 MiB of combined DEX input. Each resource table can be up to 128 MiB, with up to 256 MiB of combined resource-table input and a 512 MiB decoded-resource index. RDX allocates memory as needed. Total process memory can exceed the parser budget.
+### Memory
 
-If an input exceeds a loading limit, RDX reports it in Diagnostics and stops loading. CLI and headless MCP loads keep their standard defaults. Agents connected to a desktop project share its loaded data.
+**View → Preferences → Memory** shows the parsed DEX memory limit per project. **Automatic** uses one eighth of installed RAM rounded down to a preset of 2, 4, 8, 16 or 32 GiB. If RAM detection fails, RDX uses 2 GiB. With 96 GiB of RAM the selector reads **Automatic (8 GiB per project)**. Choose a preset or enter a custom whole number of GiB. Reopen a project to apply changes.
+
+The limit covers retained DEX allocations. RDX allocates memory as needed. Search indexes, resources and other data use additional memory. Desktop loading has no separate 600,000-class cutoff. The native hierarchy supports up to 1,000,000 classes. Combined DEX input is capped at 512 MiB. Resource limits are 128 MiB per table, 256 MiB combined and 512 MiB for the decoded index.
+
+CLI and headless MCP loads keep their standard defaults. Agents connected to a desktop project share its loaded data.
 
 ## Run from source
 

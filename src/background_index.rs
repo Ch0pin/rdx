@@ -2329,6 +2329,76 @@ mod tests {
     }
 
     #[test]
+    fn limited_search_resumes_across_hinted_and_generated_hits_without_ranking_the_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dex = write_synthetic_dex(tmp.path(), 10, 0);
+        let query = CompiledQuery::new(SearchQuery {
+            text: "Worker000[25]|return".into(),
+            regex: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut engine = NativeEngine::start().unwrap();
+        let names = engine.open(&dex).unwrap().classes;
+        let (expected, full) = collect_hits(
+            &mut engine,
+            &mut SearchCache::default(),
+            &names,
+            None,
+            &query,
+            &ScanOptions::default(),
+        );
+        assert_eq!(full.scanned, names.len());
+        assert_eq!(expected.len(), 12);
+        assert!(expected[0].0.ends_with("Worker0002"));
+        assert!(expected[2].0.ends_with("Worker0005"));
+        assert!(expected[4].0.ends_with("Worker0000"));
+
+        for cached in [0, 5, 10] {
+            for limit in [1, 2, 3, 5] {
+                engine.clear_source_caches();
+                for name in &names[..cached] {
+                    engine.decompile_shared(name).unwrap();
+                }
+                let mut cache = SearchCache::default();
+                let mut options = ScanOptions {
+                    limit,
+                    workers: 2,
+                    resume: None,
+                };
+                let mut all = Vec::new();
+                let mut scanned = 0;
+                loop {
+                    let (hits, page) =
+                        collect_hits(&mut engine, &mut cache, &names, None, &query, &options);
+                    assert_eq!(page.error_count, 0);
+                    assert!(hits.len() <= limit);
+                    if cached == names.len() && all.is_empty() && limit == 1 {
+                        // The first page stops inside the first hinted document.
+                        // Two earlier generated-only matches must follow later hints.
+                        let resume = page.resume.as_ref().unwrap();
+                        assert_eq!(resume.skip, 1);
+                        assert_eq!(resume.pending_rank, Some(1..8));
+                    }
+                    scanned += page.scanned;
+                    all.extend(hits);
+                    assert!(all.len() <= expected.len());
+                    if !page.limited {
+                        break;
+                    }
+                    assert!(page.hits > 0);
+                    options.resume = Some(page.resume.unwrap());
+                }
+                assert_eq!(all, expected, "cached={cached} limit={limit}");
+                assert_eq!(scanned, names.len());
+                if cached == names.len() {
+                    assert_eq!(cache.source_fetches, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn review_03_search_ordering_invariant_across_empty_partial_and_full_cache() {
         let tmp = tempfile::tempdir().unwrap();
         let apk = fixture_apk();

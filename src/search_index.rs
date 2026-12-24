@@ -337,27 +337,6 @@ impl SharedIndex {
             .unwrap()
             .rejects(key, text, sensitive, regex, definitions)
     }
-    pub fn rejected_classes(
-        &self,
-        classes: &[&String],
-        text: &str,
-        sensitive: bool,
-        regex: bool,
-    ) -> Vec<bool> {
-        let disk = self.0.disk.lock().unwrap();
-        classes
-            .iter()
-            .map(|name| {
-                disk.rejects(
-                    &SearchTarget::Class((*name).clone()),
-                    text,
-                    sensitive,
-                    regex,
-                    false,
-                )
-            })
-            .collect()
-    }
     pub fn remove(&self, key: &SearchTarget) {
         self.0.disk.lock().unwrap().remove(key);
         self.0.cache_epoch.fetch_add(1, Ordering::AcqRel);

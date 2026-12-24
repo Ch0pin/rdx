@@ -5,81 +5,95 @@ use crate::{
 };
 use regex::Regex;
 use std::{
+    cell::OnceCell,
     collections::HashMap,
+    sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
 };
 
-struct Plan {
-    strings: Vec<bool>,
-    types: Vec<bool>,
-    protos: Vec<bool>,
-    fields: Vec<bool>,
-    methods: Vec<bool>,
+// A cached literal can rule out almost every class. Probe only pool
+// entries referenced by the survivors and remember each answer for this
+// page. The cells contain no source text and are shared by all owners of
+// the same DEX on the coordinator thread.
+struct Plan<'a> {
+    symbols: Arc<DexSymbols>,
+    matcher: &'a Regex,
+    strings: Vec<OnceCell<bool>>,
+    types: Vec<OnceCell<bool>>,
+    protos: Vec<OnceCell<bool>>,
+    fields: Vec<OnceCell<bool>>,
+    methods: Vec<OnceCell<bool>>,
 }
 
-fn yes(values: &[bool], index: usize) -> bool {
-    values.get(index).copied().unwrap_or(false)
+fn probe(slots: &[OnceCell<bool>], index: usize, check: impl FnOnce() -> bool) -> bool {
+    slots
+        .get(index)
+        .is_some_and(|cell| *cell.get_or_init(check))
 }
 
-impl Plan {
-    fn new(symbols: &DexSymbols, matcher: &Regex, cancel: &AtomicBool) -> Option<Self> {
-        let mut strings = Vec::with_capacity(symbols.strings.len());
-        for value in &symbols.strings {
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            strings.push(matcher.is_match(value));
+impl<'a> Plan<'a> {
+    fn new(symbols: &Arc<DexSymbols>, matcher: &'a Regex, cancel: &AtomicBool) -> Option<Self> {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
         }
-        let types: Vec<_> = symbols
-            .types
-            .iter()
-            .map(|s| matcher.is_match(s) || matcher.is_match(&s.replace('/', ".")))
-            .collect();
-        let protos: Vec<_> = symbols
-            .protos
-            .iter()
-            .map(|(ret, args)| matcher.is_match(ret) || args.iter().any(|a| matcher.is_match(a)))
-            .collect();
-        let fields = symbols
-            .fields
-            .iter()
-            .map(|&(owner, ty, name)| {
-                yes(&strings, name as usize)
-                    || yes(&types, owner as usize)
-                    || yes(&types, ty as usize)
-            })
-            .collect();
-        let methods = symbols
-            .methods
-            .iter()
-            .map(|&(owner, proto, name)| {
-                yes(&strings, name as usize)
-                    || yes(&types, owner as usize)
-                    || yes(&protos, proto as usize)
-            })
-            .collect();
-        (!cancel.load(Ordering::Relaxed)).then_some(Self {
-            strings,
-            types,
-            protos,
-            fields,
-            methods,
+        Some(Self {
+            symbols: Arc::clone(symbols),
+            matcher,
+            strings: vec![OnceCell::new(); symbols.strings.len()],
+            types: vec![OnceCell::new(); symbols.types.len()],
+            protos: vec![OnceCell::new(); symbols.protos.len()],
+            fields: vec![OnceCell::new(); symbols.fields.len()],
+            methods: vec![OnceCell::new(); symbols.methods.len()],
+        })
+    }
+
+    fn string(&self, i: usize) -> bool {
+        probe(&self.strings, i, || {
+            self.matcher.is_match(&self.symbols.strings[i])
+        })
+    }
+
+    fn ty(&self, i: usize) -> bool {
+        probe(&self.types, i, || {
+            let name = &self.symbols.types[i];
+            self.matcher.is_match(name) || self.matcher.is_match(&name.replace('/', "."))
+        })
+    }
+
+    fn proto(&self, i: usize) -> bool {
+        probe(&self.protos, i, || {
+            let (ret, args) = &self.symbols.protos[i];
+            self.matcher.is_match(ret) || args.iter().any(|arg| self.matcher.is_match(arg))
+        })
+    }
+
+    fn field(&self, i: usize) -> bool {
+        probe(&self.fields, i, || {
+            let (owner, ty, name) = self.symbols.fields[i];
+            self.string(name as usize) || self.ty(owner as usize) || self.ty(ty as usize)
+        })
+    }
+
+    fn method(&self, i: usize) -> bool {
+        probe(&self.methods, i, || {
+            let (owner, proto, name) = self.symbols.methods[i];
+            self.string(name as usize) || self.ty(owner as usize) || self.proto(proto as usize)
         })
     }
 
     fn value(&self, value: &DexValue) -> bool {
         match value {
-            DexValue::String(i) => yes(&self.strings, *i as usize),
-            DexValue::Type(i) => yes(&self.types, *i as usize),
-            DexValue::Field(i) | DexValue::Enum(i) => yes(&self.fields, *i as usize),
-            DexValue::Method(i) => yes(&self.methods, *i as usize),
-            DexValue::MethodType(i) => yes(&self.protos, *i as usize),
+            DexValue::String(i) => self.string(*i as usize),
+            DexValue::Type(i) => self.ty(*i as usize),
+            DexValue::Field(i) | DexValue::Enum(i) => self.field(*i as usize),
+            DexValue::Method(i) => self.method(*i as usize),
+            DexValue::MethodType(i) => self.proto(*i as usize),
             DexValue::Array(values) => values.iter().any(|v| self.value(v)),
             DexValue::Annotation { type_idx, elements } => {
-                yes(&self.types, *type_idx as usize)
+                self.ty(*type_idx as usize)
                     || elements
                         .iter()
-                        .any(|(name, v)| yes(&self.strings, *name as usize) || self.value(v))
+                        .any(|(name, v)| self.string(*name as usize) || self.value(v))
             }
             _ => false,
         }
@@ -87,14 +101,15 @@ impl Plan {
 
     fn annotations(&self, set: &DexAnnotationSet) -> bool {
         set.iter().any(|a| {
-            yes(&self.types, a.type_idx as usize)
+            self.ty(a.type_idx as usize)
                 || a.elements
                     .iter()
-                    .any(|(n, v)| yes(&self.strings, *n as usize) || self.value(v))
+                    .any(|(n, v)| self.string(*n as usize) || self.value(v))
         })
     }
 
-    fn class_matches(&self, class: &DexClass, matcher: &Regex, cancel: &AtomicBool) -> bool {
+    fn class_matches(&self, class: &DexClass, cancel: &AtomicBool) -> bool {
+        let matcher = self.matcher;
         let text = |s: &str| matcher.is_match(s) || matcher.is_match(&s.replace('/', "."));
         if text(&class.descriptor)
             || class.superclass.as_ref().is_some_and(|s| text(s))
@@ -150,20 +165,20 @@ impl Plan {
                     let op = words[pc] as u8;
                     let index = words.get(pc + 1).copied().map(usize::from);
                     let matched = match (op, index) {
-                        (0x1a, Some(i)) => yes(&self.strings, i),
+                        (0x1a, Some(i)) => self.string(i),
                         (0x1b, Some(lo)) => words
                             .get(pc + 2)
-                            .is_some_and(|hi| yes(&self.strings, lo | (usize::from(*hi) << 16))),
-                        (0x1c | 0x1f | 0x20 | 0x22..=0x25, Some(i)) => yes(&self.types, i),
-                        (0x52..=0x6d, Some(i)) => yes(&self.fields, i),
+                            .is_some_and(|hi| self.string(lo | (usize::from(*hi) << 16))),
+                        (0x1c | 0x1f | 0x20 | 0x22..=0x25, Some(i)) => self.ty(i),
+                        (0x52..=0x6d, Some(i)) => self.field(i),
                         (0x6e..=0x72 | 0x74..=0x78 | 0xfa | 0xfb, Some(i)) => {
-                            yes(&self.methods, i)
+                            self.method(i)
                                 || (matches!(op, 0xfa | 0xfb)
                                     && words
                                         .get(pc + 3)
-                                        .is_some_and(|p| yes(&self.protos, usize::from(*p))))
+                                        .is_some_and(|p| self.proto(usize::from(*p))))
                         }
-                        (0xff, Some(i)) => yes(&self.protos, i),
+                        (0xff, Some(i)) => self.proto(i),
                         _ => false,
                     };
                     if matched {
@@ -183,6 +198,36 @@ fn stable_prioritize<T>(classes: &mut Vec<T>, hints: Vec<bool>) {
     classes.extend(ranked.into_iter().map(|(class, _)| class));
 }
 
+/// A query builds a DEX plan only when it encounters a possible hit
+/// in that DEX. Plans never outlive the search page.
+#[derive(Default)]
+pub(super) struct Hints<'a>(HashMap<usize, Plan<'a>>);
+
+impl<'a> Hints<'a> {
+    pub(super) fn matches(
+        &mut self,
+        engine: &NativeEngine,
+        name: &str,
+        matcher: &'a Regex,
+        cancel: &AtomicBool,
+    ) -> bool {
+        let Some(class) = engine.dex_class(name) else {
+            return false;
+        };
+        let key = std::sync::Arc::as_ptr(&class.symbols) as usize;
+        let plan = match self.0.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let Some(plan) = Plan::new(&class.symbols, matcher, cancel) else {
+                    return false;
+                };
+                e.insert(plan)
+            }
+        };
+        plan.class_matches(class, cancel)
+    }
+}
+
 pub(super) fn prioritize(
     engine: &mut NativeEngine,
     cache: &mut super::SearchCache,
@@ -192,13 +237,7 @@ pub(super) fn prioritize(
     interactive: &mut impl FnMut(&mut NativeEngine, &mut super::SearchCache),
 ) {
     let matcher = &query.matcher;
-    let rejected = cache.disk.rejected_classes(
-        classes,
-        &query.query.text,
-        query.query.case_sensitive,
-        query.query.regex,
-    );
-    let mut plans = HashMap::new();
+    let mut plans = Hints::default();
     let mut hints = Vec::with_capacity(classes.len());
     for (index, name) in classes.iter().enumerate() {
         if index % 128 == 0 {
@@ -207,25 +246,15 @@ pub(super) fn prioritize(
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        // Cache-rejected classes are guaranteed to produce zero hits, so skipping
-        // DEX hint evaluation on them preserves fast fully-cached searches while
-        // keeping the exact same relative order for every matching class.
-        if rejected[index] {
-            hints.push(false);
-            continue;
-        }
-        let Some(class) = engine.dex_class(name) else {
-            hints.push(false);
-            continue;
-        };
-        let key = std::sync::Arc::as_ptr(&class.symbols) as usize;
-        if let std::collections::hash_map::Entry::Vacant(entry) = plans.entry(key) {
-            let Some(plan) = Plan::new(&class.symbols, matcher, cancel) else {
-                return;
-            };
-            entry.insert(plan);
-        }
-        hints.push(plans[&key].class_matches(class, matcher, cancel));
+        let q = &query.query;
+        let rejected = cache.disk.rejects(
+            &super::SearchTarget::Class((*name).clone()),
+            &q.text,
+            q.case_sensitive,
+            q.regex,
+            true,
+        );
+        hints.push(!rejected && plans.matches(engine, name, matcher, cancel));
     }
     if !cancel.load(Ordering::Relaxed) {
         stable_prioritize(classes, hints);
@@ -236,7 +265,6 @@ pub(super) fn prioritize(
 mod tests {
     use super::*;
     use crate::native_dex::{DexCode, DexMethod};
-    use std::sync::Arc;
 
     fn fixture(instructions: Vec<u16>) -> DexClass {
         DexClass {
@@ -296,11 +324,11 @@ mod tests {
             let class = fixture(instructions);
             let matcher = Regex::new(query).unwrap();
             let plan = Plan::new(&class.symbols, &matcher, &cancel).unwrap();
-            assert!(plan.class_matches(&class, &matcher, &cancel), "{query}");
+            assert!(plan.class_matches(&class, &cancel), "{query}");
             assert!(
                 !Plan::new(&class.symbols, &absent, &cancel)
                     .unwrap()
-                    .class_matches(&class, &absent, &cancel)
+                    .class_matches(&class, &cancel)
             );
         }
     }
@@ -319,7 +347,7 @@ mod tests {
             .map(|class| {
                 Plan::new(&class.symbols, &matcher, &cancel)
                     .unwrap()
-                    .class_matches(class, &matcher, &cancel)
+                    .class_matches(class, &cancel)
             })
             .collect();
         stable_prioritize(&mut classes, hints);
@@ -340,10 +368,10 @@ mod tests {
 
     #[test]
     fn plans_are_query_local_and_use_unicode_regex_casefold() {
-        let symbols = DexSymbols {
+        let symbols = Arc::new(DexSymbols {
             strings: vec!["parseUri".into(), "Kelvin".into(), "ſearch".into()],
             ..Default::default()
-        };
+        });
         let cancel = AtomicBool::new(false);
         for (query, expected) in [
             ("(?i)parseuri", vec![true, false, false]),
@@ -351,12 +379,16 @@ mod tests {
             ("(?i)search", vec![false, false, true]),
             ("absent", vec![false; 3]),
         ] {
+            let matcher = Regex::new(query).unwrap();
+            let plan = Plan::new(&symbols, &matcher, &cancel).unwrap();
+            assert!(plan.strings.iter().all(|cell| cell.get().is_none()));
             assert_eq!(
-                Plan::new(&symbols, &Regex::new(query).unwrap(), &cancel)
-                    .unwrap()
-                    .strings,
+                (0..symbols.strings.len())
+                    .map(|i| plan.string(i))
+                    .collect::<Vec<_>>(),
                 expected
             );
+            assert!(!plan.string(usize::MAX));
         }
         cancel.store(true, Ordering::Relaxed);
         assert!(Plan::new(&symbols, &Regex::new("parseUri").unwrap(), &cancel).is_none());

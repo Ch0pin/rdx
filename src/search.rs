@@ -292,9 +292,12 @@ pub struct SearchSummary {
 /// there instead of starting over.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchResume {
-    /// Classes still to scan, in scan order. The first may already have
-    /// reported some of its matches.
+    /// Remaining classes: fixed prefix, unranked range, then deferred sources.
+    /// The first class may already have reported some of its matches.
     pub classes: Vec<String>,
+    /// Only this range still needs DEX hints. Preserve the prefix (including
+    /// any partially reported class) and never re-rank the deferred tail.
+    pub pending_rank: Option<std::ops::Range<usize>>,
     /// Matches of the first remaining document that were already reported.
     pub skip: usize,
     /// Archive entry position where the resource pass continues, when
@@ -339,6 +342,7 @@ pub(crate) fn source_page(
         resolve_workers(0).min(4),
         limit,
         0,
+        None,
         Some(streaming::PageControl {
             source_from,
             deadline,
@@ -1353,12 +1357,10 @@ pub fn run_search_interactive(
             ..Default::default()
         };
     }
-    // DEX hints change order, never coverage. Generated Java can contain text
-    // absent from the DEX pools, so every remaining class stays in the scan.
-    // Always apply the same prioritization regardless of cache state (skipping
-    // only cache-rejected non-matching classes inside `prioritize`) so search
-    // result ordering and pagination stay identical whether 0%, 50% or 100% cached.
-    if resume.is_none() && !cache.legacy && q.code {
+    // Stream pure code queries in priority order. Mixed symbol queries
+    // use the separate definition path below and need its order up front.
+    let stream = !cache.legacy && !q.classes && !q.methods && !q.fields;
+    if resume.is_none() && !cache.legacy && q.code && !stream {
         candidates::prioritize(
             engine,
             cache,
@@ -1372,7 +1374,7 @@ pub fn run_search_interactive(
         }
     }
     let mut class_summary = None;
-    if !cache.legacy && !q.classes && !q.methods && !q.fields {
+    if stream {
         let mut result = streaming::run(
             engine,
             cache,
@@ -1398,7 +1400,7 @@ pub fn run_search_interactive(
             &mut interactive,
             options.workers,
             limit,
-            skip,
+            resume,
         );
         if !selected.is_empty() {
             skip = 0;
@@ -1415,6 +1417,7 @@ pub fn run_search_interactive(
             result.total += resource_count;
             result.limited = true;
             result.resume = Some(SearchResume {
+                pending_rank: None,
                 classes: Vec::new(),
                 skip: 0,
                 resources_from,
@@ -1700,6 +1703,7 @@ pub fn run_search_interactive(
         summary.limited = true;
         summary.resume = Some(if index < selected.len() {
             SearchResume {
+                pending_rank: None,
                 classes: selected[index..]
                     .iter()
                     .map(|name| (*name).clone())
@@ -1709,6 +1713,7 @@ pub fn run_search_interactive(
             }
         } else {
             SearchResume {
+                pending_rank: None,
                 classes: Vec::new(),
                 skip: reported,
                 resources_from: resources_from.map(|from| from + index - selected.len()),

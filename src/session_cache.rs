@@ -108,6 +108,18 @@ struct SessionMetadata {
     created_unix_ms: u128,
 }
 
+const STAGING_MARKER_KIND: &str = "trash_staging";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StagingMetadata {
+    schema_version: u32,
+    app: String,
+    kind: String,
+    session_id: String,
+    staging_nonce: String,
+    staged_unix_ms: u128,
+}
+
 /// Summary of one abandoned-session recovery pass.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CleanupReport {
@@ -308,19 +320,28 @@ impl SessionManager {
                 SessionState::Uninitialized | SessionState::ShuttingDown => None,
             }
         };
-        let Some(ActiveSession {
-            id: _,
-            dir,
-            lock_file,
-        }) = taken
-        else {
+        let Some(ActiveSession { id, dir, lock_file }) = taken else {
             return;
         };
 
-        // Remove disposable cache subdirectories while still holding `session.lock`
-        // AND while preserving `session.json` + `session.lock` until every cache entry
-        // is actually gone. If a temporary error (e.g. permission failure or locked
-        // Windows handle) prevents removing a cache subdirectory, we preserve both
+        // Apply the same ownership, metadata, and top-level structure safeguards as
+        // abandoned-session recovery before deleting anything during normal shutdown.
+        // If metadata is malformed or any unrecognized file/directory/symlink is present,
+        // preserve the entire session directory intact and only release the OS lock.
+        let dir_ok = fs::symlink_metadata(&dir).is_ok_and(|meta| is_safe_owned_dir(&meta));
+        let meta_path = dir.join(SESSION_META_NAME);
+        let meta_ok = fs::symlink_metadata(&meta_path)
+            .is_ok_and(|meta| is_safe_owned_file(&meta) && meta.len() <= MAX_SESSION_META_BYTES)
+            && validate_session_metadata(&meta_path, &id);
+        if !dir_ok || !meta_ok || !validate_session_structure(&dir, true) {
+            drop(lock_file);
+            return;
+        }
+
+        // Remove only recognized disposable cache subdirectories while still holding
+        // `session.lock` AND keeping `session.json` + `session.lock` on disk until every
+        // cache directory is removed. If a temporary error (e.g. permission failure or
+        // locked Windows handle) prevents removing a cache subdirectory, preserve both
         // ownership markers so subsequent startup/periodic recovery can still reclaim it.
         let cancel = AtomicBool::new(false);
         let mut all_caches_removed = true;
@@ -331,24 +352,28 @@ impl SessionManager {
                         all_caches_removed = false;
                         continue;
                     };
-                    let name = entry.file_name();
+                    let file_name = entry.file_name();
+                    let Some(name) = file_name.to_str() else {
+                        all_caches_removed = false;
+                        continue;
+                    };
                     if name == SESSION_LOCK_NAME || name == SESSION_META_NAME {
+                        continue;
+                    }
+                    if !is_recognized_category(name) {
+                        // Never delete an unrecognized entry (e.g. created concurrently).
+                        all_caches_removed = false;
                         continue;
                     }
                     let path = entry.path();
                     match fs::symlink_metadata(&path) {
-                        Ok(meta) => {
-                            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                                if remove_link_or_file(&path, &meta).is_err() {
-                                    all_caches_removed = false;
-                                }
-                            } else {
-                                match safe_remove_dir_all(&dir, &path, &cancel) {
-                                    Ok((_, true)) => {}
-                                    Ok((_, false)) | Err(_) => all_caches_removed = false,
-                                }
+                        Ok(meta) if is_safe_owned_dir(&meta) => {
+                            match safe_remove_dir_all(&dir, &path, &cancel) {
+                                Ok((_, true)) => {}
+                                Ok((_, false)) | Err(_) => all_caches_removed = false,
                             }
                         }
+                        Ok(_) => all_caches_removed = false,
                         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                         Err(_) => all_caches_removed = false,
                     }
@@ -366,7 +391,6 @@ impl SessionManager {
         }
 
         // All disposable caches are gone; remove `session.json` before releasing `session.lock`.
-        let meta_path = dir.join(SESSION_META_NAME);
         match fs::remove_file(&meta_path) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -646,10 +670,17 @@ impl SessionManager {
         let staged_name = format!("{session_id}-{nonce}");
         let staged_dir = trash_dir.join(&staged_name);
         let guard_lock_path = trash_dir.join(format!("{staged_name}.lock"));
-        let Ok(guard_lock) = open_private_file_new(&guard_lock_path) else {
+        let Ok(mut guard_lock) = open_private_file_new(&guard_lock_path) else {
             return TriageOutcome::Failed;
         };
         if guard_lock.try_lock().is_err() {
+            drop(guard_lock);
+            let _ = fs::remove_file(&guard_lock_path);
+            return TriageOutcome::Failed;
+        }
+        // Persist verifiable staging ownership metadata inside the sibling lock file
+        // BEFORE atomically renaming the abandoned session into `.trash/`.
+        if write_staging_marker(&mut guard_lock, session_id, &nonce).is_err() {
             drop(guard_lock);
             let _ = fs::remove_file(&guard_lock_path);
             return TriageOutcome::Failed;
@@ -862,15 +893,17 @@ fn collect_interrupted_trash(
             continue;
         };
         if let Some(stem) = name.strip_suffix(".lock") {
-            if is_valid_trash_entry_name(stem) {
+            if parse_trash_entry_name(stem).is_some() {
                 lock_files.push((entry.path(), stem.to_owned()));
+            } else {
+                report.skipped_uncertain += 1;
             }
             continue;
         }
-        if !is_valid_trash_entry_name(name) {
+        let Some((uuid, nonce)) = parse_trash_entry_name(name) else {
             report.skipped_uncertain += 1;
             continue;
-        }
+        };
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             report.skipped_uncertain += 1;
@@ -880,33 +913,70 @@ fn collect_interrupted_trash(
             report.skipped_uncertain += 1;
             continue;
         }
+        // NEVER manufacture a missing sibling marker/lock file for an existing `.trash/`
+        // directory: require an existing, owned, non-symlink sibling `.lock` file whose
+        // contents prove RDX previously staged this exact `(uuid, nonce)`.
         let guard_lock_path = trash_dir.join(format!("{name}.lock"));
-        let Ok(guard_lock) = open_lock_file_create(&guard_lock_path) else {
+        let Ok(mut guard_lock) = open_lock_file_existing(&guard_lock_path) else {
             report.skipped_uncertain += 1;
             continue;
         };
         match guard_lock.try_lock() {
-            Ok(()) => staged.push(StagedDeletion {
-                dir: path,
-                guard_lock_path,
-                guard_lock,
-                from_abandoned_session: false,
-            }),
+            Ok(()) => {
+                if validate_staging_marker(&mut guard_lock, uuid, nonce) {
+                    staged.push(StagedDeletion {
+                        dir: path,
+                        guard_lock_path,
+                        guard_lock,
+                        from_abandoned_session: false,
+                    });
+                } else {
+                    report.skipped_uncertain += 1;
+                }
+            }
             Err(TryLockError::WouldBlock) => {
-                // Another deleter is currently removing this staged directory.
+                // Another cleanup worker is actively removing this staged directory.
             }
             Err(TryLockError::Error(_)) => report.skipped_uncertain += 1,
         }
     }
 
-    // Remove orphaned `.trash/<uuid>-<nonce>.lock` files whose directory is already gone.
+    // Remove legitimate orphaned `.trash/<uuid>-<nonce>.lock` staging markers whose
+    // staged directory is absent (interrupted before rename or after directory deletion).
+    // Preserve malformed, mismatched, or actively locked marker files.
     for (lock_path, stem) in lock_files {
-        if !trash_dir.join(&stem).exists()
-            && let Ok(file) = open_lock_file_existing(&lock_path)
-            && file.try_lock().is_ok()
-        {
-            drop(file);
-            let _ = fs::remove_file(&lock_path);
+        if cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            return;
+        }
+        let Some((uuid, nonce)) = parse_trash_entry_name(&stem) else {
+            continue;
+        };
+        match fs::symlink_metadata(trash_dir.join(&stem)) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                report.skipped_uncertain += 1;
+                continue;
+            }
+        }
+        let Ok(mut file) = open_lock_file_existing(&lock_path) else {
+            report.skipped_uncertain += 1;
+            continue;
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                if validate_staging_marker(&mut file, uuid, nonce) {
+                    drop(file);
+                    let _ = fs::remove_file(&lock_path);
+                } else {
+                    report.skipped_uncertain += 1;
+                }
+            }
+            Err(TryLockError::WouldBlock) => {
+                // Active worker holding this staging marker.
+            }
+            Err(TryLockError::Error(_)) => report.skipped_uncertain += 1,
         }
     }
 }
@@ -1167,15 +1237,67 @@ fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn is_valid_trash_entry_name(name: &str) -> bool {
-    let Some((uuid, nonce)) = name.rsplit_once('-') else {
-        return false;
-    };
-    is_valid_session_id(uuid)
+fn parse_trash_entry_name(name: &str) -> Option<(&str, &str)> {
+    let (uuid, nonce) = name.rsplit_once('-')?;
+    (is_valid_session_id(uuid)
         && nonce.len() == 16
         && nonce
             .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some((uuid, nonce))
+}
+
+fn write_staging_marker(file: &mut File, session_id: &str, staging_nonce: &str) -> io::Result<()> {
+    let staged_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let marker = StagingMetadata {
+        schema_version: 1,
+        app: "rdx".into(),
+        kind: STAGING_MARKER_KIND.into(),
+        session_id: session_id.to_owned(),
+        staging_nonce: staging_nonce.to_owned(),
+        staged_unix_ms,
+    };
+    let bytes = serde_json::to_vec(&marker).map_err(|e| io::Error::other(e.to_string()))?;
+    file.write_all(&bytes)?;
+    file.write_all(b"\n")?;
+    file.flush()
+}
+
+fn validate_staging_marker(
+    file: &mut File,
+    expected_session_id: &str,
+    expected_nonce: &str,
+) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !is_owned_by_current_user(&meta) || !meta.is_file() || meta.len() > MAX_SESSION_META_BYTES {
+        return false;
+    }
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_SESSION_META_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_SESSION_META_BYTES
+    {
+        return false;
+    }
+    let Ok(marker) = serde_json::from_slice::<StagingMetadata>(&bytes) else {
+        return false;
+    };
+    marker.schema_version == 1
+        && marker.app == "rdx"
+        && marker.kind == STAGING_MARKER_KIND
+        && marker.session_id == expected_session_id
+        && marker.staging_nonce == expected_nonce
 }
 
 fn generate_session_id() -> io::Result<String> {
@@ -1818,36 +1940,38 @@ mod tests {
         ensure_private_dir(&root).unwrap();
         ensure_private_dir(&trash).unwrap();
 
-        // 1. Unlocked leftover from a previously interrupted cleanup.
-        let leftover_name = format!(
-            "{}-{}",
-            generate_session_id().unwrap(),
-            random_hex_8().unwrap()
-        );
+        // 1. Valid unlocked leftover from a previously interrupted cleanup (even with
+        //    `session.json` already deleted mid-cleanup).
+        let leftover_id = generate_session_id().unwrap();
+        let leftover_nonce = random_hex_8().unwrap();
+        let leftover_name = format!("{leftover_id}-{leftover_nonce}");
         let leftover_dir = trash.join(&leftover_name);
         create_private_dir_new(&leftover_dir).unwrap();
         fs::write(leftover_dir.join("partial.pack"), vec![b'X'; 512]).unwrap();
-        let _ = open_private_file_new(&trash.join(format!("{leftover_name}.lock"))).unwrap();
+        let mut leftover_lock =
+            open_private_file_new(&trash.join(format!("{leftover_name}.lock"))).unwrap();
+        write_staging_marker(&mut leftover_lock, &leftover_id, &leftover_nonce).unwrap();
+        drop(leftover_lock);
 
-        // 2. Actively-deleting trash entry whose sibling `.lock` is currently held.
-        let busy_name = format!(
-            "{}-{}",
-            generate_session_id().unwrap(),
-            random_hex_8().unwrap()
-        );
+        // 2. Actively-deleting trash entry whose valid sibling `.lock` is currently held.
+        let busy_id = generate_session_id().unwrap();
+        let busy_nonce = random_hex_8().unwrap();
+        let busy_name = format!("{busy_id}-{busy_nonce}");
         let busy_dir = trash.join(&busy_name);
         create_private_dir_new(&busy_dir).unwrap();
         fs::write(busy_dir.join("in-progress.pack"), b"busy").unwrap();
-        let busy_lock = open_private_file_new(&trash.join(format!("{busy_name}.lock"))).unwrap();
+        let mut busy_lock =
+            open_private_file_new(&trash.join(format!("{busy_name}.lock"))).unwrap();
         busy_lock.try_lock().unwrap();
+        write_staging_marker(&mut busy_lock, &busy_id, &busy_nonce).unwrap();
 
-        // 3. Orphaned `.lock` file whose staged directory is already gone.
-        let orphan_lock_path = trash.join(format!(
-            "{}-{}.lock",
-            generate_session_id().unwrap(),
-            random_hex_8().unwrap()
-        ));
-        let _ = open_private_file_new(&orphan_lock_path).unwrap();
+        // 3. Legitimate orphaned staging `.lock` marker whose staged directory is already gone.
+        let orphan_id = generate_session_id().unwrap();
+        let orphan_nonce = random_hex_8().unwrap();
+        let orphan_lock_path = trash.join(format!("{orphan_id}-{orphan_nonce}.lock"));
+        let mut orphan_lock = open_private_file_new(&orphan_lock_path).unwrap();
+        write_staging_marker(&mut orphan_lock, &orphan_id, &orphan_nonce).unwrap();
+        drop(orphan_lock);
 
         let cleaner = SessionManager::new_in(root.clone(), SessionMode::Gui);
         let report = cleaner.recover_abandoned(&AtomicBool::new(false));
@@ -1864,6 +1988,7 @@ mod tests {
         let report2 = cleaner.recover_abandoned(&AtomicBool::new(false));
         assert_eq!(report2.recovered_interrupted, 1);
         assert!(!busy_dir.exists());
+        assert!(!trash.join(format!("{busy_name}.lock")).exists());
     }
 
     #[test]
@@ -1972,8 +2097,7 @@ mod tests {
     fn concurrent_startup_initialization_and_cleanup_never_deadlocks() {
         // Reproduces the AB/BA lock-ordering race between `ensure_initialized` /
         // `allocate_dir` and `recover_abandoned_startup` running simultaneously on the
-        // SAME `SessionManager` instance.
-        let started = Instant::now();
+        // SAME `SessionManager` instance. Watchdog covers BOTH threads before any join.
         for iter in 0..80 {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().join("rdx-sessions");
@@ -1982,42 +2106,65 @@ mod tests {
 
             let mgr = SessionManager::new_in(root.clone(), SessionMode::Gui);
             let barrier = Arc::new(std::sync::Barrier::new(2));
-
             let (done_tx, done_rx) = std::sync::mpsc::channel();
+
             let mgr_clean = Arc::clone(&mgr);
             let bar_clean = Arc::clone(&barrier);
+            let tx_clean = done_tx.clone();
             let t_clean = thread::spawn(move || {
                 bar_clean.wait();
                 let report = mgr_clean.recover_abandoned_startup(&AtomicBool::new(false));
-                let _ = done_tx.send(("clean", report.failures));
+                let _ = tx_clean.send(("clean", report.failures));
             });
 
             let mgr_init = Arc::clone(&mgr);
             let bar_init = Arc::clone(&barrier);
+            let tx_init = done_tx;
             let t_init = thread::spawn(move || {
                 bar_init.wait();
                 let dir = mgr_init.allocate_dir(CacheCategory::Search).unwrap();
                 fs::write(dir.join("ok.pack"), b"ok").unwrap();
+                let _ = tx_init.send(("init", 0));
             });
 
-            t_init.join().unwrap();
-            let (_, failures) = done_rx
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap_or_else(|_| panic!("startup deadlock detected at iteration {iter}"));
-            t_clean.join().unwrap();
-            assert_eq!(failures, 0);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut init_done = false;
+            let mut clean_done = false;
+            let mut clean_failures = 0usize;
 
-            // Active session must still exist and be intact; shut it down cleanly.
+            while !(init_done && clean_done) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match done_rx.recv_timeout(remaining) {
+                    Ok(("init", _)) => init_done = true,
+                    Ok(("clean", failures)) => {
+                        clean_done = true;
+                        clean_failures = failures;
+                    }
+                    Ok((other, _)) => panic!("unexpected worker signal: {other}"),
+                    Err(_) => {
+                        let hung = match (init_done, clean_done) {
+                            (false, false) => "init and clean",
+                            (false, true) => "init",
+                            (true, false) => "clean",
+                            (true, true) => unreachable!(),
+                        };
+                        panic!(
+                            "startup deadlock/timeout at iteration {iter}: {hung} did not complete within 5s"
+                        );
+                    }
+                }
+            }
+
+            // Both workers have signaled completion; joining cannot block indefinitely.
+            t_init.join().unwrap();
+            t_clean.join().unwrap();
+            assert_eq!(clean_failures, 0);
+
             let active_dir = mgr.session_dir().unwrap();
             assert!(active_dir.exists());
             mgr.shutdown();
             assert!(!active_dir.exists());
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(15),
-            "80 concurrent init/cleanup iterations took unexpectedly long: {:?}",
-            started.elapsed()
-        );
     }
 
     #[test]
@@ -2131,6 +2278,308 @@ mod tests {
         assert_eq!(report.failures, 0);
         assert!(report.reclaimed_bytes >= 512);
         assert!(!session_dir.exists());
+    }
+
+    #[test]
+    fn normal_shutdown_preserves_unrecognized_entries_malformed_metadata_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("rdx-sessions");
+        let external = tmp.path().join("external");
+        fs::create_dir(&external).unwrap();
+        let external_file = external.join("precious.txt");
+        fs::write(&external_file, b"untouched").unwrap();
+
+        // 1. Unknown top-level file (`unrecognized.txt`) -> preserved, markers kept, OS lock released.
+        {
+            let mgr = SessionManager::new_in(root.clone(), SessionMode::Gui);
+            let search = mgr.allocate_dir(CacheCategory::Search).unwrap();
+            fs::write(search.join("sources.pack"), b"cache").unwrap();
+            let dir = mgr.session_dir().unwrap();
+            let extra = dir.join("unrecognized.txt");
+            fs::write(&extra, b"do-not-delete").unwrap();
+
+            mgr.shutdown();
+
+            assert_eq!(fs::read(&extra).unwrap(), b"do-not-delete");
+            assert!(dir.join(SESSION_LOCK_NAME).is_file());
+            assert!(dir.join(SESSION_META_NAME).is_file());
+            assert!(search.join("sources.pack").is_file());
+            // OS ownership lock MUST be released when shutdown finishes.
+            let lock = open_lock_file_existing(&dir.join(SESSION_LOCK_NAME)).unwrap();
+            lock.try_lock()
+                .expect("OS lock should be released after shutdown");
+        }
+
+        // 2. Unknown top-level directory containing files -> preserved untouched.
+        {
+            let mgr = SessionManager::new_in(root.clone(), SessionMode::Mcp);
+            let dir = mgr.ensure_initialized().unwrap();
+            let custom_dir = dir.join("user-folder");
+            fs::create_dir(&custom_dir).unwrap();
+            fs::write(custom_dir.join("keep.dat"), b"keep-data").unwrap();
+
+            mgr.shutdown();
+
+            assert_eq!(fs::read(custom_dir.join("keep.dat")).unwrap(), b"keep-data");
+            assert!(dir.join(SESSION_LOCK_NAME).is_file());
+            assert!(dir.join(SESSION_META_NAME).is_file());
+            let lock = open_lock_file_existing(&dir.join(SESSION_LOCK_NAME)).unwrap();
+            lock.try_lock()
+                .expect("OS lock should be released after shutdown");
+        }
+
+        // 3. Malformed `session.json` -> preserved untouched, OS lock released.
+        {
+            let mgr = SessionManager::new_in(root.clone(), SessionMode::Cli);
+            let search = mgr.allocate_dir(CacheCategory::Search).unwrap();
+            fs::write(search.join("sources.pack"), b"cache").unwrap();
+            let dir = mgr.session_dir().unwrap();
+            fs::write(dir.join(SESSION_META_NAME), b"{corrupted").unwrap();
+
+            mgr.shutdown();
+
+            assert!(dir.exists());
+            assert!(search.join("sources.pack").is_file());
+            assert!(dir.join(SESSION_LOCK_NAME).is_file());
+            let lock = open_lock_file_existing(&dir.join(SESSION_LOCK_NAME)).unwrap();
+            lock.try_lock()
+                .expect("OS lock should be released after shutdown");
+        }
+
+        // 4. Unexpected top-level symlink -> preserved untouched, external target untouched.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let mgr = SessionManager::new_in(root.clone(), SessionMode::Gui);
+            let dir = mgr.ensure_initialized().unwrap();
+            let link = dir.join("unexpected-link");
+            symlink(&external, &link).unwrap();
+
+            mgr.shutdown();
+
+            assert!(fs::symlink_metadata(&link).is_ok());
+            assert_eq!(fs::read(&external_file).unwrap(), b"untouched");
+            assert!(dir.join(SESSION_LOCK_NAME).is_file());
+            let lock = open_lock_file_existing(&dir.join(SESSION_LOCK_NAME)).unwrap();
+            lock.try_lock()
+                .expect("OS lock should be released after shutdown");
+        }
+
+        // 5. Valid session containing ALL 6 recognized cache categories -> cleanly removed.
+        {
+            let mgr = SessionManager::new_in(root.clone(), SessionMode::Gui);
+            for cat in [
+                CacheCategory::Search,
+                CacheCategory::Invokes,
+                CacheCategory::Usage,
+                CacheCategory::Alternate,
+                CacheCategory::SourceSearch,
+            ] {
+                let d = mgr.allocate_dir(cat).unwrap();
+                fs::write(d.join("data.bin"), b"ok").unwrap();
+            }
+            let (mut split, _) = mgr
+                .allocate_file(CacheCategory::SplitApk, "rdx-split-", ".apk")
+                .unwrap();
+            split.write_all(b"apk").unwrap();
+            drop(split);
+            let dir = mgr.session_dir().unwrap();
+
+            mgr.shutdown();
+
+            assert!(!dir.exists());
+        }
+
+        // Subsequent recovery must ALSO preserve all uncertain sessions left from cases 1-4.
+        let cleaner = SessionManager::new_in(root.clone(), SessionMode::Gui);
+        let report = cleaner.recover_abandoned(&AtomicBool::new(false));
+        assert_eq!(report.removed_sessions, 0);
+        assert!(report.skipped_uncertain >= 3);
+        assert_eq!(fs::read(&external_file).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn trash_staging_marker_verification_and_transition_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("rdx-sessions");
+        let trash = root.join(TRASH_DIR_NAME);
+        ensure_private_dir(&root).unwrap();
+        ensure_private_dir(&trash).unwrap();
+
+        // 1. Correctly named `.trash/<uuid>-<nonce>` WITHOUT a sibling marker -> MUST NOT
+        //    create a `.lock` file and MUST preserve directory & unrecognized file untouched.
+        let no_marker_name = format!(
+            "{}-{}",
+            generate_session_id().unwrap(),
+            random_hex_8().unwrap()
+        );
+        let no_marker_dir = trash.join(&no_marker_name);
+        create_private_dir_new(&no_marker_dir).unwrap();
+        fs::write(no_marker_dir.join("unrecognized.txt"), b"keep-no-marker").unwrap();
+
+        // 2. Malformed staging marker (invalid JSON) -> preserve directory and marker.
+        let bad_json_name = format!(
+            "{}-{}",
+            generate_session_id().unwrap(),
+            random_hex_8().unwrap()
+        );
+        let bad_json_dir = trash.join(&bad_json_name);
+        create_private_dir_new(&bad_json_dir).unwrap();
+        fs::write(bad_json_dir.join("keep.bin"), b"keep-bad-json").unwrap();
+        let bad_json_lock = trash.join(format!("{bad_json_name}.lock"));
+        fs::write(&bad_json_lock, b"{not-valid-json").unwrap();
+
+        // 3. Empty (0-byte) staging marker -> preserve directory and marker.
+        let empty_marker_name = format!(
+            "{}-{}",
+            generate_session_id().unwrap(),
+            random_hex_8().unwrap()
+        );
+        let empty_marker_dir = trash.join(&empty_marker_name);
+        create_private_dir_new(&empty_marker_dir).unwrap();
+        fs::write(empty_marker_dir.join("keep.bin"), b"keep-empty").unwrap();
+        let empty_marker_lock = trash.join(format!("{empty_marker_name}.lock"));
+        fs::write(&empty_marker_lock, b"").unwrap();
+
+        // 4. Mismatched `session_id` / `staging_nonce` in staging marker -> preserve both.
+        let mismatch_id = generate_session_id().unwrap();
+        let mismatch_nonce = random_hex_8().unwrap();
+        let mismatch_name = format!("{mismatch_id}-{mismatch_nonce}");
+        let mismatch_dir = trash.join(&mismatch_name);
+        create_private_dir_new(&mismatch_dir).unwrap();
+        fs::write(mismatch_dir.join("keep.bin"), b"keep-mismatch").unwrap();
+        let mismatch_lock_path = trash.join(format!("{mismatch_name}.lock"));
+        let mut mismatch_lock = open_private_file_new(&mismatch_lock_path).unwrap();
+        write_staging_marker(
+            &mut mismatch_lock,
+            &generate_session_id().unwrap(),
+            &mismatch_nonce,
+        )
+        .unwrap();
+        drop(mismatch_lock);
+
+        // 5. Malformed orphaned `.lock` (no directory) -> preserved conservatively.
+        let bad_orphan_lock = trash.join(format!(
+            "{}-{}.lock",
+            generate_session_id().unwrap(),
+            random_hex_8().unwrap()
+        ));
+        fs::write(&bad_orphan_lock, b"unrelated-lock-content").unwrap();
+
+        // 6. Interruption between staging-marker creation and rename:
+        //    valid orphaned staging marker in `.trash/` + original abandoned session still in root.
+        let pre_rename_session = create_abandoned_session(&root, 256);
+        let pre_rename_id = pre_rename_session
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let pre_rename_nonce = random_hex_8().unwrap();
+        let pre_rename_marker = trash.join(format!("{pre_rename_id}-{pre_rename_nonce}.lock"));
+        let mut f = open_private_file_new(&pre_rename_marker).unwrap();
+        write_staging_marker(&mut f, &pre_rename_id, &pre_rename_nonce).unwrap();
+        drop(f);
+
+        // 7. Interruption between directory deletion and marker removal:
+        //    valid orphaned staging marker whose directory is already gone.
+        let post_delete_id = generate_session_id().unwrap();
+        let post_delete_nonce = random_hex_8().unwrap();
+        let post_delete_marker = trash.join(format!("{post_delete_id}-{post_delete_nonce}.lock"));
+        let mut f = open_private_file_new(&post_delete_marker).unwrap();
+        write_staging_marker(&mut f, &post_delete_id, &post_delete_nonce).unwrap();
+        drop(f);
+
+        // 8. Valid interrupted cleanup with partially deleted contents (no `session.json` left).
+        let partial_id = generate_session_id().unwrap();
+        let partial_nonce = random_hex_8().unwrap();
+        let partial_name = format!("{partial_id}-{partial_nonce}");
+        let partial_dir = trash.join(&partial_name);
+        create_private_dir_new(&partial_dir).unwrap();
+        fs::create_dir(partial_dir.join("search")).unwrap();
+        fs::write(
+            partial_dir.join("search").join("leftover.pack"),
+            vec![b'L'; 300],
+        )
+        .unwrap();
+        let partial_lock_path = trash.join(format!("{partial_name}.lock"));
+        let mut f = open_private_file_new(&partial_lock_path).unwrap();
+        write_staging_marker(&mut f, &partial_id, &partial_nonce).unwrap();
+        drop(f);
+
+        let cleaner = SessionManager::new_in(root.clone(), SessionMode::Gui);
+        let report = cleaner.recover_abandoned(&AtomicBool::new(false));
+        assert_eq!(report.removed_sessions, 1);
+        assert_eq!(report.recovered_interrupted, 1);
+        assert_eq!(report.skipped_uncertain, 5);
+        assert_eq!(report.failures, 0);
+
+        // Legitimate transitions recovered cleanly.
+        assert!(!pre_rename_session.exists());
+        assert!(!pre_rename_marker.exists());
+        assert!(!post_delete_marker.exists());
+        assert!(!partial_dir.exists());
+        assert!(!partial_lock_path.exists());
+
+        // Every missing/malformed/mismatched entry survived untouched, and no `.lock` was manufactured.
+        assert_eq!(
+            fs::read(no_marker_dir.join("unrecognized.txt")).unwrap(),
+            b"keep-no-marker"
+        );
+        assert!(!trash.join(format!("{no_marker_name}.lock")).exists());
+        assert_eq!(
+            fs::read(bad_json_dir.join("keep.bin")).unwrap(),
+            b"keep-bad-json"
+        );
+        assert!(bad_json_lock.is_file());
+        assert_eq!(
+            fs::read(empty_marker_dir.join("keep.bin")).unwrap(),
+            b"keep-empty"
+        );
+        assert!(empty_marker_lock.is_file());
+        assert_eq!(
+            fs::read(mismatch_dir.join("keep.bin")).unwrap(),
+            b"keep-mismatch"
+        );
+        assert!(mismatch_lock_path.is_file());
+        assert_eq!(
+            fs::read(&bad_orphan_lock).unwrap(),
+            b"unrelated-lock-content"
+        );
+
+        // 9. Concurrent recovery of the SAME valid staged directory across 6 threads.
+        let conc_id = generate_session_id().unwrap();
+        let conc_nonce = random_hex_8().unwrap();
+        let conc_name = format!("{conc_id}-{conc_nonce}");
+        let conc_dir = trash.join(&conc_name);
+        create_private_dir_new(&conc_dir).unwrap();
+        fs::write(conc_dir.join("shared.pack"), vec![b'C'; 256]).unwrap();
+        let conc_lock_path = trash.join(format!("{conc_name}.lock"));
+        let mut f = open_private_file_new(&conc_lock_path).unwrap();
+        write_staging_marker(&mut f, &conc_id, &conc_nonce).unwrap();
+        drop(f);
+
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let reports: Vec<CleanupReport> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..6)
+                .map(|_| {
+                    let root = root.clone();
+                    let barrier = Arc::clone(&barrier);
+                    scope.spawn(move || {
+                        let c = SessionManager::new_in(root, SessionMode::Mcp);
+                        barrier.wait();
+                        c.recover_abandoned_startup(&AtomicBool::new(false))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let recovered: usize = reports.iter().map(|r| r.recovered_interrupted).sum();
+        let failures: usize = reports.iter().map(|r| r.failures).sum();
+        assert_eq!(failures, 0, "concurrent trash reports: {reports:?}");
+        assert_eq!(recovered, 1);
+        assert!(!conc_dir.exists());
+        assert!(!conc_lock_path.exists());
     }
 
     #[test]

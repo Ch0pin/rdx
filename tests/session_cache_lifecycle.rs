@@ -498,37 +498,55 @@ fn mcp_lifecycle_background_searches_headless_close_and_graceful_sigterm() {
 
 #[cfg(unix)]
 #[test]
-fn child_process_does_not_inherit_session_lock_after_parent_sigkill() {
-    // Use an isolated Python child that mimics an RDX session parent holding `session.lock`
-    // with `O_CLOEXEC` and spawning a long-lived grandchild (`sleep 30`), OR verify directly
-    // via `SessionManager` lock handle that `FD_CLOEXEC` is set and a spawned child does not
-    // hold the lock after parent exit.
+fn exec_child_does_not_retain_session_lock_after_owner_drops() {
     let isolated_tmp = tempfile::tempdir().unwrap();
     let sessions_root = isolated_tmp.path().join("rdx-sessions");
     let mgr = SessionManager::new_in(sessions_root.clone(), SessionMode::Gui);
     let dir = mgr.ensure_initialized().unwrap();
 
-    // Spawn a child process while `mgr` holds `session.lock`.
-    let mut sleeper = Command::new("/bin/sh")
-        .args(["-c", "sleep 15"])
-        .stdin(Stdio::null())
+    // Both commands are shell builtins. Signal that exec has completed, then
+    // keep the same child alive until the parent closes the pipe.
+    let ready = isolated_tmp.path().join("child-ready");
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", r#": > "$1"; read -r line"#, "rdx-test"])
+        .arg(&ready)
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
 
-    // Drop `mgr` without `shutdown()` (simulating parent death) while `sleeper` is still alive.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "child exited before ready"
+        );
+        assert!(Instant::now() < deadline, "child did not signal readiness");
+        thread::sleep(Duration::from_millis(10));
+    }
     drop(mgr);
 
-    // If `sleeper` had inherited `session.lock`, `try_lock()` would return `WouldBlock`!
-    let cleaner = SessionManager::new_in(sessions_root.clone(), SessionMode::Mcp);
-    let report = cleaner.recover_abandoned_startup(&AtomicBool::new(false));
-    assert!(
-        sleeper.try_wait().unwrap().is_none(),
-        "sleeper should still be running during recovery"
-    );
-    let _ = sleeper.kill();
-    let _ = sleeper.wait();
+    // Other tests can briefly hold a copy of the owner's descriptor between
+    // fork and exec. Retry only that busy lock. A descriptor retained by our
+    // child will stay locked throughout the entire observation period.
+    let cleaner = SessionManager::new_in(sessions_root, SessionMode::Mcp);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let report = loop {
+        let report = cleaner.recover_abandoned_startup(&AtomicBool::new(false));
+        if report.active_skipped != 1
+            || report.failures != 0
+            || report.skipped_uncertain != 0
+            || Instant::now() >= deadline
+        {
+            break report;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let still_running = child.try_wait().unwrap().is_none();
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    assert!(still_running, "child exited before recovery finished");
 
     assert_eq!(
         report.removed_sessions, 1,

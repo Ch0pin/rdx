@@ -114,7 +114,7 @@ pub(super) fn inset(
             let percent = percent.parse::<f32>().ok()?;
             (0.0..100.0)
                 .contains(&percent)
-                .then(|| (span as f32 * percent / 100.0) as u32)
+                .then_some((span as f32 * percent / 100.0) as u32)
         } else {
             dimension(value).map(|px| px as u32)
         }

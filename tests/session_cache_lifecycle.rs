@@ -14,6 +14,54 @@ fn fixture_apk() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/navigation.apk")
 }
 
+#[cfg(unix)]
+#[test]
+fn blocked_cli_exits_on_the_first_signal() {
+    use std::os::unix::process::ExitStatusExt;
+
+    // Opening a FIFO without a writer keeps --list in input loading. A
+    // handler that merely sets the cancellation flag would leave it stuck.
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("waiting.apk");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&input)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rdx"))
+            .arg("--list")
+            .arg(&input)
+            .env("TMPDIR", tmp.path())
+            .env("HOME", tmp.path())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "expected blocked --list"
+        );
+        // SAFETY: this is our own child, which has not been reaped.
+        let sent = unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert_eq!(status.signal(), Some(signal));
+                break;
+            }
+            if sent != 0 || Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("--list did not exit on first signal {signal}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 struct McpClient {
     child: Child,
     stdin: Option<ChildStdin>,

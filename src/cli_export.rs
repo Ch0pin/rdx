@@ -90,6 +90,11 @@ pub fn execute(args: &[String]) -> Result<u8> {
         &options.package_prefix,
         options.resume,
         |progress| {
+            // Loading the input is not cancellable. Keep the system defaults
+            // until the export worker can checkpoint a cancellation request.
+            if last_log.is_none() {
+                rdx::session_cache::install_signal_handlers();
+            }
             let errors = progress["failed"].as_u64().unwrap_or(0);
             let now = Instant::now();
             if last_log.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(2))

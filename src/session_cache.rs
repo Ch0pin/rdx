@@ -1029,7 +1029,11 @@ impl SessionGuard {
     /// start background startup + 30-minute periodic abandoned-session recovery.
     pub fn start(mode: SessionMode, enable_background_cleanup: bool) -> Self {
         let _ = PROCESS_MODE.set(mode);
-        install_signal_handlers();
+        // Only intercept signals when a loop can act on shutdown_requested().
+        // CLI export opts in once its cancellable job is running.
+        if matches!(mode, SessionMode::Gui | SessionMode::Mcp) {
+            install_signal_handlers();
+        }
         let manager = process_session();
         let periodic = if enable_background_cleanup {
             manager

@@ -5651,7 +5651,10 @@ impl eframe::App for App {
                 .background_indexer
                 .as_ref()
                 .filter(|indexer| indexer.generation() == self.generation)
-                .map(rdx::background_index::BackgroundIndexer::snapshot);
+                .map(|indexer| {
+                    indexer.refresh_if_invalidated();
+                    indexer.snapshot()
+                });
             status_row(
                 ui,
                 &self.status,

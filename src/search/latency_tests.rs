@@ -303,7 +303,7 @@ fn apk_code_search_profile() {
         &mut engine,
         &mut cache,
         &mut selected,
-        &query.matcher,
+        &query,
         &cancel,
         &mut |_, _| {},
     );

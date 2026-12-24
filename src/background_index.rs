@@ -18,7 +18,7 @@
 
 use crate::{
     engine::{NativeEngine, source_identity},
-    search::{SearchTarget, default_excluded_packages},
+    search::{SearchTarget, is_standard_package},
     search_index::{CacheInsertOutcome, PreparedEntry, SharedIndex},
     session_cache,
 };
@@ -27,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -48,7 +48,7 @@ pub const DEFAULT_FAIR_YIELD_PAUSE: Duration = Duration::from_millis(80);
 /// Bounded wait when stopping the background worker so shutdown never blocks indefinitely.
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Memory pressure sampling cadence (classes rendered between RSS checks).
-const MEMORY_CHECK_STRIDE: usize = 32;
+const MEMORY_CHECK_STRIDE: usize = 16;
 /// Sleep interval while paused under memory pressure.
 const MEMORY_PRESSURE_BACKOFF: Duration = Duration::from_secs(2);
 /// Minimum RSS soft ceiling (1.5 GiB) so smaller machines still allow background indexing.
@@ -335,6 +335,7 @@ struct ControlState {
     progress: Mutex<BackgroundIndexProgress>,
     index: SharedIndex,
     next_slot_hint: AtomicUsize,
+    last_epoch: AtomicU64,
 }
 
 impl ControlState {
@@ -398,6 +399,10 @@ impl ControlState {
 pub struct BackgroundIndexer {
     control: Arc<ControlState>,
     handle: Mutex<Option<JoinHandle<()>>>,
+    engine: NativeEngine,
+    classes: Arc<Vec<String>>,
+    config: BackgroundIndexConfig,
+    on_progress: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl BackgroundIndexer {
@@ -413,6 +418,7 @@ impl BackgroundIndexer {
     ) -> Self {
         let total = classes.len();
         let index = engine.search_index();
+        let initial_epoch = index.cache_epoch();
         let initial_state = if total == 0 {
             BackgroundIndexState::Complete
         } else if config.enabled {
@@ -440,44 +446,141 @@ impl BackgroundIndexer {
             }),
             index: index.clone(),
             next_slot_hint: AtomicUsize::new(initial_hint),
+            last_epoch: AtomicU64::new(initial_epoch),
         });
 
-        if total == 0 {
-            return Self {
-                control,
-                handle: Mutex::new(None),
-            };
-        }
-
+        let classes = Arc::new(classes);
         let worker_engine = engine.native_source_view();
-        let worker_control = Arc::clone(&control);
-        let handle = thread::Builder::new()
-            .name(format!("rdx-bg-index-{generation}"))
-            .spawn(move || {
-                lower_current_thread_priority();
-                run_worker(worker_engine, classes, config, worker_control, on_progress);
-            })
-            .ok();
-
-        if handle.is_none() {
-            let mut done = control.done_lock.lock().unwrap_or_else(|e| e.into_inner());
-            *done = true;
-            control.done_cvar.notify_all();
-        }
-
-        Self {
+        let indexer = Self {
             control,
-            handle: Mutex::new(handle),
+            handle: Mutex::new(None),
+            engine: worker_engine,
+            classes,
+            config,
+            on_progress,
+        };
+
+        if total > 0 {
+            indexer
+                .spawn_worker_into(&mut indexer.handle.lock().unwrap_or_else(|e| e.into_inner()));
         }
+
+        indexer
     }
 
-    /// Cheap O(1) progress snapshot.
-    pub fn snapshot(&self) -> BackgroundIndexProgress {
-        *self
+    fn spawn_worker_into(&self, handle_slot: &mut Option<JoinHandle<()>>) {
+        let generation = self
             .control
             .progress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .generation;
+        let worker_engine = self.engine.native_source_view();
+        let worker_classes = Arc::clone(&self.classes);
+        let worker_config = self.config.clone();
+        let worker_control = Arc::clone(&self.control);
+        let worker_notify = self.on_progress.clone();
+        let handle = thread::Builder::new()
+            .name(format!("rdx-bg-index-{generation}"))
+            .spawn(move || {
+                lower_current_thread_priority();
+                run_worker(
+                    worker_engine,
+                    worker_classes,
+                    worker_config,
+                    worker_control,
+                    worker_notify,
+                );
+            })
+            .ok();
+
+        if handle.is_none() {
+            let mut done = self
+                .control
+                .done_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            self.control.done_cvar.notify_all();
+        }
+        *handle_slot = handle;
+    }
+
+    fn respawn_if_finished(&self) {
+        if self.classes.is_empty()
+            || self.control.cancelled.load(Ordering::Acquire)
+            || !self.control.enabled.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let mut handle_guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut done = self
+                .control
+                .done_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !*done {
+                return;
+            }
+            if let Some(old) = handle_guard.take() {
+                let _ = old.join();
+            }
+            *done = false;
+        }
+        {
+            let mut p = self
+                .control
+                .progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            p.state = BackgroundIndexState::Indexing;
+            p.indexed = 0;
+            p.failed = 0;
+            p.skipped = 0;
+            p.holding_permit = false;
+        }
+        self.spawn_worker_into(&mut handle_guard);
+    }
+
+    /// Restart background indexing if the underlying search cache was cleared or invalidated
+    /// after a previous run finished. O(1) no-op when the cache epoch is unchanged.
+    pub fn refresh_if_invalidated(&self) {
+        if self.classes.is_empty()
+            || self.control.cancelled.load(Ordering::Acquire)
+            || !self.control.enabled.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if self.control.index.cache_epoch() == self.control.last_epoch.load(Ordering::Acquire) {
+            return;
+        }
+        if self.is_finished() {
+            self.respawn_if_finished();
+        } else {
+            self.control.wake();
+        }
+    }
+
+    /// Cheap O(1) progress snapshot. Never reports stale `Complete` after cache invalidation.
+    pub fn snapshot(&self) -> BackgroundIndexProgress {
+        let mut p = *self
+            .control
+            .progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if p.total > 0
+            && p.state == BackgroundIndexState::Complete
+            && self.control.index.cache_epoch() != self.control.last_epoch.load(Ordering::Acquire)
+        {
+            p.indexed = self.control.index.stats().1.min(p.total);
+            p.state = if self.control.enabled.load(Ordering::Acquire) {
+                BackgroundIndexState::Idle
+            } else {
+                BackgroundIndexState::Paused(PauseReason::Disabled)
+            };
+        }
+        p
     }
 
     /// Project generation bound to this indexer.
@@ -487,22 +590,52 @@ impl BackgroundIndexer {
 
     /// Enable or disable background indexing at runtime without reopening the APK.
     /// Disabling pauses/stops background work immediately while preserving cached entries.
+    /// Re-enabling restarts the worker if the cache was invalidated or remains incomplete.
     pub fn set_enabled(&self, enabled: bool) {
         let prev = self.control.enabled.swap(enabled, Ordering::AcqRel);
-        if prev != enabled {
-            if !enabled {
-                let mut p = self
-                    .control
-                    .progress
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if !matches!(
-                    p.state,
-                    BackgroundIndexState::Complete | BackgroundIndexState::Incomplete(_)
-                ) {
-                    p.state = BackgroundIndexState::Paused(PauseReason::Disabled);
-                }
+        let epoch_changed =
+            self.control.index.cache_epoch() != self.control.last_epoch.load(Ordering::Acquire);
+        if !enabled {
+            let mut p = self
+                .control
+                .progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if epoch_changed {
+                p.indexed = self.control.index.stats().1.min(p.total);
+                p.state = BackgroundIndexState::Paused(PauseReason::Disabled);
+            } else if !matches!(
+                p.state,
+                BackgroundIndexState::Complete | BackgroundIndexState::Incomplete(_)
+            ) {
+                p.state = BackgroundIndexState::Paused(PauseReason::Disabled);
             }
+            drop(p);
+            if prev != enabled {
+                self.control.wake();
+            }
+            return;
+        }
+
+        // Re-enabling: if the worker already exited and the cache was cleared/invalidated
+        // or still has uncached classes, respawn the worker cleanly.
+        if self.is_finished() && !self.control.cancelled.load(Ordering::Acquire) {
+            let needs_work = epoch_changed
+                || self.control.index.stats().1 < self.classes.len()
+                || matches!(
+                    self.control
+                        .progress
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .state,
+                    BackgroundIndexState::Incomplete(_)
+                );
+            if needs_work {
+                self.respawn_if_finished();
+                return;
+            }
+        }
+        if prev != enabled {
             self.control.wake();
         }
     }
@@ -566,24 +699,14 @@ impl Drop for BackgroundIndexer {
 
 /// Order app classes ahead of standard library / framework packages so partial background
 /// indexing accelerates typical app-code searches first.
-fn order_classes_app_first(classes: Vec<String>) -> Vec<String> {
-    let excluded = default_excluded_packages();
-    let is_standard = |class: &str| {
-        excluded.iter().any(|prefix| {
-            let trimmed = prefix.trim_end_matches('.');
-            class == trimmed
-                || class
-                    .strip_prefix(trimmed)
-                    .is_some_and(|rest| rest.starts_with('.'))
-        })
-    };
+fn order_classes_app_first(classes: &[String]) -> Vec<String> {
     let mut app_classes = Vec::with_capacity(classes.len());
     let mut std_classes = Vec::new();
     for class in classes {
-        if is_standard(&class) {
-            std_classes.push(class);
+        if is_standard_package(class) {
+            std_classes.push(class.clone());
         } else {
-            app_classes.push(class);
+            app_classes.push(class.clone());
         }
     }
     app_classes.extend(std_classes);
@@ -592,7 +715,7 @@ fn order_classes_app_first(classes: Vec<String>) -> Vec<String> {
 
 fn run_worker(
     mut engine: NativeEngine,
-    classes: Vec<String>,
+    classes: Arc<Vec<String>>,
     config: BackgroundIndexConfig,
     control: Arc<ControlState>,
     on_progress: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -635,8 +758,10 @@ fn run_worker(
 
     // One-time scan off the GUI thread to skip already-cached classes (including restored snapshots)
     // and prioritize app classes before framework/standard packages.
-    let ordered = order_classes_app_first(classes);
-    let missing = index.filter_missing_complete_classes(&ordered);
+    let ordered = order_classes_app_first(&classes);
+    let mut run_epoch = index.cache_epoch();
+    control.last_epoch.store(run_epoch, Ordering::Release);
+    let mut missing = index.filter_missing_complete_classes(&ordered);
     let already_cached = total.saturating_sub(missing.len());
 
     if missing.is_empty() {
@@ -669,11 +794,34 @@ fn run_worker(
     let permit_pool = PermitPool::in_sessions_root(&sessions_root, config.max_global_permits);
 
     let mut cursor = 0usize;
-    let mut since_mem_check = MEMORY_CHECK_STRIDE;
 
-    while cursor < missing.len() {
+    loop {
         if control.cancelled.load(Ordering::Acquire) {
             return;
+        }
+
+        // Resync worklist if the underlying search cache was cleared/invalidated mid-run.
+        let current_epoch = index.cache_epoch();
+        if current_epoch != run_epoch {
+            run_epoch = current_epoch;
+            control.last_epoch.store(run_epoch, Ordering::Release);
+            missing = index.filter_missing_complete_classes(&ordered);
+            cursor = 0;
+            let cached_now = total.saturating_sub(missing.len());
+            control.update_progress(
+                |p| {
+                    p.indexed = cached_now;
+                    p.failed = 0;
+                    p.skipped = 0;
+                },
+                &on_progress,
+                &mut last_notified,
+                true,
+            );
+        }
+
+        if cursor >= missing.len() {
+            break;
         }
 
         // 1. Respect runtime enable/disable toggle without losing progress.
@@ -731,25 +879,22 @@ fn run_worker(
             return;
         }
 
-        // 4. Memory pressure throttling: release permit and wait if RSS exceeds soft limit.
+        // 4. Memory pressure throttling: always check RSS unconditionally before acquiring
+        // a permit so a mid-quantum memory spike pauses immediately without extra quanta.
         if let Some(limit) = config.memory_limit_bytes
-            && since_mem_check >= MEMORY_CHECK_STRIDE
+            && process_memory_bytes().is_some_and(|rss| rss >= limit)
         {
-            since_mem_check = 0;
-            if process_memory_bytes().is_some_and(|rss| rss >= limit) {
-                control.update_progress(
-                    |p| {
-                        p.state = BackgroundIndexState::Paused(PauseReason::MemoryPressure);
-                        p.holding_permit = false;
-                    },
-                    &on_progress,
-                    &mut last_notified,
-                    true,
-                );
-                control.wait_interruptible(MEMORY_PRESSURE_BACKOFF);
-                since_mem_check = MEMORY_CHECK_STRIDE;
-                continue;
-            }
+            control.update_progress(
+                |p| {
+                    p.state = BackgroundIndexState::Paused(PauseReason::MemoryPressure);
+                    p.holding_permit = false;
+                },
+                &on_progress,
+                &mut last_notified,
+                true,
+            );
+            control.wait_interruptible(MEMORY_PRESSURE_BACKOFF);
+            continue;
         }
 
         // 5. Acquire a system-wide non-blocking OS file-lock permit for one fair quantum.
@@ -789,6 +934,8 @@ fn run_worker(
 
         let quantum_start = Instant::now();
         let mut quantum_classes = 0usize;
+        let mut since_mem_check = 0usize;
+        let mut memory_pressure_hit = false;
         let mut incomplete_reason: Option<IncompleteReason> = None;
 
         control.update_progress(
@@ -808,6 +955,7 @@ fn run_worker(
             if control.cancelled.load(Ordering::Acquire)
                 || !control.enabled.load(Ordering::Acquire)
                 || index.interactive_active()
+                || index.cache_epoch() != run_epoch
             {
                 break;
             }
@@ -820,6 +968,7 @@ fn run_worker(
             {
                 since_mem_check = 0;
                 if process_memory_bytes().is_some_and(|rss| rss >= limit) {
+                    memory_pressure_hit = true;
                     break;
                 }
             }
@@ -998,6 +1147,8 @@ fn run_worker(
 
         // Fair scheduling yield between quanta so other RDX instances cannot be starved.
         if cursor < missing.len()
+            && !memory_pressure_hit
+            && index.cache_epoch() == run_epoch
             && !control.cancelled.load(Ordering::Acquire)
             && control.enabled.load(Ordering::Acquire)
             && !index.interactive_active()
@@ -2052,5 +2203,413 @@ mod tests {
         assert!(summary.hits > 0);
         assert_eq!(engine.search_index().renders(), renders_before);
         manager.shutdown();
+    }
+
+    #[test]
+    fn review_01_mid_indexing_memory_spike_pauses_within_stride_and_releases_permit() {
+        let Some(base_rss) = process_memory_bytes() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dex = write_synthetic_dex(tmp.path(), 500, 0);
+        let mut engine = NativeEngine::start().unwrap();
+        let project = engine.open(&dex).unwrap();
+
+        // Set soft limit 24 MiB above baseline RSS so initial indexing starts normally.
+        let limit = base_rss.saturating_add(24 * 1024 * 1024);
+        let mut cfg = test_config(tmp.path());
+        cfg.memory_limit_bytes = Some(limit);
+        cfg.permit_quantum = Duration::from_millis(50);
+        cfg.fair_yield_pause = Duration::from_millis(15);
+
+        let indexer = BackgroundIndexer::start(&engine, project.classes.clone(), 1, cfg, None);
+
+        // Wait until at least a few classes have been indexed before spiking memory.
+        let start_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < start_deadline && indexer.snapshot().indexed == 0 {
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Deliberately push RSS well above the configured limit mid-indexing by touching
+        // every 4 KiB page of a 64 MiB buffer.
+        let mut pressure = vec![1u8; 64 * 1024 * 1024];
+        for b in pressure.iter_mut().step_by(4096) {
+            *b = 42;
+        }
+        std::hint::black_box(&pressure);
+
+        // Wait until worker observes memory pressure and pauses cleanly.
+        let pause_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < pause_deadline {
+            let s = indexer.snapshot();
+            if s.state == BackgroundIndexState::Paused(PauseReason::MemoryPressure) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let paused_snap = indexer.snapshot();
+        assert_eq!(
+            paused_snap.state,
+            BackgroundIndexState::Paused(PauseReason::MemoryPressure),
+            "expected MemoryPressure pause, got {paused_snap:?}"
+        );
+        assert!(
+            !paused_snap.holding_permit,
+            "must release cross-process permit while paused for memory pressure"
+        );
+        let indexed_when_paused = paused_snap.indexed;
+        assert!(
+            indexed_when_paused < 500,
+            "worker should have paused before indexing all 500 classes (indexed={indexed_when_paused})"
+        );
+
+        // Sleep briefly while still over limit and verify zero additional classes are processed.
+        thread::sleep(Duration::from_millis(200));
+        let still_paused = indexer.snapshot();
+        assert_eq!(
+            still_paused.indexed, indexed_when_paused,
+            "worker continued indexing while over memory limit"
+        );
+        assert!(!still_paused.holding_permit);
+
+        let stop_start = Instant::now();
+        indexer.stop();
+        drop(pressure);
+        assert!(stop_start.elapsed() < Duration::from_secs(2));
+        assert!(indexer.is_finished());
+    }
+
+    #[test]
+    fn review_02_clearing_cache_invalidates_complete_state_and_restarts_indexing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dex = write_synthetic_dex(tmp.path(), 25, 0);
+        let mut engine = NativeEngine::start().unwrap();
+        let project = engine.open(&dex).unwrap();
+
+        let indexer = BackgroundIndexer::start(
+            &engine,
+            project.classes.clone(),
+            1,
+            test_config(tmp.path()),
+            None,
+        );
+        assert!(indexer.wait_finished(Duration::from_secs(10)));
+        assert_eq!(indexer.snapshot().state, BackgroundIndexState::Complete);
+        assert_eq!(engine.search_index().stats().1, 25);
+
+        // Clear the search cache after completion.
+        engine.search_index().clear();
+        assert_eq!(engine.search_index().stats().1, 0);
+
+        // Snapshot must NOT report 100% Complete with 0 cached classes.
+        let invalidated = indexer.snapshot();
+        assert_ne!(invalidated.state, BackgroundIndexState::Complete);
+        assert_eq!(invalidated.indexed, 0);
+
+        // Toggling off and on must restart the worker and repopulate all 25 classes.
+        indexer.set_enabled(false);
+        assert_eq!(
+            indexer.snapshot().state,
+            BackgroundIndexState::Paused(PauseReason::Disabled)
+        );
+        indexer.set_enabled(true);
+        assert!(indexer.wait_finished(Duration::from_secs(10)));
+        assert_eq!(indexer.snapshot().state, BackgroundIndexState::Complete);
+        assert_eq!(indexer.snapshot().indexed, 25);
+        assert_eq!(engine.search_index().stats().1, 25);
+
+        // Clearing again and calling refresh_if_invalidated() also restarts automatically.
+        engine.search_index().clear();
+        assert_eq!(engine.search_index().stats().1, 0);
+        indexer.refresh_if_invalidated();
+        assert!(indexer.wait_finished(Duration::from_secs(10)));
+        assert_eq!(indexer.snapshot().state, BackgroundIndexState::Complete);
+        assert_eq!(engine.search_index().stats().1, 25);
+    }
+
+    #[test]
+    fn review_03_search_ordering_invariant_across_empty_partial_and_full_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apk = fixture_apk();
+        let archive = Archive::open(&apk).unwrap();
+
+        // Query "return" matches generated Java statements (not in DEX string pool) in some
+        // classes AND may match DEX hints differently across classes — also test a query
+        // whose DEX hints differ from alphabetical order on a custom synthetic DEX.
+        // Build a synthetic DEX with both `com.example.a_plain.PlainNN` (no DEX hint for
+        // "Return") and `com.example.z_hinted.ReturnNN` (exact DEX class-name hint for "return")!
+        let mut class_descs = Vec::new();
+        for i in 0..5 {
+            class_descs.push(format!("Lcom/example/a_plain/Plain{i:02};"));
+            class_descs.push(format!("Lcom/example/z_hinted/Return{i:02};"));
+        }
+        class_descs.sort();
+
+        // Build a valid DEX containing those exact 10 classes, each with `return "needle_token_match";`.
+        let mut strings: Vec<String> = Vec::new();
+        strings.push("L".into());
+        strings.push("Ljava/lang/Object;".into());
+        strings.push("Ljava/lang/String;".into());
+        strings.extend(class_descs.iter().cloned());
+        strings.push("computeValue".into());
+        strings.push("needle_token_match".into());
+        strings.sort();
+        strings.dedup();
+        let str_idx = |s: &str| strings.binary_search_by(|v| v.as_str().cmp(s)).unwrap() as u32;
+        let mut type_strings: Vec<u32> =
+            vec![str_idx("Ljava/lang/Object;"), str_idx("Ljava/lang/String;")];
+        for desc in &class_descs {
+            type_strings.push(str_idx(desc));
+        }
+        type_strings.sort();
+        type_strings.dedup();
+        let type_idx = |s: &str| type_strings.binary_search(&str_idx(s)).unwrap() as u32;
+        let obj_type = type_idx("Ljava/lang/Object;");
+        let str_type = type_idx("Ljava/lang/String;");
+        let method_name = str_idx("computeValue");
+        let needle_str = str_idx("needle_token_match");
+        let mut method_classes: Vec<u32> = class_descs.iter().map(|d| type_idx(d)).collect();
+        method_classes.sort();
+
+        let strings_offset = 112usize;
+        let types_offset = strings_offset + strings.len() * 4;
+        let proto_offset = types_offset + type_strings.len() * 4;
+        let method_offset = proto_offset + 12;
+        let class_offset = method_offset + method_classes.len() * 8;
+        let data_start = class_offset + method_classes.len() * 32;
+        let mut bytes = vec![0u8; data_start];
+        bytes[..8].copy_from_slice(b"dex\n039\0");
+        put_u32(&mut bytes, 36, 112);
+        put_u32(&mut bytes, 40, 0x1234_5678);
+        for (h, c, o) in [
+            (56, strings.len(), strings_offset),
+            (64, type_strings.len(), types_offset),
+            (72, 1, proto_offset),
+            (80, 0, 0),
+            (88, method_classes.len(), method_offset),
+            (96, method_classes.len(), class_offset),
+        ] {
+            put_u32(&mut bytes, h, c as u32);
+            put_u32(&mut bytes, h + 4, if c == 0 { 0 } else { o as u32 });
+        }
+        put_u32(&mut bytes, 108, data_start as u32);
+        for (i, s) in strings.iter().enumerate() {
+            let off = bytes.len() as u32;
+            put_u32(&mut bytes, strings_offset + i * 4, off);
+            push_uleb128(&mut bytes, s.len() as u32);
+            bytes.extend_from_slice(s.as_bytes());
+            bytes.push(0);
+        }
+        for (i, &sid) in type_strings.iter().enumerate() {
+            put_u32(&mut bytes, types_offset + i * 4, sid);
+        }
+        put_u32(&mut bytes, proto_offset, str_idx("L"));
+        put_u32(&mut bytes, proto_offset + 4, str_type);
+        put_u32(&mut bytes, proto_offset + 8, 0);
+        for (i, &cid) in method_classes.iter().enumerate() {
+            let p = method_offset + i * 8;
+            bytes[p..p + 2].copy_from_slice(&(cid as u16).to_le_bytes());
+            bytes[p + 2..p + 4].copy_from_slice(&0u16.to_le_bytes());
+            put_u32(&mut bytes, p + 4, method_name);
+        }
+        for (i, &cid) in method_classes.iter().enumerate() {
+            align4(&mut bytes);
+            let code_off = bytes.len() as u32;
+            for w in [1u16, 0, 0, 0] {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            for u in [
+                0x001bu16,
+                (needle_str & 0xffff) as u16,
+                (needle_str >> 16) as u16,
+                0x0011u16,
+            ] {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            let class_data_off = bytes.len() as u32;
+            bytes.extend_from_slice(&[0, 0, 1, 0]);
+            push_uleb128(&mut bytes, i as u32);
+            push_uleb128(&mut bytes, 0x0009);
+            push_uleb128(&mut bytes, code_off);
+            let cp = class_offset + i * 32;
+            put_u32(&mut bytes, cp, cid);
+            put_u32(&mut bytes, cp + 4, 0x0001);
+            put_u32(&mut bytes, cp + 8, obj_type);
+            put_u32(&mut bytes, cp + 12, 0);
+            put_u32(&mut bytes, cp + 16, u32::MAX);
+            put_u32(&mut bytes, cp + 20, 0);
+            put_u32(&mut bytes, cp + 24, class_data_off);
+            put_u32(&mut bytes, cp + 28, 0);
+        }
+        let len = bytes.len() as u32;
+        put_u32(&mut bytes, 32, len);
+        put_u32(&mut bytes, 104, len - data_start as u32);
+        let dex_path = tmp.path().join("ordering.dex");
+        std::fs::write(&dex_path, bytes).unwrap();
+
+        let query = CompiledQuery::new(SearchQuery {
+            text: "return".into(),
+            excluded_packages: vec![],
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Empty-cache baseline (DEX hints rank `z_hinted.Return*` ahead of `a_plain.Plain*`).
+        let mut eng_empty = NativeEngine::start().unwrap();
+        let proj = eng_empty.open(&dex_path).unwrap();
+        let mut cache_empty = SearchCache::default();
+        let (hits_empty, _) = collect_hits(
+            &mut eng_empty,
+            &mut cache_empty,
+            &proj.classes,
+            None,
+            &query,
+            &ScanOptions::default(),
+        );
+        assert!(hits_empty.len() >= 10);
+        // Confirm DEX hints actually reordered z_hinted ahead of a_plain!
+        assert!(
+            hits_empty[0].0.contains("z_hinted.Return"),
+            "expected DEX-hinted class first, got {:?}",
+            hits_empty[0]
+        );
+
+        // 2. Partial-cache search (50% pre-indexed).
+        let mut eng_partial = NativeEngine::start().unwrap();
+        let proj_partial = eng_partial.open(&dex_path).unwrap();
+        let bg_partial = BackgroundIndexer::start(
+            &eng_partial,
+            proj_partial.classes[..5].to_vec(),
+            1,
+            test_config(tmp.path()),
+            None,
+        );
+        assert!(bg_partial.wait_finished(Duration::from_secs(10)));
+        let mut cache_partial = SearchCache::default();
+        let (hits_partial, _) = collect_hits(
+            &mut eng_partial,
+            &mut cache_partial,
+            &proj_partial.classes,
+            None,
+            &query,
+            &ScanOptions::default(),
+        );
+        assert_eq!(hits_partial, hits_empty);
+
+        // 3. Fully background-indexed search (100% cached): must match order identically with 0 delta renders!
+        let mut eng_full = NativeEngine::start().unwrap();
+        let proj_full = eng_full.open(&dex_path).unwrap();
+        let bg_full = BackgroundIndexer::start(
+            &eng_full,
+            proj_full.classes.clone(),
+            2,
+            test_config(tmp.path()),
+            None,
+        );
+        assert!(bg_full.wait_finished(Duration::from_secs(10)));
+        let renders_before = eng_full.search_index().renders();
+        let mut cache_full = SearchCache::default();
+        let (hits_full, _) = collect_hits(
+            &mut eng_full,
+            &mut cache_full,
+            &proj_full.classes,
+            None,
+            &query,
+            &ScanOptions::default(),
+        );
+        assert_eq!(hits_full, hits_empty);
+        assert_eq!(eng_full.search_index().renders(), renders_before);
+
+        // Also check `navigation.apk` with `"return"` (same scenario the reviewer tested).
+        let mut nav_empty = NativeEngine::start().unwrap();
+        let nav_proj = nav_empty.open(&apk).unwrap();
+        let mut nav_cache_empty = SearchCache::default();
+        let (nav_hits_empty, _) = collect_hits(
+            &mut nav_empty,
+            &mut nav_cache_empty,
+            &nav_proj.classes,
+            Some(&archive),
+            &query,
+            &ScanOptions::default(),
+        );
+
+        let mut nav_full = NativeEngine::start().unwrap();
+        let nav_proj_full = nav_full.open(&apk).unwrap();
+        let nav_bg = BackgroundIndexer::start(
+            &nav_full,
+            nav_proj_full.classes.clone(),
+            3,
+            test_config(tmp.path()),
+            None,
+        );
+        assert!(nav_bg.wait_finished(Duration::from_secs(10)));
+        let mut nav_cache_full = SearchCache::default();
+        let (nav_hits_full, _) = collect_hits(
+            &mut nav_full,
+            &mut nav_cache_full,
+            &nav_proj_full.classes,
+            Some(&archive),
+            &query,
+            &ScanOptions::default(),
+        );
+        assert_eq!(nav_hits_full, nav_hits_empty);
+    }
+
+    #[test]
+    fn review_04_application_classes_prioritized_ahead_of_androidx_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dex = write_synthetic_dex(tmp.path(), 40, 40);
+        let mut engine = NativeEngine::start().unwrap();
+        let project = engine.open(&dex).unwrap();
+        assert_eq!(project.classes.len(), 80);
+
+        // Verify `androidx.*` appears first in raw alphabetical order,
+        // and `order_classes_app_first` places all `com.example.app.*` classes first.
+        assert!(project.classes[0].starts_with("androidx."));
+        let ordered = order_classes_app_first(&project.classes);
+        assert!(
+            ordered[..40]
+                .iter()
+                .all(|c| c.starts_with("com.example.app.")),
+            "first 40 ordered classes must all be app classes, got {:?}",
+            &ordered[..5]
+        );
+        assert!(
+            ordered[40..].iter().all(|c| c.starts_with("androidx.")),
+            "remaining 40 ordered classes must all be androidx classes"
+        );
+
+        // Cap the index at 20 entries and verify BackgroundIndexer indexes ONLY app classes first.
+        engine
+            .search_index()
+            .set_limits_for_test(4 * 1024 * 1024, 4 * 1024 * 1024, 20);
+        let indexer = BackgroundIndexer::start(
+            &engine,
+            project.classes.clone(),
+            1,
+            test_config(tmp.path()),
+            None,
+        );
+        assert!(indexer.wait_finished(Duration::from_secs(10)));
+        let app_cached = project
+            .classes
+            .iter()
+            .filter(|c| {
+                c.starts_with("com.example.app.") && engine.search_index().has_complete_class(c)
+            })
+            .count();
+        let androidx_cached = project
+            .classes
+            .iter()
+            .filter(|c| c.starts_with("androidx.") && engine.search_index().has_complete_class(c))
+            .count();
+        assert_eq!(app_cached, 20, "all 20 cached entries must be app classes");
+        assert_eq!(
+            androidx_cached, 0,
+            "zero androidx classes should be indexed before app classes"
+        );
     }
 }

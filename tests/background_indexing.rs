@@ -40,7 +40,7 @@ fn permit_worker_helper() {
                 assert!(Instant::now() < deadline, "failed to acquire permit");
                 thread::sleep(Duration::from_millis(10));
             };
-            println!("ACQUIRED slot={}", permit.slot());
+            println!("\nACQUIRED slot={}", permit.slot());
             let _ = std::io::stdout().flush();
             // Hold lock until parent terminates us (or timeout safety net).
             thread::sleep(Duration::from_secs(30));
@@ -201,7 +201,7 @@ fn scenario_12_forced_termination_releases_os_permit_automatically() {
             let mut line = String::new();
             let n = reader.read_line(&mut line).unwrap();
             assert!(n > 0, "helper exited before printing ACQUIRED slot=");
-            if line.starts_with("ACQUIRED slot=") {
+            if line.contains("ACQUIRED slot=") {
                 return;
             }
         }
@@ -587,7 +587,7 @@ fn benchmark_synthetic_fixture() {
     let cpu_bg_delta_ms = process_cpu_ms() - cpu_before_bg;
     let rss_after = process_memory_bytes().unwrap_or(0);
     let snap = indexer.snapshot();
-    let (_, cached_payloads, disk_bytes, _) = bg_engine.search_index().stats();
+    let (_, cached_payloads, metadata_bytes, disk_bytes) = bg_engine.search_index().stats();
     let total_renders_full = bg_engine.search_index().renders();
     let duplicate_renders = total_renders_full.saturating_sub(bg_project.classes.len() as u64);
 
@@ -674,7 +674,9 @@ fn benchmark_synthetic_fixture() {
         "bg_indexed: {}/{} (rendered_by_bg={}, duplicate_renders={duplicate_renders})",
         snap.indexed, snap.total, snap.rendered_by_background
     );
-    println!("disk_cache_bytes: {disk_bytes} (payloads={cached_payloads})");
+    println!(
+        "disk_cache_bytes: {disk_bytes} (metadata_bytes={metadata_bytes}, payloads={cached_payloads})"
+    );
     println!(
         "rss_before_mb: {:.1}, rss_after_mb: {:.1}",
         rss_before as f64 / (1024.0 * 1024.0),
@@ -740,7 +742,7 @@ fn benchmark_instagram_apk_bounded() {
     thread::sleep(Duration::from_secs(8));
     let cpu_window_ms = process_cpu_ms() - cpu_start;
     let snap_after_window = indexer.snapshot();
-    let (_, cached_payloads, disk_bytes, _) = engine.search_index().stats();
+    let (_, cached_payloads, metadata_bytes, disk_bytes) = engine.search_index().stats();
     let rss_after_bg = process_memory_bytes().unwrap_or(0);
 
     // 4. Measure interactive class-opening latency (10 classes) during active background indexing.
@@ -801,12 +803,13 @@ fn benchmark_instagram_apk_bounded() {
     println!("init_disabled_s: {init_disabled_s:.3}");
     println!("init_enabled_s: {init_enabled_s:.3} (sync_renders_at_init={sync_renders})");
     println!(
-        "bg_8s_window: indexed={} failed={} skipped={} payloads={} disk_mb={:.2} cpu_ms={:.0}",
+        "bg_8s_window: indexed={} failed={} skipped={} payloads={} disk_mb={:.2} metadata_mb={:.2} cpu_ms={:.0}",
         snap_after_window.indexed,
         snap_after_window.failed,
         snap_after_window.skipped,
         cached_payloads,
         disk_bytes as f64 / (1024.0 * 1024.0),
+        metadata_bytes as f64 / (1024.0 * 1024.0),
         cpu_window_ms
     );
     println!("interactive_open_during_bg: median_ms={median_open_ms:.2} max_ms={max_open_ms:.2}");

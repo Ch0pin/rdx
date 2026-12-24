@@ -187,10 +187,17 @@ pub(super) fn prioritize(
     engine: &mut NativeEngine,
     cache: &mut super::SearchCache,
     classes: &mut Vec<&String>,
-    matcher: &Regex,
+    query: &super::CompiledQuery,
     cancel: &AtomicBool,
     interactive: &mut impl FnMut(&mut NativeEngine, &mut super::SearchCache),
 ) {
+    let matcher = &query.matcher;
+    let rejected = cache.disk.rejected_classes(
+        classes,
+        &query.query.text,
+        query.query.case_sensitive,
+        query.query.regex,
+    );
     let mut plans = HashMap::new();
     let mut hints = Vec::with_capacity(classes.len());
     for (index, name) in classes.iter().enumerate() {
@@ -199,6 +206,13 @@ pub(super) fn prioritize(
         }
         if cancel.load(Ordering::Relaxed) {
             return;
+        }
+        // Cache-rejected classes are guaranteed to produce zero hits, so skipping
+        // DEX hint evaluation on them preserves fast fully-cached searches while
+        // keeping the exact same relative order for every matching class.
+        if rejected[index] {
+            hints.push(false);
+            continue;
         }
         let Some(class) = engine.dex_class(name) else {
             hints.push(false);

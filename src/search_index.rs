@@ -64,6 +64,7 @@ struct SharedState {
     interactive_active: AtomicUsize,
     interactive_idle: Mutex<Option<Instant>>,
     interactive_wake: std::sync::Condvar,
+    cache_epoch: AtomicU64,
 }
 impl Default for SharedState {
     fn default() -> Self {
@@ -78,6 +79,7 @@ impl Default for SharedState {
             interactive_active: AtomicUsize::new(0),
             interactive_idle: Mutex::new(None),
             interactive_wake: std::sync::Condvar::new(),
+            cache_epoch: AtomicU64::new(0),
         }
     }
 }
@@ -335,14 +337,42 @@ impl SharedIndex {
             .unwrap()
             .rejects(key, text, sensitive, regex, definitions)
     }
+    pub fn rejected_classes(
+        &self,
+        classes: &[&String],
+        text: &str,
+        sensitive: bool,
+        regex: bool,
+    ) -> Vec<bool> {
+        let disk = self.0.disk.lock().unwrap();
+        classes
+            .iter()
+            .map(|name| {
+                disk.rejects(
+                    &SearchTarget::Class((*name).clone()),
+                    text,
+                    sensitive,
+                    regex,
+                    false,
+                )
+            })
+            .collect()
+    }
     pub fn remove(&self, key: &SearchTarget) {
         self.0.disk.lock().unwrap().remove(key);
+        self.0.cache_epoch.fetch_add(1, Ordering::AcqRel);
     }
     pub fn stats(&self) -> (usize, usize, usize, usize) {
         self.0.disk.lock().unwrap().stats()
     }
     pub fn clear(&self) {
         self.0.disk.lock().unwrap().clear();
+        self.0.cache_epoch.fetch_add(1, Ordering::AcqRel);
+        self.notify_interactive_waiters();
+    }
+    /// Monotonic generation bumped whenever cached entries are cleared or invalidated.
+    pub fn cache_epoch(&self) -> u64 {
+        self.0.cache_epoch.load(Ordering::Acquire)
     }
     pub fn has_complete_class(&self, class: &str) -> bool {
         self.0

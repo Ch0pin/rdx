@@ -155,7 +155,7 @@ impl CompiledQuery {
     }
 }
 
-fn is_standard_package(name: &str) -> bool {
+pub(crate) fn is_standard_package(name: &str) -> bool {
     STANDARD_PACKAGES
         .iter()
         .any(|pattern| package_matches(name, pattern))
@@ -1355,19 +1355,15 @@ pub fn run_search_interactive(
     }
     // DEX hints change order, never coverage. Generated Java can contain text
     // absent from the DEX pools, so every remaining class stays in the scan.
-    // An entirely indexed corpus already searches cheaply without this pass.
-    if resume.is_none()
-        && !cache.legacy
-        && q.code
-        && selected
-            .iter()
-            .any(|name| !cache.contains(&SearchTarget::Class((*name).clone())))
-    {
+    // Always apply the same prioritization regardless of cache state (skipping
+    // only cache-rejected non-matching classes inside `prioritize`) so search
+    // result ordering and pagination stay identical whether 0%, 50% or 100% cached.
+    if resume.is_none() && !cache.legacy && q.code {
         candidates::prioritize(
             engine,
             cache,
             &mut selected,
-            &query.matcher,
+            query,
             cancel,
             &mut interactive,
         );

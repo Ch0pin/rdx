@@ -3788,6 +3788,7 @@ impl Drop for OpenedInstance {
 
 fn open_load_profile(args: &Value) -> Result<LoadLimits> {
     let profile = match args.get("load_profile") {
+        None if args["headless"] != true => LoadLimits::GUI,
         None => LoadLimits::Standard,
         Some(value) if value == "standard" => LoadLimits::Standard,
         Some(value) if value == "large" => LoadLimits::Large,
@@ -3795,7 +3796,7 @@ fn open_load_profile(args: &Value) -> Result<LoadLimits> {
     };
     ensure!(
         args.get("load_profile").is_none() || args["headless"] == true,
-        "load_profile requires headless=true; GUI loads select their profile in the GUI"
+        "load_profile requires headless=true; GUI projects automatically use the large profile"
     );
     Ok(profile)
 }
@@ -3869,7 +3870,7 @@ fn open_apk_request(
             load_profile: profile,
         },
     );
-    Ok(json!({"instance_id":id,"state":"launching","apk_path":path}))
+    Ok(json!({"instance_id":id,"state":"launching","apk_path":path,"load_profile":profile.name()}))
 }
 
 /// Only the owning gateway can release an explicitly opened headless project.

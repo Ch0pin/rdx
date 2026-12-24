@@ -8,9 +8,9 @@ RDX is alpha software. Unsupported methods remain explicitly labelled DEX disass
 
 While a project opens, a persistent indexing banner shows its filename, current loading stage, and elapsed time. Archive files can be browsed as soon as they are available; class navigation, code search, and analysis wait for the project index. The banner remains visible while navigating or auto-hiding the toolbar and clears when loading completes or fails. Stages are reported directly; no estimated percentage is displayed.
 
-If a recognized project-loading limit is reached, the GUI offers **Retry with higher limits** or **Cancel**. The standard profile allows 1 GiB of retained parsed-DEX allocations, 250,000 classes and 256 MiB of combined DEX input. The large-APK profile allows 2 GiB, 600,000 classes and 512 MiB respectively. It also allows each resource table to be up to 128 MiB (standard: 64 MiB), and a 512 MiB decoded-resource index (standard: 256 MiB). The combined resource-table input limit remains 256 MiB. Total process RAM can exceed the parser allocation budget. Per-DEX input and temporary-parser limits remain unchanged.
+RDX automatically opens desktop projects with limits of 600,000 classes, 2 GiB of retained parsed DEX data and 512 MiB of combined DEX input. Each resource table can be up to 128 MiB, with up to 256 MiB of combined resource-table input and a 512 MiB decoded-resource index. RDX allocates memory as needed. Total process memory can exceed the parser budget.
 
-Higher limits require an explicit retry and apply only to the current APK during this session, including reloads of the same path. Opening a different file restores standard limits. If the larger profile also fails, RDX reports the remaining limit; it never raises limits repeatedly or publishes a partial class inventory. Malformed-input and unsupported-format errors use the normal diagnostics. CLI loading keeps standard limits; agents can use the GUI's accepted, shared project through MCP.
+If an input exceeds a loading limit, RDX reports it in Diagnostics and stops loading. CLI and headless MCP loads keep their standard defaults. Agents connected to a desktop project share its loaded data.
 
 ## Run from source
 

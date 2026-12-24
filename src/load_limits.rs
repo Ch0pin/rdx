@@ -8,6 +8,10 @@ pub enum LoadLimits {
     Large,
 }
 impl LoadLimits {
+    /// Open desktop projects once with the full bounded profile. These are
+    /// upper bounds, not preallocated buffers.
+    pub const GUI: Self = Self::Large;
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::Standard => "standard",

@@ -810,13 +810,12 @@ launch another window. A different path, mode or profile with the same key is
 rejected. A failed launch keeps that key's identity; retrying with higher limits
 requires a new key.
 
-Headless loads accept `load_profile: "standard"` (default) or the explicit bounded
-`load_profile: "large"`, reusing the GUI's existing per-project limits. For example:
+Desktop projects automatically use the large profile, including when launched through MCP.
+Headless loads default to the standard profile. To use the large profile in a headless session, pass
 `{"path":"/absolute/path/app.apk","request_key":"large-retry-1","headless":true,"load_profile":"large"}`.
-Launch responses and `get_instance_info.load_profile` report the effective profile;
-shared GUI projects report the GUI-selected profile. `load_profile` requires
-`headless: true`; the GUI selects its own profile. Limit failures preserve complete
-project loading and remain failures until an explicitly larger load succeeds.
+Only headless launches accept an explicit `load_profile`. Launch responses and
+`get_instance_info.load_profile` report the effective profile. If a loading limit is exceeded,
+RDX stops before publishing a partial class inventory.
 
 `get_health` accepts the same filters and discovery pagination. It reports
 `transport: "connected"`, gateway executable path, version, PID, and executable

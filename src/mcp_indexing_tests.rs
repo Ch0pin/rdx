@@ -472,6 +472,11 @@ fn headless_open_request_deduplicates_mode_and_path_and_releases_registration() 
 
 #[test]
 fn headless_load_profiles_validate_and_bind_retry_identity() {
+    assert_eq!(open_load_profile(&json!({})).unwrap(), LoadLimits::Large);
+    assert_eq!(
+        open_load_profile(&json!({"headless":false})).unwrap(),
+        LoadLimits::Large
+    );
     let directory =
         std::env::temp_dir().join(format!("rdx-headless-profiles-{}", random_id().unwrap()));
     fs::create_dir_all(&directory).unwrap();

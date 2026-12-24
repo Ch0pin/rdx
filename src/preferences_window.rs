@@ -94,6 +94,7 @@ pub struct Controls<'a> {
     pub font_size: &'a mut f32,
     pub fallback: &'a mut rdx::alternate_source::FallbackEngine,
     pub workers: &'a mut usize,
+    pub background_indexing: &'a mut bool,
     pub tabs_auto_hide: &'a mut bool,
     pub menu_auto_hide: &'a mut bool,
     pub busy: bool,
@@ -130,6 +131,7 @@ impl PreferencesWindow {
             *controls.font_size,
             *controls.fallback,
             *controls.workers,
+            *controls.background_indexing,
             *controls.tabs_auto_hide,
             *controls.menu_auto_hide,
             ctx.options(|o| o.theme_preference),
@@ -238,6 +240,14 @@ impl PreferencesWindow {
                         ui.weak(format!("Auto uses {} workers on this machine. Applies to the next search.", rdx::search::resolve_workers(0)));
                         ui.add_space(8.0);
                         ui.label("More workers can speed up code searches while using more CPU and memory.");
+                        ui.add_space(12.0);
+                        ui.checkbox(
+                            controls.background_indexing,
+                            "Index code in the background",
+                        )
+                        .on_hover_text(
+                            "Prepares code search results while you browse. Indexing yields to interactive operations and uses the existing search cache.",
+                        );
                     }
                     Tab::Memory => controls.dex_memory.show(ui, controls.active_dex_bytes),
                     Tab::General => {
@@ -259,6 +269,7 @@ impl PreferencesWindow {
             *controls.font_size,
             *controls.fallback,
             *controls.workers,
+            *controls.background_indexing,
             *controls.tabs_auto_hide,
             *controls.menu_auto_hide,
             ctx.options(|o| o.theme_preference),

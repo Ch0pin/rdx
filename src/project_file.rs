@@ -267,6 +267,7 @@ pub fn pre_decompile_all(
         return Ok((0, 0));
     }
     let index = engine.search_index();
+    let _interactive = index.begin_interactive();
     let missing = index.filter_missing_complete_classes(classes);
     let already_cached = total.saturating_sub(missing.len());
     on_progress(already_cached, total);

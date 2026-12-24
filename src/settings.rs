@@ -75,6 +75,8 @@ pub struct Settings {
     pub dex_memory: crate::dex_memory::Preference,
     /// Render pool size for Code searches; `0` sizes it automatically.
     pub search_workers: usize,
+    /// Automatically populate the search cache in the background while browsing (GUI default: true).
+    pub background_indexing: bool,
 }
 
 impl Default for Settings {
@@ -93,6 +95,7 @@ impl Default for Settings {
             search: SearchPreferences::default(),
             dex_memory: Default::default(),
             search_workers: 0,
+            background_indexing: true,
         }
     }
 }
@@ -348,6 +351,7 @@ mod tests {
             },
             dex_memory: crate::dex_memory::Preference::Custom(1),
             search_workers: 4,
+            background_indexing: false,
         };
         store.0.save(&settings).unwrap();
         assert_eq!(store.0.load().unwrap(), settings);
@@ -367,6 +371,20 @@ mod tests {
             settings.word_wrap = enabled;
             store.0.save(&settings).unwrap();
             assert_eq!(store.0.load().unwrap().word_wrap, enabled);
+        }
+    }
+
+    #[test]
+    fn background_indexing_defaults_true_for_old_settings_and_persists_both_choices() {
+        let store = TemporaryStore::new();
+        store.0.save(&Settings::default()).unwrap();
+        fs::write(store.0.path.as_ref().unwrap(), br#"{"font_size":16.0}"#).unwrap();
+        let mut settings = store.0.load().unwrap();
+        assert!(settings.background_indexing);
+        for enabled in [false, true] {
+            settings.background_indexing = enabled;
+            store.0.save(&settings).unwrap();
+            assert_eq!(store.0.load().unwrap().background_indexing, enabled);
         }
     }
 

@@ -667,6 +667,7 @@ mod tests {
                         false,
                         false,
                         Some(512 * 1024 * 1024),
+                        None,
                         |ui| {
                             doc.show_class_tabs(ui, &project, name, &code.source_hash);
                         },

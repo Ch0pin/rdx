@@ -226,6 +226,7 @@ impl Reporter {
     /// The classes a continuation scans once the limit stopped reporting.
     fn remaining(&self, classes: &[&String]) -> Option<SearchResume> {
         (self.next < classes.len()).then(|| SearchResume {
+            pending_rank: None,
             classes: classes[self.next..]
                 .iter()
                 .map(|name| (*name).clone())
@@ -537,9 +538,14 @@ pub(super) fn run(
     interactive: &mut impl FnMut(&mut NativeEngine, &mut SearchCache),
     workers: usize,
     limit: usize,
-    skip: usize,
+    resume: Option<&SearchResume>,
 ) -> SearchSummary {
-    run_with_workers(
+    let rank = match resume {
+        Some(page) => page.pending_rank.clone(),
+        None if query.query.code => Some(0..classes.len()),
+        None => None,
+    };
+    run_page(
         engine,
         cache,
         classes,
@@ -549,7 +555,9 @@ pub(super) fn run(
         interactive,
         resolve_workers(workers),
         limit,
-        skip,
+        resume.map_or(0, |page| page.skip),
+        rank,
+        None,
     )
 }
 
@@ -567,6 +575,7 @@ pub fn resolve_workers(requested: usize) -> usize {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_with_workers(
     engine: &mut NativeEngine,
@@ -592,6 +601,7 @@ pub(super) fn run_with_workers(
         limit,
         skip,
         None,
+        None,
     )
 }
 
@@ -606,7 +616,7 @@ pub(super) struct PageControl {
 pub(super) fn run_page(
     engine: &mut NativeEngine,
     cache: &mut SearchCache,
-    classes: &[&String],
+    input: &[&String],
     query: &CompiledQuery,
     cancel: &AtomicBool,
     emit: &mut impl FnMut(SearchUpdate),
@@ -614,6 +624,7 @@ pub(super) fn run_page(
     workers: usize,
     limit: usize,
     skip: usize,
+    pending_rank: Option<std::ops::Range<usize>>,
     page: Option<PageControl>,
 ) -> SearchSummary {
     let workers = workers.clamp(1, MAX_WORKERS);
@@ -625,7 +636,7 @@ pub(super) fn run_page(
     let stop = AtomicBool::new(false);
     let started = std::sync::atomic::AtomicUsize::new(0);
     let summary = std::thread::scope(|scope| {
-        let (jobs_tx, jobs_rx) = mpsc::sync_channel::<usize>(window);
+        let (jobs_tx, jobs_rx) = mpsc::sync_channel::<(usize, &str)>(window);
         let jobs_rx = Arc::new(Mutex::new(jobs_rx));
         let (results_tx, results_rx) = mpsc::sync_channel(window);
         let mut handles = Vec::with_capacity(workers);
@@ -639,18 +650,18 @@ pub(super) fn run_page(
             let budget = &budget;
             handles.push(scope.spawn(move || {
                 loop {
-                    let Ok(index) = jobs_rx.lock().unwrap().recv() else {
+                    let Ok((index, name)) = jobs_rx.lock().unwrap().recv() else {
                         break;
                     };
                     if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    let estimate = worker.search_work_bytes(classes[index]).min(budget.limit);
+                    let estimate = worker.search_work_bytes(name).min(budget.limit);
                     if !budget.reserve(index, estimate, cancel) {
                         break;
                     }
                     started.fetch_add(1, Ordering::Relaxed);
-                    let result = render_job(&mut worker, &disk, classes[index], legacy, || {
+                    let result = render_job(&mut worker, &disk, name, legacy, || {
                         stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed)
                     });
                     let bytes = rendered_bytes(&result);
@@ -665,8 +676,18 @@ pub(super) fn run_page(
             }));
         }
 
+        // Stable partition on demand. Already ranked work (including a
+        // partial first document) comes first. Any new non-hinted classes
+        // follow the deferred ones from the previous page, in input order.
+        let mut pending = pending_rank
+            .filter(|r| r.start <= r.end && r.end <= input.len())
+            .unwrap_or(input.len()..input.len());
+        let mut classes = Vec::with_capacity(input.len());
+        classes.extend_from_slice(&input[..pending.start]);
+        let mut deferred = input[pending.end..].to_vec();
+        let mut hints = candidates::Hints::default();
         let mut summary = SearchSummary {
-            total: classes.len(),
+            total: input.len(),
             ..Default::default()
         };
         let mut reporter = Reporter::new(limit, skip);
@@ -686,7 +707,7 @@ pub(super) fn run_page(
             }
             // Disk-backed results can move farther ahead than in-memory
             // sources while the reporter waits for the earliest render.
-            while next < classes.len()
+            while next < input.len()
                 && in_flight.len() < window
                 && reporter.can_admit(next, in_flight.len())
                 && reporter.wants_more(&summary)
@@ -696,35 +717,60 @@ pub(super) fn run_page(
                     summary.cancelled = true;
                     break 'scan;
                 }
-                let name = classes[next];
-                let key = SearchTarget::Class((*name).clone());
-                if !(next == 0 && page.is_some_and(|page| page.source_from > 0))
-                    && cache.disk.rejects(
-                        &key,
-                        &query.query.text,
-                        query.query.case_sensitive,
-                        query.query.regex,
-                        false,
-                    )
-                {
-                    reporter.buffer(next, Outcome::Rejected);
-                } else if cache.contains(&key) {
-                    reporter.buffer(next, Outcome::Cached);
+                let unranked = next == classes.len() && !pending.is_empty();
+                let name = if unranked {
+                    let name = input[pending.start];
+                    pending.start += 1;
+                    name
                 } else {
-                    if jobs_tx.send(next).is_err() {
-                        record_error(&mut summary, "Source workers stopped".into());
-                        break 'scan;
+                    if next == classes.len() {
+                        classes.append(&mut deferred);
                     }
-                    in_flight.insert(next);
-                    budget.head(reporter.next);
+                    classes[next]
+                };
+                let key = SearchTarget::Class(name.clone());
+                let q = &query.query;
+                let rejected = !(next == 0 && page.is_some_and(|page| page.source_from > 0))
+                    && cache
+                        .disk
+                        .rejects(&key, &q.text, q.case_sensitive, q.regex, false);
+                // A proven miss can be counted immediately. For possible hits,
+                // deliver exact names and DEX hints before the generated-Java tail.
+                if unranked
+                    && !rejected
+                    && (q.regex || !query.exact_class_match(name))
+                    && !hints.matches(engine, name, &query.matcher, cancel)
+                {
+                    deferred.push(name);
+                    // Keep servicing completed work even across long runs
+                    // without a hint. No jobs are queued for deferred names yet.
+                    if in_flight.is_empty() || !pending.start.is_multiple_of(128) {
+                        continue;
+                    }
+                } else {
+                    if unranked {
+                        classes.push(name);
+                    }
+                    if rejected {
+                        reporter.buffer(next, Outcome::Rejected);
+                    } else if cache.contains(&key) {
+                        reporter.buffer(next, Outcome::Cached);
+                    } else {
+                        if jobs_tx.send((next, name)).is_err() {
+                            record_error(&mut summary, "Source workers stopped".into());
+                            break 'scan;
+                        }
+                        in_flight.insert(next);
+                        budget.head(reporter.next);
+                    }
+                    next += 1;
                 }
-                next += 1;
                 // Finished renders are collected during admission too, so a run
                 // of indexed classes never delays reporting an earlier render.
                 while let Ok(received) = results_rx.try_recv() {
                     collect(
                         received,
-                        classes,
+                        &classes,
                         &budget,
                         &mut in_flight,
                         cache,
@@ -736,7 +782,7 @@ pub(super) fn run_page(
                     &mut summary,
                     engine,
                     cache,
-                    classes,
+                    &classes,
                     query,
                     &budget,
                     cancel,
@@ -757,7 +803,7 @@ pub(super) fn run_page(
                 Ok(received) => {
                     collect(
                         received,
-                        classes,
+                        &classes,
                         &budget,
                         &mut in_flight,
                         cache,
@@ -768,7 +814,7 @@ pub(super) fn run_page(
                         &mut summary,
                         engine,
                         cache,
-                        classes,
+                        &classes,
                         query,
                         &budget,
                         cancel,
@@ -789,7 +835,7 @@ pub(super) fn run_page(
                         &mut summary,
                         engine,
                         cache,
-                        classes,
+                        &classes,
                         query,
                         &budget,
                         cancel,
@@ -807,9 +853,19 @@ pub(super) fn run_page(
             summary.page_source_offset = reporter.partial_source;
             summary.time_budget = reporter.timed_out;
             if !reporter.numeric_page {
-                summary.resume = reporter.remaining(classes);
+                let prefix = classes.len() - reporter.next;
+                let unranked = pending.len();
+                classes.extend_from_slice(&input[pending]);
+                classes.append(&mut deferred);
+                debug_assert_eq!(classes.len(), input.len());
+                summary.resume = reporter.remaining(&classes);
+                if let Some(resume) = &mut summary.resume
+                    && unranked > 0
+                {
+                    resume.pending_rank = Some(prefix..prefix + unranked);
+                }
             }
-            summary.limited = reporter.next < classes.len();
+            summary.limited = reporter.next < input.len();
         }
         if !summary.limited {
             summary.page_position = reporter.next;
@@ -1637,6 +1693,7 @@ mod tests {
                 2,
                 500,
                 0,
+                None,
                 Some(PageControl {
                     source_from: 0,
                     deadline: Instant::now() - Duration::from_secs(1),

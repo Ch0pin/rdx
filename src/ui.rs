@@ -697,6 +697,8 @@ pub struct App {
     menu_auto_hide: bool,
     /// Requested Code search pool size; `0` is automatic.
     search_workers: usize,
+    background_indexing: bool,
+    background_indexer: Option<rdx::background_index::BackgroundIndexer>,
     menu_hovered: bool,
     menu_height: f32,
     tabs_hovered: bool,
@@ -800,6 +802,7 @@ impl App {
         last_preferences.tabs_auto_hide = preferences.tabs_auto_hide;
         last_preferences.menu_auto_hide = preferences.menu_auto_hide;
         last_preferences.search_workers = preferences.search_workers;
+        last_preferences.background_indexing = preferences.background_indexing;
         last_preferences.alternate_fallback = preferences.alternate_fallback;
         crate::ui_style::install(&cc.egui_ctx);
         let (tx, rx) = mpsc::channel();
@@ -865,6 +868,8 @@ impl App {
             tabs_auto_hide: preferences.tabs_auto_hide,
             menu_auto_hide: preferences.menu_auto_hide,
             search_workers: preferences.search_workers,
+            background_indexing: preferences.background_indexing,
+            background_indexer: None,
             menu_hovered: false,
             menu_height: 48.0,
             tabs_hovered: false,
@@ -979,6 +984,7 @@ impl App {
         preferences.tabs_auto_hide = self.tabs_auto_hide;
         preferences.menu_auto_hide = self.menu_auto_hide;
         preferences.search_workers = self.search_workers;
+        preferences.background_indexing = self.background_indexing;
         preferences.alternate_fallback = self.alternate_fallback;
         if preferences == self.last_preferences {
             return;
@@ -1007,7 +1013,45 @@ impl App {
             self.asset_grouping,
         );
     }
+    fn start_background_indexing(&mut self, ctx: &egui::Context) {
+        self.background_indexer = None;
+        if !self.background_indexing {
+            return;
+        }
+        let (Some(snapshot), Some(project)) = (&self.shared_project, &self.project) else {
+            return;
+        };
+        let wake_ctx = ctx.clone();
+        let on_progress: Arc<dyn Fn() + Send + Sync> =
+            Arc::new(move || wake_ctx.request_repaint_of(egui::ViewportId::ROOT));
+        self.background_indexer = Some(rdx::background_index::BackgroundIndexer::start(
+            snapshot.engine(),
+            project.classes.clone(),
+            self.generation,
+            rdx::background_index::BackgroundIndexConfig {
+                enabled: self.background_indexing,
+                ..Default::default()
+            },
+            Some(on_progress),
+        ));
+    }
+
+    fn apply_background_indexing_toggle(&mut self, previous: bool, ctx: &egui::Context) {
+        if previous == self.background_indexing {
+            return;
+        }
+        if let Some(indexer) = &self.background_indexer {
+            indexer.set_enabled(self.background_indexing);
+        } else if self.background_indexing && self.shared_project.is_some() && !self.loading_project
+        {
+            self.start_background_indexing(ctx);
+        }
+    }
+
     fn stop(&mut self) {
+        if let Some(indexer) = self.background_indexer.take() {
+            indexer.stop();
+        }
         if let Some(export) = self.plugin_export.take() {
             export.cancel.store(true, Ordering::Relaxed);
         }
@@ -1735,6 +1779,7 @@ impl App {
             self.call_graph.lambda_creators_requested(),
         );
         thread::spawn(move || {
+            let _interactive = worker_engine.search_index().begin_interactive();
             let graph = match &origin {
                 crate::call_graph_window::Origin::Location {
                     class,
@@ -1846,6 +1891,7 @@ impl App {
             ctx.clone(),
         );
         thread::spawn(move || {
+            let _interactive = engine.search_index().begin_interactive();
             let emit = |update| {
                 let _ = tx.send(Event::UsagesUpdate(generation, id, update));
                 ctx.request_repaint();
@@ -3368,6 +3414,7 @@ impl App {
                             if let Some(loaded) = self.pending_project_restore.take() {
                                 self.restore_saved_project(loaded, ctx);
                             }
+                            self.start_background_indexing(ctx);
                         }
                         Err(error) => {
                             self.pending_project_restore = None;
@@ -4942,93 +4989,21 @@ fn draw_tree(
 const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
 
-#[cfg(target_os = "macos")]
-pub(crate) fn process_memory_bytes() -> Option<u64> {
-    let pid = std::process::id() as i32;
-    let mut usage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
-    let res = unsafe {
-        libc::proc_pid_rusage(
-            pid,
-            libc::RUSAGE_INFO_V2,
-            (&mut usage as *mut libc::rusage_info_v2).cast(),
-        )
-    };
-    if res == 0 && usage.ri_phys_footprint > 0 {
-        return Some(usage.ri_phys_footprint);
-    }
-    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of_val(&info) as i32;
-    let result = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDTASKINFO,
-            0,
-            (&mut info as *mut libc::proc_taskinfo).cast(),
-            size,
-        )
-    };
-    (result == size).then_some(info.pti_resident_size)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn process_memory_bytes() -> Option<u64> {
-    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
-    let resident_pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
-    resident_pages.checked_mul(page_size)
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) fn process_memory_bytes() -> Option<u64> {
-    #[repr(C)]
-    #[allow(dead_code)]
-    struct ProcessMemoryCounters {
-        cb: u32,
-        page_fault_count: u32,
-        peak_working_set_size: usize,
-        working_set_size: usize,
-        quota_peak_paged_pool_usage: usize,
-        quota_paged_pool_usage: usize,
-        quota_peak_non_paged_pool_usage: usize,
-        quota_non_paged_pool_usage: usize,
-        pagefile_usage: usize,
-        peak_pagefile_usage: usize,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentProcess() -> *mut core::ffi::c_void;
-        fn K32GetProcessMemoryInfo(
-            process: *mut core::ffi::c_void,
-            ppsmem_counters: *mut ProcessMemoryCounters,
-            cb: u32,
-        ) -> i32;
-    }
-    let mut counters: ProcessMemoryCounters = unsafe { std::mem::zeroed() };
-    counters.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
-    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-    if ok != 0 {
-        u64::try_from(counters.working_set_size).ok()
-    } else {
-        None
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-pub(crate) fn process_memory_bytes() -> Option<u64> {
-    None
-}
+pub(crate) use rdx::background_index::process_memory_bytes;
 
 pub(crate) fn format_memory_usage(bytes: u64) -> String {
     format!("usage: {:.2} GB", bytes as f64 / BYTES_PER_GB)
 }
 
-/// Keep the current status, class view controls, memory usage and screenshot tip on one row.
+/// Keep the current status, class view controls, background indexing indicator,
+/// memory usage and screenshot tip on one row.
 pub(crate) fn status_row(
     ui: &mut egui::Ui,
     status: &str,
     busy: bool,
     asset_busy: bool,
     memory_bytes: Option<u64>,
+    background_index: Option<rdx::background_index::BackgroundIndexProgress>,
     class_tabs: impl FnOnce(&mut egui::Ui),
 ) {
     ui.horizontal(|ui| {
@@ -5050,12 +5025,14 @@ pub(crate) fn status_row(
                 crate::icons::small(ui, crate::icons::Icon::Tip);
                 ui.label(egui::RichText::new("Tip:").small().weak());
             }
+            let mut right_has_item = show_tip;
             if let Some(bytes) = memory_bytes
                 && ui.available_width() >= 280.0
             {
-                if show_tip {
+                if right_has_item {
                     ui.separator();
                 }
+                right_has_item = true;
                 let gb = bytes as f64 / BYTES_PER_GB;
                 let mb = bytes as f64 / BYTES_PER_MB;
                 let tooltip = format!("RDX memory usage: {gb:.2} GB ({mb:.0} MB)");
@@ -5069,6 +5046,15 @@ pub(crate) fn status_row(
                     ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
                 crate::icons::paint(ui, rect, crate::icons::Icon::Memory);
                 response.on_hover_text(tooltip);
+            }
+            if let Some(progress) = background_index.filter(|p| p.should_show_status())
+                && ui.available_width() >= 360.0
+            {
+                if right_has_item {
+                    ui.separator();
+                }
+                ui.label(egui::RichText::new(progress.status_label()).small().weak())
+                    .on_hover_text(progress.tooltip_text());
             }
             class_tabs(ui);
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -5545,6 +5531,7 @@ impl eframe::App for App {
                 });
         }
         self.about_window.show(ctx);
+        let previous_background_indexing = self.background_indexing;
         self.preferences_window.show(
             ctx,
             crate::preferences_window::Controls {
@@ -5558,12 +5545,14 @@ impl eframe::App for App {
                     .map(|p| p.engine().load_limits().retained_bytes()),
                 fallback: &mut self.alternate_fallback,
                 workers: &mut self.search_workers,
+                background_indexing: &mut self.background_indexing,
                 tabs_auto_hide: &mut self.tabs_auto_hide,
                 menu_auto_hide: &mut self.menu_auto_hide,
                 busy: self.busy,
             },
         );
         self.apply_fallback_change(previous_fallback, ctx);
+        self.apply_background_indexing_toggle(previous_background_indexing, ctx);
         if choose_file {
             self.pick_open_file(ctx);
         }
@@ -5578,12 +5567,21 @@ impl eframe::App for App {
         self.indexing_banner(ctx);
         self.project_banners_and_modals(ctx);
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            let background_index = self
+                .background_indexer
+                .as_ref()
+                .filter(|indexer| indexer.generation() == self.generation)
+                .map(|indexer| {
+                    indexer.refresh_if_invalidated();
+                    indexer.snapshot()
+                });
             status_row(
                 ui,
                 &self.status,
                 self.busy && !self.loading_project,
                 self.asset_busy,
                 self.memory_bytes,
+                background_index,
                 |ui| {
                     if let Some(tab) = self.tabs.get_mut(self.selected)
                         && !tab.loading_navigation
@@ -6729,6 +6727,7 @@ fn snapshot_preferences(
         menu_auto_hide: false,
         dex_memory: Default::default(),
         search_workers: 0,
+        background_indexing: true,
         search_keep_open: search.keep_open,
         search,
     }
@@ -7251,6 +7250,8 @@ mod settings_tests {
             settings_store: SettingsStore::new(),
             dex_memory: Default::default(),
             search_workers: 0,
+            background_indexing: false,
+            background_indexer: None,
             last_preferences: Settings::default(),
             tx,
             rx,

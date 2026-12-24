@@ -303,7 +303,7 @@ fn apk_code_search_profile() {
         &mut engine,
         &mut cache,
         &mut selected,
-        &query.matcher,
+        &query,
         &cancel,
         &mut |_, _| {},
     );
@@ -404,7 +404,7 @@ fn apk_code_search_profile() {
             &mut |_, _| {},
             0,
             0,
-            0,
+            None,
         );
         let seconds = started.elapsed().as_secs_f64();
         let (entries, payloads, metadata, payload_bytes) = cache.index_stats();

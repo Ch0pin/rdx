@@ -3,6 +3,7 @@ mod annotation_usage;
 mod annotation_values;
 pub mod apk;
 pub mod app_icon;
+pub mod background_index;
 pub mod bytecode;
 pub mod engine;
 pub mod engines;

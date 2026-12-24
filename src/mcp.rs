@@ -705,6 +705,7 @@ fn project_request(
             .exports
             .status(required(args, "job_id")?, name == "cancel_export");
     }
+    let _interactive = project.analysis_snapshot.search_index().begin_interactive();
     if name == "export_package_source" {
         ensure!(!cancel.load(Ordering::Relaxed), "CANCELLED");
         check_project_file(project)?;

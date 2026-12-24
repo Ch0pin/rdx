@@ -40,7 +40,6 @@ const SNAPSHOT_FORMAT_VERSION_JSON: u32 = 1;
 const SNAPSHOT_FORMAT_VERSION_BIN: u32 = 2;
 pub const SNAPSHOT_PACK_FILE: &str = "source_index.rdx";
 pub const SNAPSHOT_META_FILE: &str = "source_index.meta";
-static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotStats {
@@ -269,6 +268,19 @@ impl SharedIndex {
     pub(crate) fn truncate_payload_for_test(&self) {
         self.0.disk.lock().unwrap().truncate_payload_for_test();
     }
+    #[cfg(test)]
+    pub(crate) fn set_session_for_test(&self, session: Arc<crate::session_cache::SessionManager>) {
+        self.0.disk.lock().unwrap().set_session(session);
+    }
+    #[cfg(test)]
+    pub(crate) fn backing_directory_for_test(&self) -> Option<PathBuf> {
+        self.0
+            .disk
+            .lock()
+            .unwrap()
+            .backing_directory()
+            .map(Path::to_path_buf)
+    }
 }
 #[derive(Default)]
 struct OwnedDirectories {
@@ -300,17 +312,22 @@ impl SessionCleanup {
 }
 impl Drop for SessionCleanup {
     fn drop(&mut self) {
-        let paths = {
-            let mut owned = self
-                .registry
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            owned.shutting_down = true;
-            owned.paths.drain().collect::<Vec<_>>()
-        };
-        for path in paths {
-            let _ = fs::remove_dir_all(path);
-        }
+        shutdown_registry(&self.registry);
+    }
+}
+
+pub(crate) fn shutdown_owned_directories() {
+    shutdown_registry(&registry());
+}
+
+fn shutdown_registry(registry: &Arc<Mutex<OwnedDirectories>>) {
+    let paths = {
+        let mut owned = registry.lock().unwrap_or_else(|error| error.into_inner());
+        owned.shutting_down = true;
+        owned.paths.drain().collect::<Vec<_>>()
+    };
+    for path in paths {
+        let _ = fs::remove_dir_all(path);
     }
 }
 
@@ -419,6 +436,7 @@ struct Entry {
 }
 pub struct DiskIndex {
     registry: Arc<Mutex<OwnedDirectories>>,
+    session: Option<Arc<crate::session_cache::SessionManager>>,
     directory: Option<PathBuf>,
     store: Option<fs::File>,
     store_len: usize,
@@ -435,6 +453,7 @@ impl Default for DiskIndex {
     fn default() -> Self {
         Self {
             registry: registry(),
+            session: None,
             directory: None,
             store: None,
             store_len: 0,
@@ -460,6 +479,18 @@ impl DiskIndex {
         // Headroom for resource documents and class-name capacity rounding.
         index.entry_limit = DEFAULT_ENTRY_LIMIT.max(classes.saturating_add(classes / 8));
         index
+    }
+
+    /// Bind this index to an explicit session manager (used by isolated tests).
+    #[cfg(test)]
+    pub(crate) fn set_session(&mut self, session: Arc<crate::session_cache::SessionManager>) {
+        self.session = Some(session);
+    }
+
+    /// Current private backing directory, if initialized.
+    #[cfg(test)]
+    pub(crate) fn backing_directory(&self) -> Option<&Path> {
+        self.directory.as_deref()
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -1243,35 +1274,18 @@ impl DiskIndex {
                 self.disabled = true;
                 return None;
             }
-            for _ in 0..10 {
-                let id = NEXT.fetch_add(1, Ordering::Relaxed);
-                let path = std::env::temp_dir().join(format!(
-                    "rdx-search-{}-{}-{id}",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .ok()?
-                        .as_nanos()
-                ));
-                let builder = fs::DirBuilder::new();
-                #[cfg(unix)]
-                let builder = {
-                    use std::os::unix::fs::DirBuilderExt;
-                    let mut builder = builder;
-                    builder.mode(0o700);
-                    builder
-                };
-                match builder.create(&path) {
-                    Ok(()) => {
-                        owned.paths.insert(path.clone());
-                        self.directory = Some(path);
-                        break;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(_) => {
-                        self.disabled = true;
-                        return None;
-                    }
+            let session = self
+                .session
+                .clone()
+                .unwrap_or_else(crate::session_cache::process_session);
+            match session.allocate_dir(crate::session_cache::CacheCategory::Search) {
+                Ok(path) => {
+                    owned.paths.insert(path.clone());
+                    self.directory = Some(path);
+                }
+                Err(_) => {
+                    self.disabled = true;
+                    return None;
                 }
             }
         }

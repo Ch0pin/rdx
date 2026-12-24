@@ -5195,6 +5195,10 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if rdx::session_cache::shutdown_requested() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         self.render_recovery.update(ctx);
         if self.memory_sampled_at.elapsed() >= std::time::Duration::from_secs(1) {
             self.memory_bytes = process_memory_bytes();

@@ -90,7 +90,9 @@ impl Drop for Gateway {
     }
 }
 fn spool_count(tmp: &Path) -> usize {
-    fs::read_dir(tmp)
+    // Spools must live inside `<tmp>/rdx-sessions/<uuid>/source-search/rdx-source-search-*`,
+    // never directly at the top level of `tmp`.
+    let top_level = fs::read_dir(tmp)
         .unwrap()
         .filter_map(Result::ok)
         .filter(|entry| {
@@ -99,7 +101,30 @@ fn spool_count(tmp: &Path) -> usize {
                 .to_string_lossy()
                 .starts_with("rdx-source-search-")
         })
-        .count()
+        .count();
+    assert_eq!(top_level, 0, "spools must be scoped inside rdx-sessions");
+
+    let sessions = tmp.join("rdx-sessions");
+    if !sessions.exists() {
+        return 0;
+    }
+    let mut total = 0;
+    for session in fs::read_dir(&sessions).unwrap().filter_map(Result::ok) {
+        let cat = session.path().join("source-search");
+        if cat.is_dir() {
+            total += fs::read_dir(&cat)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("rdx-source-search-")
+                })
+                .count();
+        }
+    }
+    total
 }
 #[test]
 fn headless_eof_removes_completed_and_active_source_job_spools() {

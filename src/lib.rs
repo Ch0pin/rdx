@@ -69,3 +69,4 @@ pub mod source_text;
 
 pub mod search;
 pub mod search_index;
+pub mod session_cache;

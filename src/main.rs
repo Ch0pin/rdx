@@ -16,7 +16,6 @@ mod render_recovery;
 mod screenshot;
 use rdx::search;
 mod search_benchmark;
-use rdx::search_index;
 mod search_window;
 mod settings;
 mod ui;
@@ -32,7 +31,6 @@ use std::path::Path;
 
 fn main() -> Result<std::process::ExitCode> {
     rdx::mcp::capture_build_identity();
-    let _search_cleanup = search_index::SessionCleanup::new();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let explicit_engine = args.first().is_some_and(|a| a == "--engine");
     if explicit_engine {
@@ -59,6 +57,13 @@ fn main() -> Result<std::process::ExitCode> {
             "Use --engine native with --list, --decompile, --export-source, --native-coverage, or --native-cfg-audit; the GUI also uses native Rust"
         );
     }
+    let (session_mode, background_cleanup) = match args.first().map(String::as_str) {
+        Some("mcp") if args.len() == 1 => (rdx::session_cache::SessionMode::Mcp, true),
+        Some(flag) if flag.starts_with('-') => (rdx::session_cache::SessionMode::Cli, false),
+        _ if args.len() <= 1 => (rdx::session_cache::SessionMode::Gui, true),
+        _ => (rdx::session_cache::SessionMode::Cli, false),
+    };
+    let _session_guard = rdx::session_cache::SessionGuard::start(session_mode, background_cleanup);
     match args.first().map(String::as_str) {
         Some("mcp") if args.len() == 1 => rdx::mcp::run_stdio()?,
         Some("--engines") if args.len() == 1 => {

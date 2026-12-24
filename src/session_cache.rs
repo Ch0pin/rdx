@@ -1,0 +1,1979 @@
+//! Centralized per-process temporary session manager with OS-backed lock ownership,
+//! deterministic normal-shutdown cleanup, and lock-verified abandoned-session recovery.
+//!
+//! Layout under `<system-temp>/rdx-sessions/` (or per-UID fallback on shared Unix `/tmp`):
+//! - `.cleanup.lock` — short-lived reader-writer coordination lock:
+//!   - Session creation holds a **shared** lock while creating `<uuid>/`, locking
+//!     `<uuid>/session.lock`, and writing `<uuid>/session.json`.
+//!   - Recovery triage holds a non-blocking **exclusive** lock only while enumerating
+//!     top-level entries, probing `session.lock` non-blockingly, and atomically renaming
+//!     abandoned sessions into `.trash/`.
+//! - `.trash/` — private deletion staging directory where each staged directory
+//!   `<uuid>-<nonce>` is guarded by a sibling exclusive lock `.trash/<uuid>-<nonce>.lock`
+//!   (a sibling file rather than a child file so Windows permits deleting the directory
+//!   while the deleter still holds the guard lock).
+//! - `<session-uuid>/` — RFC 4122 UUID v4 session directory owned by one RDX process:
+//!   - `session.lock` — exclusive OS file lock held for the lifetime of the process
+//!     with `O_CLOEXEC` / non-inheritable handle semantics so child processes never
+//!     inherit ownership.
+//!   - `session.json` — diagnostic metadata only (never trusted as authoritative paths).
+//!   - `search/`, `invokes/`, `usage/`, `alternate/`, `source-search/`, `split-apk/`
+//!     — lazily created disposable cache subdirectories.
+
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, Metadata, OpenOptions, TryLockError},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+/// Default periodic abandoned-session recovery interval (30 minutes).
+pub const DEFAULT_CLEANUP_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+const CLEANUP_LOCK_NAME: &str = ".cleanup.lock";
+const TRASH_DIR_NAME: &str = ".trash";
+const SESSION_LOCK_NAME: &str = "session.lock";
+const SESSION_META_NAME: &str = "session.json";
+const MAX_DELETE_DEPTH: usize = 256;
+const STARTUP_LOCK_RETRIES: usize = 3;
+const STARTUP_LOCK_BACKOFF: Duration = Duration::from_millis(15);
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+static SHUTDOWN_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static PROCESS_MODE: OnceLock<SessionMode> = OnceLock::new();
+static PROCESS_SESSION: OnceLock<Arc<SessionManager>> = OnceLock::new();
+
+/// Execution mode recorded in `session.json` for diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionMode {
+    Gui,
+    Mcp,
+    Cli,
+    Library,
+}
+
+impl SessionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gui => "gui",
+            Self::Mcp => "mcp",
+            Self::Cli => "cli",
+            Self::Library => "library",
+        }
+    }
+}
+
+/// Disposable temporary cache categories housed inside a session directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheCategory {
+    Search,
+    Invokes,
+    Usage,
+    Alternate,
+    SourceSearch,
+    SplitApk,
+}
+
+impl CacheCategory {
+    pub fn dir_name(self) -> &'static str {
+        match self {
+            Self::Search => "search",
+            Self::Invokes => "invokes",
+            Self::Usage => "usage",
+            Self::Alternate => "alternate",
+            Self::SourceSearch => "source-search",
+            Self::SplitApk => "split-apk",
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SessionMetadata {
+    schema_version: u32,
+    session_id: String,
+    app: String,
+    version: String,
+    mode: String,
+    pid: u32,
+    created_unix_ms: u128,
+}
+
+/// Summary of one abandoned-session recovery pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CleanupReport {
+    pub removed_sessions: usize,
+    pub recovered_interrupted: usize,
+    pub active_skipped: usize,
+    pub skipped_uncertain: usize,
+    pub failures: usize,
+    pub reclaimed_bytes: u64,
+    pub skipped_busy: bool,
+    pub cancelled: bool,
+    pub duration: Duration,
+}
+
+impl CleanupReport {
+    /// Emit a single concise diagnostic line to stderr only when cleanup acted or hit an issue.
+    /// Never writes to stdout so MCP stdio protocol framing stays clean.
+    pub fn log_if_notable(&self, trigger: &str) {
+        if self.removed_sessions == 0
+            && self.recovered_interrupted == 0
+            && self.failures == 0
+            && self.skipped_uncertain == 0
+        {
+            return;
+        }
+        eprintln!(
+            "rdx session cleanup ({trigger}): removed={} interrupted_recovered={} active_skipped={} uncertain_skipped={} failures={} reclaimed_bytes={} duration_ms={}",
+            self.removed_sessions,
+            self.recovered_interrupted,
+            self.active_skipped,
+            self.skipped_uncertain,
+            self.failures,
+            self.reclaimed_bytes,
+            self.duration.as_millis()
+        );
+    }
+}
+
+struct ActiveSession {
+    id: String,
+    dir: PathBuf,
+    lock_file: File,
+}
+
+enum SessionState {
+    Uninitialized,
+    Active(ActiveSession),
+    ShuttingDown,
+}
+
+/// Centralized temporary-session manager scoped to a single managed root directory.
+pub struct SessionManager {
+    root: PathBuf,
+    mode: SessionMode,
+    state: Mutex<SessionState>,
+    cleanup_running: AtomicBool,
+}
+
+impl SessionManager {
+    /// Construct a lazy session manager rooted at `root`.
+    /// Does not touch the filesystem until a cache is allocated or recovery runs.
+    pub fn new_in(root: PathBuf, mode: SessionMode) -> Arc<Self> {
+        Arc::new(Self {
+            root,
+            mode,
+            state: Mutex::new(SessionState::Uninitialized),
+            cleanup_running: AtomicBool::new(false),
+        })
+    }
+
+    /// Managed sessions root path.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Current session identifier if lazily initialized and still active.
+    pub fn session_id(&self) -> Option<String> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            SessionState::Active(active) => Some(active.id.clone()),
+            _ => None,
+        }
+    }
+
+    /// Current session directory path if lazily initialized and still active.
+    pub fn session_dir(&self) -> Option<PathBuf> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            SessionState::Active(active) => Some(active.dir.clone()),
+            _ => None,
+        }
+    }
+
+    /// Eagerly initialize the session directory and acquire its exclusive OS lock if not yet active.
+    pub fn ensure_initialized(&self) -> io::Result<PathBuf> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            SessionState::Active(active) => Ok(active.dir.clone()),
+            SessionState::ShuttingDown => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "RDX session is shutting down",
+            )),
+            SessionState::Uninitialized => {
+                let active = self.create_session_locked()?;
+                let dir = active.dir.clone();
+                *state = SessionState::Active(active);
+                Ok(dir)
+            }
+        }
+    }
+
+    /// Return (creating lazily if needed) the category subdirectory inside this session.
+    pub fn category_dir(&self, category: CacheCategory) -> io::Result<PathBuf> {
+        let session_dir = self.ensure_initialized()?;
+        let cat_dir = session_dir.join(category.dir_name());
+        ensure_private_dir(&cat_dir)?;
+        Ok(cat_dir)
+    }
+
+    /// Allocate a new private subdirectory under `<session>/<category>/<unique>`.
+    pub fn allocate_dir(&self, category: CacheCategory) -> io::Result<PathBuf> {
+        let cat_dir = self.category_dir(category)?;
+        for _ in 0..16 {
+            let nonce = random_hex_16()?;
+            let path = cat_dir.join(nonce);
+            match create_private_dir_new(&path) {
+                Ok(()) => return Ok(path),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique session cache directory",
+        ))
+    }
+
+    /// Allocate a new private file under `<session>/<category>/<prefix><nonce><suffix>`.
+    pub fn allocate_file(
+        &self,
+        category: CacheCategory,
+        prefix: &str,
+        suffix: &str,
+    ) -> io::Result<(File, PathBuf)> {
+        let cat_dir = self.category_dir(category)?;
+        for _ in 0..16 {
+            let nonce = random_hex_16()?;
+            let path = cat_dir.join(format!("{prefix}{nonce}{suffix}"));
+            match open_private_file_new(&path) {
+                Ok(file) => return Ok((file, path)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique session temporary file",
+        ))
+    }
+
+    /// Deterministically remove this session's temporary resources on normal shutdown.
+    /// Idempotent and safe to call multiple times.
+    pub fn shutdown(&self) {
+        let taken = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *state, SessionState::ShuttingDown) {
+                SessionState::Active(active) => Some(active),
+                SessionState::Uninitialized | SessionState::ShuttingDown => None,
+            }
+        };
+        let Some(ActiveSession {
+            id: _,
+            dir,
+            lock_file,
+        }) = taken
+        else {
+            return;
+        };
+
+        // Remove all disposable contents and metadata while still holding `session.lock`
+        // so no concurrent cleanup can race on our session directory.
+        let cancel = AtomicBool::new(false);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.file_name() == SESSION_LOCK_NAME {
+                    continue;
+                }
+                let path = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                        let _ = remove_link_or_file(&path, &meta);
+                    } else {
+                        let _ = safe_remove_dir_all(&dir, &path, &cancel);
+                    }
+                }
+            }
+        }
+
+        // Release `session.lock` before removing the lock file and empty session directory
+        // (required on Windows, where open handles prevent unlinking/removing parent dirs).
+        drop(lock_file);
+        let lock_path = dir.join(SESSION_LOCK_NAME);
+        let _ = fs::remove_file(&lock_path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    /// Non-blockingly inspect the managed session root and remove abandoned sessions.
+    /// Active sessions holding `session.lock` are NEVER modified or deleted.
+    pub fn recover_abandoned(&self, cancel: &AtomicBool) -> CleanupReport {
+        self.recover_abandoned_with_retries(cancel, 1)
+    }
+
+    /// Startup recovery helper: retries acquiring the short-lived `.cleanup.lock` a few times
+    /// if another RDX instance is mid-initialization, while never blocking on any session lock.
+    pub fn recover_abandoned_startup(&self, cancel: &AtomicBool) -> CleanupReport {
+        self.recover_abandoned_with_retries(cancel, STARTUP_LOCK_RETRIES)
+    }
+
+    fn recover_abandoned_with_retries(
+        &self,
+        cancel: &AtomicBool,
+        lock_attempts: usize,
+    ) -> CleanupReport {
+        let started = Instant::now();
+        let mut report = CleanupReport::default();
+
+        if cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            report.duration = started.elapsed();
+            return report;
+        }
+
+        if self
+            .cleanup_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            report.skipped_busy = true;
+            report.duration = started.elapsed();
+            return report;
+        }
+        struct RunningReset<'a>(&'a AtomicBool);
+        impl Drop for RunningReset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _running = RunningReset(&self.cleanup_running);
+
+        // If the managed sessions root does not exist yet, there is nothing to clean.
+        match fs::symlink_metadata(&self.root) {
+            Ok(meta) => {
+                if !is_safe_owned_dir(&meta) {
+                    report.skipped_uncertain += 1;
+                    report.duration = started.elapsed();
+                    return report;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                report.duration = started.elapsed();
+                return report;
+            }
+            Err(_) => {
+                report.failures += 1;
+                report.duration = started.elapsed();
+                return report;
+            }
+        }
+
+        // Acquire the short-lived exclusive `.cleanup.lock` non-blockingly.
+        let cleanup_lock = match try_acquire_cleanup_lock(&self.root, lock_attempts, cancel) {
+            CleanupLockAttempt::Acquired(file) => file,
+            CleanupLockAttempt::Busy => {
+                report.skipped_busy = true;
+                report.duration = started.elapsed();
+                return report;
+            }
+            CleanupLockAttempt::Cancelled => {
+                report.cancelled = true;
+                report.duration = started.elapsed();
+                return report;
+            }
+            CleanupLockAttempt::Error => {
+                report.failures += 1;
+                report.duration = started.elapsed();
+                return report;
+            }
+        };
+
+        let self_session_id = self.session_id();
+        let trash_dir = self.root.join(TRASH_DIR_NAME);
+        let mut staged: Vec<StagedDeletion> = Vec::new();
+
+        // Phase A (under exclusive `.cleanup.lock`): fast triage & atomic rename into `.trash/`.
+        match fs::read_dir(&self.root) {
+            Ok(entries) => {
+                for entry in entries {
+                    if cancel.load(Ordering::Relaxed) {
+                        report.cancelled = true;
+                        break;
+                    }
+                    let Ok(entry) = entry else {
+                        report.failures += 1;
+                        continue;
+                    };
+                    let file_name = entry.file_name();
+                    let Some(name) = file_name.to_str() else {
+                        report.skipped_uncertain += 1;
+                        continue;
+                    };
+                    if name == CLEANUP_LOCK_NAME || name == TRASH_DIR_NAME {
+                        continue;
+                    }
+                    if !is_valid_session_id(name) {
+                        report.skipped_uncertain += 1;
+                        continue;
+                    }
+                    if self_session_id.as_deref() == Some(name) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        report.skipped_uncertain += 1;
+                        continue;
+                    };
+                    if !is_safe_owned_dir(&meta) {
+                        report.skipped_uncertain += 1;
+                        continue;
+                    }
+
+                    match self.triage_session_dir(&path, name, &trash_dir) {
+                        TriageOutcome::Active => report.active_skipped += 1,
+                        TriageOutcome::Uncertain => report.skipped_uncertain += 1,
+                        TriageOutcome::Failed => report.failures += 1,
+                        TriageOutcome::Staged(item) => staged.push(item),
+                    }
+                }
+            }
+            Err(_) => {
+                report.failures += 1;
+            }
+        }
+
+        // Also claim any abandoned leftovers inside `.trash/` from previously interrupted cleanups.
+        if !cancel.load(Ordering::Relaxed)
+            && let Ok(meta) = fs::symlink_metadata(&trash_dir)
+        {
+            if is_safe_owned_dir(&meta) {
+                collect_interrupted_trash(&trash_dir, cancel, &mut staged, &mut report);
+            } else {
+                report.skipped_uncertain += 1;
+            }
+        }
+
+        // Release `.cleanup.lock` BEFORE performing potentially expensive recursive deletions.
+        drop(cleanup_lock);
+
+        // Phase B (outside `.cleanup.lock`): safely remove each staged directory under its sibling lock.
+        for item in staged {
+            if cancel.load(Ordering::Relaxed) {
+                report.cancelled = true;
+                break;
+            }
+            match safe_remove_dir_all(&trash_dir, &item.dir, cancel) {
+                Ok((bytes, true)) => {
+                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+                    if item.from_abandoned_session {
+                        report.removed_sessions += 1;
+                    } else {
+                        report.recovered_interrupted += 1;
+                    }
+                    drop(item.guard_lock);
+                    let _ = fs::remove_file(&item.guard_lock_path);
+                }
+                Ok((bytes, false)) => {
+                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+                    if cancel.load(Ordering::Relaxed) {
+                        report.cancelled = true;
+                    } else {
+                        report.failures += 1;
+                    }
+                    drop(item.guard_lock);
+                }
+                Err(_) => {
+                    report.failures += 1;
+                    drop(item.guard_lock);
+                }
+            }
+        }
+
+        report.duration = started.elapsed();
+        report
+    }
+
+    fn triage_session_dir(
+        &self,
+        session_dir: &Path,
+        session_id: &str,
+        trash_dir: &Path,
+    ) -> TriageOutcome {
+        let lock_path = session_dir.join(SESSION_LOCK_NAME);
+        let lock_meta = match fs::symlink_metadata(&lock_path) {
+            Ok(meta) => Some(meta),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return TriageOutcome::Uncertain,
+        };
+
+        let held_lock = match lock_meta {
+            Some(meta) => {
+                if !is_safe_owned_file(&meta) {
+                    return TriageOutcome::Uncertain;
+                }
+                let Ok(file) = open_lock_file_existing(&lock_path) else {
+                    return TriageOutcome::Uncertain;
+                };
+                match file.try_lock() {
+                    Ok(()) => Some(file),
+                    Err(TryLockError::WouldBlock) => return TriageOutcome::Active,
+                    Err(TryLockError::Error(_)) => return TriageOutcome::Uncertain,
+                }
+            }
+            None => {
+                // Exclusive `.cleanup.lock` guarantees no live process is mid-initialization.
+                // Only treat a lockless UUID directory as an abandoned partial init if it is
+                // completely empty; any non-empty lockless directory is preserved conservatively.
+                let Ok(mut iter) = fs::read_dir(session_dir) else {
+                    return TriageOutcome::Uncertain;
+                };
+                if iter.next().is_some() {
+                    return TriageOutcome::Uncertain;
+                }
+                None
+            }
+        };
+
+        // If `session.json` exists, verify it is a regular owned file (never a symlink).
+        // We never trust filesystem paths inside `session.json`; malformed/truncated JSON
+        // on an unlocked session still reflects a crashed partial init and can be cleaned.
+        let meta_path = session_dir.join(SESSION_META_NAME);
+        match fs::symlink_metadata(&meta_path) {
+            Ok(meta) if !is_safe_owned_file(&meta) => return TriageOutcome::Uncertain,
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return TriageOutcome::Uncertain,
+        }
+
+        if ensure_private_dir(trash_dir).is_err() {
+            return TriageOutcome::Failed;
+        }
+
+        let Ok(nonce) = random_hex_8() else {
+            return TriageOutcome::Failed;
+        };
+        let staged_name = format!("{session_id}-{nonce}");
+        let staged_dir = trash_dir.join(&staged_name);
+        let guard_lock_path = trash_dir.join(format!("{staged_name}.lock"));
+        let Ok(guard_lock) = open_private_file_new(&guard_lock_path) else {
+            return TriageOutcome::Failed;
+        };
+        if guard_lock.try_lock().is_err() {
+            drop(guard_lock);
+            let _ = fs::remove_file(&guard_lock_path);
+            return TriageOutcome::Failed;
+        }
+
+        // Drop `session.lock` before renaming the directory so Windows permits `MoveFileExW`.
+        // This is race-free because we hold the exclusive `.cleanup.lock` across the rename.
+        drop(held_lock);
+
+        if fs::rename(session_dir, &staged_dir).is_err() {
+            drop(guard_lock);
+            let _ = fs::remove_file(&guard_lock_path);
+            return TriageOutcome::Failed;
+        }
+
+        TriageOutcome::Staged(StagedDeletion {
+            dir: staged_dir,
+            guard_lock_path,
+            guard_lock,
+            from_abandoned_session: true,
+        })
+    }
+
+    fn create_session_locked(&self) -> io::Result<ActiveSession> {
+        ensure_private_dir(&self.root)?;
+        let cleanup_lock_path = self.root.join(CLEANUP_LOCK_NAME);
+        let cleanup_lock = open_lock_file_create(&cleanup_lock_path)?;
+        // Shared lock lets concurrent RDX startups initialize in parallel while
+        // preventing any concurrent cleanup sweep from triaging a half-created session.
+        cleanup_lock.lock_shared()?;
+
+        let result = (|| -> io::Result<ActiveSession> {
+            for _ in 0..16 {
+                let id = generate_session_id()?;
+                let dir = self.root.join(&id);
+                match create_private_dir_new(&dir) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(err),
+                }
+
+                let init_result = (|| -> io::Result<ActiveSession> {
+                    let lock_path = dir.join(SESSION_LOCK_NAME);
+                    let lock_file = open_private_file_new(&lock_path)?;
+                    lock_file.try_lock().map_err(|err| match err {
+                        TryLockError::WouldBlock => {
+                            io::Error::new(io::ErrorKind::WouldBlock, "session lock busy")
+                        }
+                        TryLockError::Error(e) => e,
+                    })?;
+
+                    let created_unix_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis();
+                    let metadata = SessionMetadata {
+                        schema_version: 1,
+                        session_id: id.clone(),
+                        app: "rdx".into(),
+                        version: env!("CARGO_PKG_VERSION").into(),
+                        mode: self.mode.as_str().into(),
+                        pid: std::process::id(),
+                        created_unix_ms,
+                    };
+                    let mut meta_file = open_private_file_new(&dir.join(SESSION_META_NAME))?;
+                    let bytes = serde_json::to_vec_pretty(&metadata)
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    meta_file.write_all(&bytes)?;
+                    meta_file.write_all(b"\n")?;
+                    drop(meta_file);
+
+                    Ok(ActiveSession {
+                        id,
+                        dir: dir.clone(),
+                        lock_file,
+                    })
+                })();
+
+                match init_result {
+                    Ok(active) => return Ok(active),
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&dir);
+                        return Err(err);
+                    }
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate unique session directory",
+            ))
+        })();
+
+        drop(cleanup_lock);
+        result
+    }
+
+    /// Start an interruptible background thread that runs abandoned-session recovery
+    /// (optionally immediately on startup, and then every `interval`).
+    pub fn start_background_cleanup(
+        self: &Arc<Self>,
+        interval: Duration,
+        run_immediately: bool,
+    ) -> io::Result<PeriodicCleanup> {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let completed_runs = Arc::new(AtomicUsize::new(0));
+
+        let manager = Arc::clone(self);
+        let stop_worker = Arc::clone(&stop);
+        let cancel_worker = Arc::clone(&cancel);
+        let runs_worker = Arc::clone(&completed_runs);
+
+        let handle = thread::Builder::new()
+            .name("rdx-session-cleanup".into())
+            .spawn(move || {
+                if run_immediately && !cancel_worker.load(Ordering::Relaxed) {
+                    let report = manager.recover_abandoned_startup(&cancel_worker);
+                    report.log_if_notable("startup");
+                    runs_worker.fetch_add(1, Ordering::Release);
+                }
+                let (lock, cvar) = &*stop_worker;
+                loop {
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard || cancel_worker.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let (guard, _timeout) = cvar
+                        .wait_timeout_while(guard, interval, |stopped| !*stopped)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard || cancel_worker.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    drop(guard);
+
+                    let report = manager.recover_abandoned(&cancel_worker);
+                    report.log_if_notable("periodic");
+                    runs_worker.fetch_add(1, Ordering::Release);
+                }
+            })?;
+
+        Ok(PeriodicCleanup {
+            stop,
+            cancel,
+            completed_runs,
+            handle: Some(handle),
+        })
+    }
+}
+
+struct StagedDeletion {
+    dir: PathBuf,
+    guard_lock_path: PathBuf,
+    guard_lock: File,
+    from_abandoned_session: bool,
+}
+
+enum TriageOutcome {
+    Active,
+    Uncertain,
+    Failed,
+    Staged(StagedDeletion),
+}
+
+enum CleanupLockAttempt {
+    Acquired(File),
+    Busy,
+    Cancelled,
+    Error,
+}
+
+fn try_acquire_cleanup_lock(
+    root: &Path,
+    attempts: usize,
+    cancel: &AtomicBool,
+) -> CleanupLockAttempt {
+    let lock_path = root.join(CLEANUP_LOCK_NAME);
+    let Ok(file) = open_lock_file_create(&lock_path) else {
+        return CleanupLockAttempt::Error;
+    };
+    let tries = attempts.max(1);
+    for attempt in 0..tries {
+        if cancel.load(Ordering::Relaxed) {
+            return CleanupLockAttempt::Cancelled;
+        }
+        match file.try_lock() {
+            Ok(()) => return CleanupLockAttempt::Acquired(file),
+            Err(TryLockError::WouldBlock) => {
+                if attempt + 1 < tries {
+                    thread::sleep(STARTUP_LOCK_BACKOFF);
+                }
+            }
+            Err(TryLockError::Error(_)) => return CleanupLockAttempt::Error,
+        }
+    }
+    CleanupLockAttempt::Busy
+}
+
+fn collect_interrupted_trash(
+    trash_dir: &Path,
+    cancel: &AtomicBool,
+    staged: &mut Vec<StagedDeletion>,
+    report: &mut CleanupReport,
+) {
+    let Ok(entries) = fs::read_dir(trash_dir) else {
+        report.failures += 1;
+        return;
+    };
+    let mut lock_files = Vec::new();
+    for entry in entries.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            return;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            report.skipped_uncertain += 1;
+            continue;
+        };
+        if let Some(stem) = name.strip_suffix(".lock") {
+            if is_valid_trash_entry_name(stem) {
+                lock_files.push((entry.path(), stem.to_owned()));
+            }
+            continue;
+        }
+        if !is_valid_trash_entry_name(name) {
+            report.skipped_uncertain += 1;
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            report.skipped_uncertain += 1;
+            continue;
+        };
+        if !is_safe_owned_dir(&meta) {
+            report.skipped_uncertain += 1;
+            continue;
+        }
+        let guard_lock_path = trash_dir.join(format!("{name}.lock"));
+        let Ok(guard_lock) = open_lock_file_create(&guard_lock_path) else {
+            report.skipped_uncertain += 1;
+            continue;
+        };
+        match guard_lock.try_lock() {
+            Ok(()) => staged.push(StagedDeletion {
+                dir: path,
+                guard_lock_path,
+                guard_lock,
+                from_abandoned_session: false,
+            }),
+            Err(TryLockError::WouldBlock) => {
+                // Another deleter is currently removing this staged directory.
+            }
+            Err(TryLockError::Error(_)) => report.skipped_uncertain += 1,
+        }
+    }
+
+    // Remove orphaned `.trash/<uuid>-<nonce>.lock` files whose directory is already gone.
+    for (lock_path, stem) in lock_files {
+        if !trash_dir.join(&stem).exists()
+            && let Ok(file) = open_lock_file_existing(&lock_path)
+            && file.try_lock().is_ok()
+        {
+            drop(file);
+            let _ = fs::remove_file(&lock_path);
+        }
+    }
+}
+
+/// Handle to the interruptible background cleanup worker.
+pub struct PeriodicCleanup {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    cancel: Arc<AtomicBool>,
+    completed_runs: Arc<AtomicUsize>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl PeriodicCleanup {
+    /// Number of completed recovery passes observed on this background worker.
+    pub fn completed_runs(&self) -> usize {
+        self.completed_runs.load(Ordering::Acquire)
+    }
+
+    /// Stop the background worker promptly without waiting for the periodic interval.
+    pub fn stop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.stop;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PeriodicCleanup {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Process-scoped guard installed at entry in `main()`.
+/// Coordinates graceful shutdown: stops periodic cleanup, flushes/removes search
+/// caches, and cleanly removes this process's session directory.
+pub struct SessionGuard {
+    manager: Arc<SessionManager>,
+    periodic: Option<PeriodicCleanup>,
+}
+
+impl SessionGuard {
+    /// Configure the process session mode, optionally install signal handlers and
+    /// start background startup + 30-minute periodic abandoned-session recovery.
+    pub fn start(mode: SessionMode, enable_background_cleanup: bool) -> Self {
+        let _ = PROCESS_MODE.set(mode);
+        install_signal_handlers();
+        let manager = process_session();
+        let periodic = if enable_background_cleanup {
+            manager
+                .start_background_cleanup(DEFAULT_CLEANUP_INTERVAL, true)
+                .ok()
+        } else {
+            None
+        };
+        Self { manager, periodic }
+    }
+
+    /// Explicit idempotent shutdown (also invoked automatically on `Drop`).
+    pub fn shutdown(&mut self) {
+        if let Some(mut periodic) = self.periodic.take() {
+            periodic.stop();
+        }
+        crate::search_index::shutdown_owned_directories();
+        self.manager.shutdown();
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Return the shared process-level session manager (lazily initialized on first call).
+pub fn process_session() -> Arc<SessionManager> {
+    PROCESS_SESSION
+        .get_or_init(|| {
+            let mode = PROCESS_MODE.get().copied().unwrap_or(SessionMode::Library);
+            SessionManager::new_in(default_sessions_root(), mode)
+        })
+        .clone()
+}
+
+/// Compute the default managed sessions root under the system temporary directory.
+/// On shared Unix `/tmp`, falls back to `rdx-sessions-u<euid>` if `rdx-sessions` is
+/// owned by another user or is a symlink.
+pub fn default_sessions_root() -> PathBuf {
+    let base = std::env::temp_dir();
+    let primary = base.join("rdx-sessions");
+    #[cfg(unix)]
+    {
+        if let Ok(meta) = fs::symlink_metadata(&primary)
+            && !is_safe_owned_dir(&meta)
+        {
+            return base.join(format!("rdx-sessions-u{}", current_euid()));
+        }
+    }
+    primary
+}
+
+/// True if a graceful termination signal (`SIGTERM` or `SIGINT`) has been received.
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_SIGNAL.load(Ordering::Relaxed) != 0
+}
+
+#[cfg(unix)]
+extern "C" fn handle_termination_signal(sig: libc::c_int) {
+    // Async-signal-safe: lock-free atomic store only.
+    SHUTDOWN_SIGNAL.store(sig, Ordering::Relaxed);
+}
+
+/// Install async-signal-safe graceful termination handlers (`SIGTERM`/`SIGINT` on Unix).
+/// Uses `SA_RESETHAND` without `SA_RESTART` so the first signal requests clean unwind
+/// and interrupts blocking reads, while a second signal uses the OS default action.
+pub fn install_signal_handlers() {
+    #[cfg(unix)]
+    {
+        static INSTALLED: OnceLock<()> = OnceLock::new();
+        INSTALLED.get_or_init(|| unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handle_termination_signal as *const () as usize;
+            action.sa_flags = libc::SA_RESETHAND;
+            libc::sigemptyset(&mut action.sa_mask);
+            let _ = libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+            let _ = libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+        });
+    }
+}
+
+/// Validate RFC 4122 UUID v4 lowercase session directory names (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`).
+pub fn is_valid_session_id(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        match i {
+            8 | 13 | 18 | 23 => {
+                if b != b'-' {
+                    return false;
+                }
+            }
+            14 => {
+                if b != b'4' {
+                    return false;
+                }
+            }
+            19 => {
+                if !matches!(b, b'8' | b'9' | b'a' | b'b') {
+                    return false;
+                }
+            }
+            _ => {
+                if !matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn is_valid_trash_entry_name(name: &str) -> bool {
+    let Some((uuid, nonce)) = name.rsplit_once('-') else {
+        return false;
+    };
+    is_valid_session_id(uuid)
+        && nonce.len() == 16
+        && nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn generate_session_id() -> io::Result<String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| io::Error::other(e.to_string()))?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    ))
+}
+
+fn random_hex_16() -> io::Result<String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(format!("{:032x}", u128::from_le_bytes(b)))
+}
+
+fn random_hex_8() -> io::Result<String> {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(format!("{:016x}", u64::from_le_bytes(b)))
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid` is always safe and has no failure modes.
+    unsafe { libc::geteuid() }
+}
+
+fn is_symlink_or_reparse(meta: &Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_owned_by_current_user(meta: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.uid() == current_euid()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
+fn is_safe_owned_dir(meta: &Metadata) -> bool {
+    !is_symlink_or_reparse(meta) && meta.is_dir() && is_owned_by_current_user(meta)
+}
+
+fn is_safe_owned_file(meta: &Metadata) -> bool {
+    !is_symlink_or_reparse(meta) && meta.is_file() && is_owned_by_current_user(meta)
+}
+
+fn create_private_dir_new(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !is_safe_owned_dir(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("unsafe or foreign-owned directory: {}", path.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => match create_private_dir_new(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(path)?;
+                if !is_safe_owned_dir(&meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("unsafe or foreign-owned directory: {}", path.display()),
+                    ));
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
+        Err(err) => Err(err),
+    }
+}
+
+fn open_private_file_new(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = options.open(path)?;
+    ensure_cloexec(&file)?;
+    Ok(file)
+}
+
+fn open_lock_file_existing(path: &Path) -> io::Result<File> {
+    let meta = fs::symlink_metadata(path)?;
+    if !is_safe_owned_file(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to open symlink or foreign-owned lock file",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = options.open(path)?;
+    ensure_cloexec(&file)?;
+    Ok(file)
+}
+
+fn open_lock_file_create(path: &Path) -> io::Result<File> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !is_safe_owned_file(&meta)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to open symlink or foreign-owned lock file",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = options.open(path)?;
+    ensure_cloexec(&file)?;
+    let meta = file.metadata()?;
+    if !is_owned_by_current_user(&meta) || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "lock file ownership check failed",
+        ));
+    }
+    Ok(file)
+}
+
+fn ensure_cloexec(file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = file.as_raw_fd();
+        // SAFETY: setting FD_CLOEXEC on a valid file descriptor owned by `file`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        if (flags & libc::FD_CLOEXEC) == 0 {
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+            if rc == -1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+    }
+    Ok(())
+}
+
+fn remove_link_or_file(path: &Path, meta: &Metadata) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        if is_symlink_or_reparse(meta) && meta.is_dir() {
+            return fs::remove_dir(path);
+        }
+    }
+    let _ = meta;
+    fs::remove_file(path)
+}
+
+/// Iteratively remove `target` (verified to be contained inside `boundary`) without
+/// ever following symlinks or Windows reparse points/junctions.
+/// Returns `(reclaimed_bytes, completed_without_errors_or_cancel)`.
+fn safe_remove_dir_all(
+    boundary: &Path,
+    target: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<(u64, bool)> {
+    if !target.starts_with(boundary) || target == boundary {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target escapes managed deletion boundary",
+        ));
+    }
+    let root_meta = fs::symlink_metadata(target)?;
+    if !is_safe_owned_dir(&root_meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to recursively delete symlink or foreign directory",
+        ));
+    }
+
+    let mut reclaimed = 0u64;
+    let mut all_ok = true;
+    let mut to_visit: Vec<(PathBuf, usize)> = vec![(target.to_path_buf(), 0)];
+    let mut dirs_post_order: Vec<PathBuf> = Vec::new();
+
+    while let Some((dir, depth)) = to_visit.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok((reclaimed, false));
+        }
+        if depth > MAX_DELETE_DEPTH {
+            all_ok = false;
+            continue;
+        }
+        dirs_post_order.push(dir.clone());
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => {
+                all_ok = false;
+                continue;
+            }
+        };
+        for entry in entries {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok((reclaimed, false));
+            }
+            let Ok(entry) = entry else {
+                all_ok = false;
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                all_ok = false;
+                continue;
+            };
+            if is_symlink_or_reparse(&meta) {
+                // Remove only the symlink/junction itself; NEVER descend into its target.
+                if remove_link_or_file(&path, &meta).is_err() {
+                    all_ok = false;
+                }
+            } else if meta.is_dir() {
+                if !is_owned_by_current_user(&meta) {
+                    all_ok = false;
+                    continue;
+                }
+                to_visit.push((path, depth + 1));
+            } else {
+                let len = meta.len();
+                match fs::remove_file(&path) {
+                    Ok(()) => reclaimed = reclaimed.saturating_add(len),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => all_ok = false,
+                }
+            }
+        }
+    }
+
+    for dir in dirs_post_order.into_iter().rev() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok((reclaimed, false));
+        }
+        match fs::remove_dir(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => all_ok = false,
+        }
+    }
+
+    Ok((reclaimed, all_ok))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_abandoned_session(root: &Path, payload_bytes: usize) -> PathBuf {
+        let mgr = SessionManager::new_in(root.to_path_buf(), SessionMode::Gui);
+        let search_dir = mgr.allocate_dir(CacheCategory::Search).unwrap();
+        fs::write(search_dir.join("sources.pack"), vec![b'A'; payload_bytes]).unwrap();
+        let inv_dir = mgr.allocate_dir(CacheCategory::Invokes).unwrap();
+        fs::write(inv_dir.join("shard.bin"), vec![b'B'; 64]).unwrap();
+        let dir = mgr.session_dir().unwrap();
+        // Simulate forced termination: drop `SessionManager` WITHOUT calling `shutdown()`.
+        // OS releases `session.lock` while leaving the directory and payload intact.
+        drop(mgr);
+        assert!(dir.exists());
+        dir
+    }
+
+    #[test]
+    fn normal_lifecycle_populates_all_categories_and_cleans_deterministically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("rdx-sessions");
+        let mgr = SessionManager::new_in(root.clone(), SessionMode::Gui);
+
+        // Lazy initialization: root does not exist until first allocation.
+        assert!(mgr.session_id().is_none());
+        assert!(!root.exists());
+
+        let search = mgr.allocate_dir(CacheCategory::Search).unwrap();
+        let invokes = mgr.allocate_dir(CacheCategory::Invokes).unwrap();
+        let usage = mgr.allocate_dir(CacheCategory::Usage).unwrap();
+        let alternate = mgr.allocate_dir(CacheCategory::Alternate).unwrap();
+        let source_search = mgr.allocate_dir(CacheCategory::SourceSearch).unwrap();
+        let (mut split_file, split_path) = mgr
+            .allocate_file(CacheCategory::SplitApk, "rdx-split-", ".apk")
+            .unwrap();
+        split_file.write_all(b"split-bytes").unwrap();
+        drop(split_file);
+
+        let session_id = mgr.session_id().unwrap();
+        let session_dir = mgr.session_dir().unwrap();
+        assert!(is_valid_session_id(&session_id));
+        assert_eq!(session_dir, root.join(&session_id));
+        assert!(session_dir.join(SESSION_LOCK_NAME).is_file());
+        assert!(session_dir.join(SESSION_META_NAME).is_file());
+        for dir in [&search, &invokes, &usage, &alternate, &source_search] {
+            assert!(dir.starts_with(&session_dir));
+            assert!(dir.is_dir());
+        }
+        assert!(split_path.starts_with(&session_dir));
+        assert!(split_path.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&session_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(session_dir.join(SESSION_LOCK_NAME))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        let meta: SessionMetadata =
+            serde_json::from_slice(&fs::read(session_dir.join(SESSION_META_NAME)).unwrap())
+                .unwrap();
+        assert_eq!(meta.schema_version, 1);
+        assert_eq!(meta.session_id, session_id);
+        assert_eq!(meta.app, "rdx");
+        assert_eq!(meta.mode, "gui");
+
+        // Normal shutdown removes the entire session directory and is idempotent.
+        mgr.shutdown();
+        assert!(!session_dir.exists());
+        mgr.shutdown();
+        assert!(mgr.allocate_dir(CacheCategory::Search).is_err());
+    }
+
+    #[test]
+    fn idle_active_session_preserved_regardless_of_old_timestamps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("rdx-sessions");
+        let active = SessionManager::new_in(root.clone(), SessionMode::Gui);
+        let search_dir = active.allocate_dir(CacheCategory::Search).unwrap();
+        let payload = search_dir.join("sources.pack");
+        fs::write(&payload, b"active-cached-index-data").unwrap();
+        let active_dir = active.session_dir().unwrap();
+
+        // Backdate timestamps to year 2020 on Unix; no payload file handles are open.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let old = [
+                libc::timeval {
+                    tv_sec: 1_577_836_800,
+                    tv_usec: 0,
+                },
+                libc::timeval {
+                    tv_sec: 1_577_836_800,
+                    tv_usec: 0,
+                },
+            ];
+            for path in [
+                &payload,
+                &search_dir,
+                &active_dir.join(SESSION_LOCK_NAME),
+                &active_dir.join(SESSION_META_NAME),
+                &active_dir,
+            ] {
+                let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+                unsafe {
+                    assert_eq!(libc::utimes(c.as_ptr(), old.as_ptr()), 0);
+                }
+            }
+        }
+
+        // Another manager runs startup & repeated recovery sweeps against the same root.
+        let cleaner = SessionManager::new_in(root.clone(), SessionMode::Mcp);
+        let cancel = AtomicBool::new(false);
+        for _ in 0..3 {
+            let report = cleaner.recover_abandoned_startup(&cancel);
+            assert_eq!(report.removed_sessions, 0);
+            assert_eq!(report.active_skipped, 1);
+            assert_eq!(report.failures, 0);
+        }
+
+        assert!(active_dir.exists());
+        assert_eq!(fs::read(&payload).unwrap(), b"active-cached-index-data");
+        active.shutdown();
+    }
+
+    #[test]
+    fn periodic_cleanup_removes_abandoned_preserves_active_and_stops_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("rdx-sessions");
+
+        let active = SessionManager::new_in(root.clone(), SessionMode::Gui);
+        let active_search = active.allocate_dir(CacheCategory::Search).unwrap();
+        let active_file = active_search.join("sources.pack");
+        fs::write(&active_file, b"keep-me").unwrap();
+
+        // Start periodic cleanup with a short injectable interval.
+        let mut periodic = active
+            .start_background_cleanup(Duration::from_millis(25), false)
+            .unwrap();
+
+        // Drop an abandoned session while the periodic worker is already running.
+        let abandoned = create_abandoned_session(&root, 4096);
+        assert!(abandoned.exists());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while abandoned.exists() || periodic.completed_runs() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "periodic cleanup did not remove abandoned session within 5s"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        assert!(!abandoned.exists());
+        assert_eq!(fs::read(&active_file).unwrap(), b"keep-me");
+        periodic.stop();
+
+        // Verify stopping a 30-minute periodic worker does NOT wait for the interval.
+        let mut long_worker = active
+            .start_background_cleanup(DEFAULT_CLEANUP_INTERVAL, false)
+            .unwrap();
+        let stop_started = Instant::now();
+        long_worker.stop();
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(1),
+            "stop waited unexpectedly: {:?}",
+            stop_started.elapsed()
+        );
+        active.shutdown();
+    }
+
+    #[test]
+    fn concurrent_recovery_across_threads_is_safe_and_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("rdx-sessions");
+
+        let active = SessionManager::new_in(root.clone(), SessionMode::Gui);
+        let active_dir = active.allocate_dir(CacheCategory::Search).unwrap();
+        fs::write(active_dir.join("live.bin"), b"live").unwrap();
+
+        let abandoned: Vec<PathBuf> = (0..10)
+            .map(|_| create_abandoned_session(&root, 1024))
+            .collect();
+
+        let reports: Vec<CleanupReport> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let root = root.clone();
+                    scope.spawn(move || {
+                        let cleaner = SessionManager::new_in(root, SessionMode::Mcp);
+                        cleaner.recover_abandoned_startup(&AtomicBool::new(false))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let total_removed: usize = reports.iter().map(|r| r.removed_sessions).sum();
+        let total_failures: usize = reports.iter().map(|r| r.failures).sum();
+        assert_eq!(total_failures, 0, "reports: {reports:?}");
+        assert!(total_removed <= abandoned.len());
+        // If some threads skipped_busy, one final sweep finishes any remaining items idempotently.
+        let final_report = active.recover_abandoned(&AtomicBool::new(false));
+        assert_eq!(final_report.failures, 0);
+        assert_eq!(
+            total_removed + final_report.removed_sessions,
+            abandoned.len()
+        );
+
+        for dir in &abandoned {
+            assert!(!dir.exists());
+        }
+        assert_eq!(fs::read(active_dir.join("live.bin")).unwrap(), b"live");
+
+        // Idempotent second pass does nothing.
+        let again = active.recover_abandoned(&AtomicBool::new(false));
+        assert_eq!(again.removed_sessions, 0);
+        assert_eq!(again.failures, 0);
+        active.shutdown();
+    }
+
+    #[test]
+    fn initialization_races_never_delete_mid_init_session_and_recover_empty_partial_init() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("rdx-sessions");
+        ensure_private_dir(&root).unwrap();
+
+        // 1. Simulate a session mid-init holding shared `.cleanup.lock` after `mkdir(<uuid>)`
+        //    and BEFORE creating `session.lock`. Cleanup MUST skip busy and preserve it.
+        let shared_lock = open_lock_file_create(&root.join(CLEANUP_LOCK_NAME)).unwrap();
+        shared_lock.lock_shared().unwrap();
+        let mid_init_id = generate_session_id().unwrap();
+        let mid_init_dir = root.join(&mid_init_id);
+        create_private_dir_new(&mid_init_dir).unwrap();
+
+        let cleaner = SessionManager::new_in(root.clone(), SessionMode::Mcp);
+        let report = cleaner.recover_abandoned(&AtomicBool::new(false));
+        assert!(report.skipped_busy);
+        assert!(mid_init_dir.exists());
+        drop(shared_lock);
+
+        // 2. Once the shared lock is dropped WITHOUT creating `session.lock` (crashed mid-init),
+        //    an empty UUID directory IS safely recovered.
+        let report = cleaner.recover_abandoned(&AtomicBool::new(false));
+        assert_eq!(report.removed_sessions, 1);
+        assert!(!mid_init_dir.exists());
+
+        // 3. A NON-EMPTY UUID directory without `session.lock` is conservatively preserved!
+        let lockless_nonempty = root.join(generate_session_id().unwrap());
+        create_private_dir_new(&lockless_nonempty).unwrap();
+        fs::write(lockless_nonempty.join("unknown.dat"), b"keep").unwrap();
+        let report = cleaner.recover_abandoned(&AtomicBool::new(false));
+        assert_eq!(report.removed_sessions, 0);
+        assert_eq!(report.skipped_uncertain, 1);
+        assert!(lockless_nonempty.join("unknown.dat").is_file());
+
+        // 4. Stress test: concurrent session creation vs concurrent cleanup sweeps.
+        let stop = Arc::new(AtomicBool::new(false));
+        thread::scope(|scope| {
+            let stop_c = Arc::clone(&stop);
+            let root_c = root.clone();
+            let sweepers: Vec<_> = (0..4)
+                .map(|_| {
+                    let stop_c = Arc::clone(&stop_c);
+                    let root_c = root_c.clone();
+                    scope.spawn(move || {
+                        let cleaner = SessionManager::new_in(root_c, SessionMode::Mcp);
+                        while !stop_c.load(Ordering::Relaxed) {
+                            let _ = cleaner.recover_abandoned(&AtomicBool::new(false));
+                            thread::yield_now();
+                        }
+                    })
+                })
+                .collect();
+
+            let creators: Vec<_> = (0..6)
+                .map(|i| {
+                    let root = root.clone();
+                    scope.spawn(move || {
+                        let mut live = Vec::new();
+                        for j in 0..5 {
+                            let mgr = SessionManager::new_in(root.clone(), SessionMode::Gui);
+                            let d = mgr.allocate_dir(CacheCategory::Search).unwrap();
+                            let f = d.join(format!("c-{i}-{j}.pack"));
+                            fs::write(&f, b"intact").unwrap();
+                            live.push((mgr, f));
+                        }
+                        for (mgr, f) in live {
+                            assert_eq!(fs::read(&f).unwrap(), b"intact");
+                            mgr.shutdown();
+                        }
+                    })
+                })
+                .collect();
+
+            for c in creators {
+                c.join().unwrap();
+            }
+            stop.store(true, Ordering::Relaxed);
+            for s in sweepers {
+                s.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn interrupted_cleanup_leftovers_recovered_while_active_trash_lock_preserved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("rdx-sessions");
+        let trash = root.join(TRASH_DIR_NAME);
+        ensure_private_dir(&root).unwrap();
+        ensure_private_dir(&trash).unwrap();
+
+        // 1. Unlocked leftover from a previously interrupted cleanup.
+        let leftover_name = format!(
+            "{}-{}",
+            generate_session_id().unwrap(),
+            random_hex_8().unwrap()
+        );
+        let leftover_dir = trash.join(&leftover_name);
+        create_private_dir_new(&leftover_dir).unwrap();
+        fs::write(leftover_dir.join("partial.pack"), vec![b'X'; 512]).unwrap();
+        let _ = open_private_file_new(&trash.join(format!("{leftover_name}.lock"))).unwrap();
+
+        // 2. Actively-deleting trash entry whose sibling `.lock` is currently held.
+        let busy_name = format!(
+            "{}-{}",
+            generate_session_id().unwrap(),
+            random_hex_8().unwrap()
+        );
+        let busy_dir = trash.join(&busy_name);
+        create_private_dir_new(&busy_dir).unwrap();
+        fs::write(busy_dir.join("in-progress.pack"), b"busy").unwrap();
+        let busy_lock = open_private_file_new(&trash.join(format!("{busy_name}.lock"))).unwrap();
+        busy_lock.try_lock().unwrap();
+
+        // 3. Orphaned `.lock` file whose staged directory is already gone.
+        let orphan_lock_path = trash.join(format!(
+            "{}-{}.lock",
+            generate_session_id().unwrap(),
+            random_hex_8().unwrap()
+        ));
+        let _ = open_private_file_new(&orphan_lock_path).unwrap();
+
+        let cleaner = SessionManager::new_in(root.clone(), SessionMode::Gui);
+        let report = cleaner.recover_abandoned(&AtomicBool::new(false));
+        assert_eq!(report.recovered_interrupted, 1);
+        assert!(report.reclaimed_bytes >= 512);
+        assert_eq!(report.failures, 0);
+        assert!(!leftover_dir.exists());
+        assert!(!trash.join(format!("{leftover_name}.lock")).exists());
+        assert!(!orphan_lock_path.exists());
+        assert!(busy_dir.join("in-progress.pack").is_file());
+
+        // Release busy lock and verify subsequent sweep cleans it cleanly.
+        drop(busy_lock);
+        let report2 = cleaner.recover_abandoned(&AtomicBool::new(false));
+        assert_eq!(report2.recovered_interrupted, 1);
+        assert!(!busy_dir.exists());
+    }
+
+    #[test]
+    fn filesystem_safety_preserves_symlinks_legacy_dirs_malformed_metadata_and_handles_permission_errors()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let external = tmp.path().join("external-user-data");
+        fs::create_dir(&external).unwrap();
+        let external_file = external.join("precious.apk");
+        fs::write(&external_file, b"do-not-delete").unwrap();
+
+        let root = tmp.path().join("rdx-sessions");
+        ensure_private_dir(&root).unwrap();
+
+        // Unrelated directory and legacy `rdx-search-*` directory inside root.
+        let unrelated = root.join("not-a-session");
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(unrelated.join("keep.txt"), b"keep").unwrap();
+        let legacy = root.join("rdx-search-12345-99999");
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("sources.pack"), b"legacy").unwrap();
+
+        // Abandoned session with malformed `session.json` pointing at external path.
+        let malformed_session = create_abandoned_session(&root, 128);
+        fs::write(
+            malformed_session.join(SESSION_META_NAME),
+            format!("{{\"not_valid_or_path\": \"{}\"}}", external.display()),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let (top_symlink, symlink_lock_session, perm_session, perm_sub) = {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            // Top-level symlink named like a valid UUID -> MUST NOT follow or delete target.
+            let top_symlink = root.join(generate_session_id().unwrap());
+            symlink(&external, &top_symlink).unwrap();
+
+            // Abandoned session containing internal symlinks to external dir and external file.
+            symlink(&external, malformed_session.join("escape-dir")).unwrap();
+            symlink(&external_file, malformed_session.join("escape-file")).unwrap();
+
+            // Session whose `session.lock` is a symlink -> MUST skip as uncertain.
+            let symlink_lock_session = root.join(generate_session_id().unwrap());
+            create_private_dir_new(&symlink_lock_session).unwrap();
+            symlink(&external_file, symlink_lock_session.join(SESSION_LOCK_NAME)).unwrap();
+
+            // Abandoned session with an unwritable subdirectory to simulate permission failure.
+            let perm_session = create_abandoned_session(&root, 64);
+            let perm_sub = perm_session.join("locked-sub");
+            fs::create_dir(&perm_sub).unwrap();
+            fs::write(perm_sub.join("stuck.bin"), b"stuck").unwrap();
+            fs::set_permissions(&perm_sub, fs::Permissions::from_mode(0o500)).unwrap();
+
+            (top_symlink, symlink_lock_session, perm_session, perm_sub)
+        };
+
+        let cleaner = SessionManager::new_in(root.clone(), SessionMode::Gui);
+        let report = cleaner.recover_abandoned(&AtomicBool::new(false));
+
+        // External data, unrelated dirs, and legacy dirs MUST survive untouched.
+        assert_eq!(fs::read(&external_file).unwrap(), b"do-not-delete");
+        assert!(unrelated.join("keep.txt").is_file());
+        assert!(legacy.join("sources.pack").is_file());
+        assert!(!malformed_session.exists());
+        assert!(report.removed_sessions >= 1);
+        assert!(report.skipped_uncertain >= 2);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(fs::symlink_metadata(&top_symlink).is_ok());
+            assert!(symlink_lock_session.exists());
+            assert!(report.failures >= 1 || !perm_session.exists());
+            // Restore permissions inside `.trash/` or `perm_session` so tempdir cleanup succeeds.
+            if perm_sub.exists() {
+                let _ = fs::set_permissions(&perm_sub, fs::Permissions::from_mode(0o700));
+            }
+            if let Ok(entries) = fs::read_dir(root.join(TRASH_DIR_NAME)) {
+                for entry in entries.flatten() {
+                    let stuck = entry.path().join("locked-sub");
+                    if stuck.exists() {
+                        let _ = fs::set_permissions(&stuck, fs::Permissions::from_mode(0o700));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_cache_survives_startup_and_periodic_cleanup_without_recompilation() {
+        use crate::{
+            engine::{DecompilerEngine, NativeEngine},
+            search::{CompiledQuery, SearchCache, SearchQuery, SearchUpdate, run_search},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("rdx-sessions");
+        let active = SessionManager::new_in(root.clone(), SessionMode::Gui);
+
+        let apk = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/navigation.apk");
+        let mut engine = NativeEngine::default();
+        let project = engine.open(&apk).unwrap();
+        let shared_index = engine.search_index();
+        shared_index.set_session_for_test(Arc::clone(&active));
+
+        let compiled = CompiledQuery::new(SearchQuery {
+            text: "doubleValue".into(),
+            case_sensitive: true,
+            code: true,
+            comments: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut cache = SearchCache::default();
+        let cancel = AtomicBool::new(false);
+        let mut hits_before = Vec::new();
+        let summary_before = run_search(
+            &mut engine,
+            &mut cache,
+            1,
+            &project.classes,
+            None,
+            &compiled,
+            &cancel,
+            |u| {
+                if let SearchUpdate::Batch(batch) = u {
+                    hits_before.extend(batch.into_iter().map(|h| (h.node, h.line, h.preview)));
+                }
+            },
+        );
+        assert!(!hits_before.is_empty());
+        let renders_after_first = shared_index.renders();
+        assert!(renders_after_first > 0);
+        let backing_dir = shared_index.backing_directory_for_test().unwrap();
+        assert!(backing_dir.starts_with(active.session_dir().unwrap()));
+        assert!(backing_dir.join("sources.pack").is_file());
+
+        // Populate abandoned sessions and run BOTH startup recovery AND periodic cleanup.
+        let abandoned1 = create_abandoned_session(&root, 2048);
+        let abandoned2 = create_abandoned_session(&root, 2048);
+        let startup_report = active.recover_abandoned_startup(&cancel);
+        assert_eq!(startup_report.removed_sessions, 2);
+        assert!(!abandoned1.exists());
+        assert!(!abandoned2.exists());
+
+        let abandoned3 = create_abandoned_session(&root, 1024);
+        let mut periodic = active
+            .start_background_cleanup(Duration::from_millis(20), false)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while abandoned3.exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        periodic.stop();
+
+        // Active search cache MUST remain intact on disk and in SharedIndex.
+        assert!(backing_dir.join("sources.pack").is_file());
+        assert!(shared_index.has_complete_class("sample.Caller"));
+        assert!(shared_index.load_class_code("sample.Caller").is_some());
+
+        // Repeat search with a fresh SearchCache (forcing reads from SharedIndex disk store):
+        // results MUST be identical and `renders()` MUST NOT increase!
+        let mut fresh_cache = SearchCache::default();
+        let mut hits_after = Vec::new();
+        let summary_after = run_search(
+            &mut engine,
+            &mut fresh_cache,
+            1,
+            &project.classes,
+            None,
+            &compiled,
+            &cancel,
+            |u| {
+                if let SearchUpdate::Batch(batch) = u {
+                    hits_after.extend(batch.into_iter().map(|h| (h.node, h.line, h.preview)));
+                }
+            },
+        );
+        assert_eq!(hits_after, hits_before);
+        assert_eq!(summary_after.hits, summary_before.hits);
+        assert_eq!(
+            shared_index.renders(),
+            renders_after_first,
+            "cleanup caused unnecessary re-decompilation!"
+        );
+
+        drop(engine);
+        drop(shared_index);
+        active.shutdown();
+    }
+
+    #[test]
+    fn saved_project_snapshots_and_user_exports_survive_all_cleanup_paths() {
+        use crate::{
+            project_file::{
+                PROJECT_FORMAT_VERSION, PROJECT_MANIFEST_FILE, ProjectManifest, SaveProjectOptions,
+                load_project, normalize_project_dir, save_project,
+            },
+            project_snapshot::ProjectSnapshot,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("rdx-sessions");
+        let active = SessionManager::new_in(root.clone(), SessionMode::Gui);
+
+        let apk = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/navigation.apk");
+        let snapshot = ProjectSnapshot::open(&apk).unwrap();
+        let classes = snapshot.project().classes.clone();
+        let engine = snapshot.engine().clone();
+        engine
+            .search_index()
+            .set_session_for_test(Arc::clone(&active));
+
+        // 1. Save a `.rdxproj` project snapshot next to the sessions root.
+        let project_dir = normalize_project_dir(&tmp.path().join("saved_demo"));
+        let mut manifest = ProjectManifest {
+            format_version: PROJECT_FORMAT_VERSION,
+            rdx_version: env!("CARGO_PKG_VERSION").into(),
+            apk_sha256: snapshot.apk_sha256().into(),
+            apk_display_name: "navigation.apk".into(),
+            apk_path: None,
+            embedded_apk: None,
+            open_tabs: vec![],
+            active_tab: None,
+            plugin_analyses: vec![],
+            active_plugin_analysis: None,
+            cached_classes: 0,
+            total_classes: classes.len(),
+        };
+        let cancel = AtomicBool::new(false);
+        save_project(
+            &project_dir,
+            &SaveProjectOptions {
+                copy_apk: true,
+                pre_decompile_all: true,
+            },
+            &mut manifest,
+            &engine.search_index(),
+            &apk,
+            Some((&engine, &classes)),
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+
+        // 2. Create a user-selected export directory next to the sessions root.
+        let export_dir = tmp.path().join("user_export");
+        let export_res =
+            crate::mcp::export_directory(&apk, &export_dir, "sample", false, |_| {}).unwrap();
+        assert_eq!(export_res["status"], "complete");
+
+        // 3. Populate abandoned sessions and run startup + periodic cleanup + active shutdown.
+        let abandoned = create_abandoned_session(&root, 1024);
+        let report = active.recover_abandoned_startup(&cancel);
+        assert_eq!(report.removed_sessions, 1);
+        assert!(!abandoned.exists());
+
+        let mut periodic = active
+            .start_background_cleanup(Duration::from_millis(20), false)
+            .unwrap();
+        let abandoned2 = create_abandoned_session(&root, 1024);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while abandoned2.exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        periodic.stop();
+        drop(engine);
+        active.shutdown();
+
+        // 4. Both the saved `.rdxproj` project and the user export directory MUST be intact.
+        assert!(project_dir.join(PROJECT_MANIFEST_FILE).is_file());
+        let reopened = load_project(&project_dir).unwrap();
+        assert_eq!(reopened.manifest.total_classes, classes.len());
+        assert!(export_dir.join("manifest.jsonl").is_file());
+        assert!(export_dir.join("completion.json").is_file());
+    }
+}

@@ -510,9 +510,11 @@ impl Drop for Cleanup {
 }
 impl Spool {
     fn new(budget: u64) -> Result<Self> {
+        let parent = crate::session_cache::process_session()
+            .category_dir(crate::session_cache::CacheCategory::SourceSearch)?;
         let directory = tempfile::Builder::new()
             .prefix("rdx-source-search-")
-            .tempdir()?;
+            .tempdir_in(parent)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

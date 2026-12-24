@@ -371,9 +371,11 @@ impl Session {
             ))
         );
         if state.directory.is_none() {
+            let parent = crate::session_cache::process_session()
+                .category_dir(crate::session_cache::CacheCategory::Alternate)?;
             let directory = tempfile::Builder::new()
                 .prefix("rdx-alternate-")
-                .tempdir()?;
+                .tempdir_in(parent)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;

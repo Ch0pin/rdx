@@ -36,22 +36,8 @@ struct SpillDir(PathBuf);
 
 impl SpillDir {
     fn new() -> io::Result<Self> {
-        let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
-        let path = std::env::temp_dir().join(format!(
-            "rdx-usage-{}-{:032x}",
-            std::process::id(),
-            u128::from_le_bytes(nonce)
-        ));
-        let builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        let builder = {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = builder;
-            builder.mode(0o700);
-            builder
-        };
-        builder.create(&path)?;
+        let path = crate::session_cache::process_session()
+            .allocate_dir(crate::session_cache::CacheCategory::Usage)?;
         Ok(Self(path))
     }
 }

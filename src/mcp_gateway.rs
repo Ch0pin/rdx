@@ -269,16 +269,61 @@ pub(super) fn tool_response(result: Result<Value>) -> Value {
         }
     }
 }
+struct ShutdownStdin<'a>(std::io::StdinLock<'a>);
+
+impl Read for ShutdownStdin<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if crate::session_cache::shutdown_requested() {
+            return Ok(0);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = self.0.as_raw_fd();
+            loop {
+                if crate::session_cache::shutdown_requested() {
+                    return Ok(0);
+                }
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` points to a valid single `pollfd` struct.
+                let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
+                if rc > 0 {
+                    break;
+                }
+                if rc == 0 {
+                    continue;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    if crate::session_cache::shutdown_requested() {
+                        return Ok(0);
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+        self.0.read(buf)
+    }
+}
+
 pub(super) fn run() -> Result<()> {
     let _ = build_identity();
     let stdin = std::io::stdin();
-    let mut input = stdin.lock();
+    let mut input = BufReader::new(ShutdownStdin(stdin.lock()));
     let output = Arc::new(Mutex::new(std::io::stdout()));
     let mut jobs = Jobs::default();
     let mut initialized = false;
     let mut ready = false;
     let mut opened = std::collections::HashMap::new();
     loop {
+        if crate::session_cache::shutdown_requested() {
+            break;
+        }
         jobs.reap();
         let message = match read_frame(&mut input) {
             Ok(Some(v)) => v,

@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -311,30 +311,12 @@ fn manifest_meta(bytes: &[u8]) -> Result<SplitMeta> {
     }
 }
 fn temporary_apk() -> Result<(File, TemporaryApk)> {
-    let mut random = [0u8; 16];
-    for _ in 0..8 {
-        getrandom::fill(&mut random)
-            .map_err(|error| anyhow::anyhow!("Random temporary filename: {error}"))?;
-        let name = format!(
-            "rdx-split-{}-{:032x}.apk",
-            std::process::id(),
-            u128::from_le_bytes(random)
-        );
-        let path = std::env::temp_dir().join(name);
-        let mut options = OpenOptions::new();
-        options.write(true).read(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&path) {
-            Ok(file) => return Ok((file, TemporaryApk(path))),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    bail!("Could not allocate temporary split APK")
+    let (file, path) = crate::session_cache::process_session().allocate_file(
+        crate::session_cache::CacheCategory::SplitApk,
+        "rdx-split-",
+        ".apk",
+    )?;
+    Ok((file, TemporaryApk(path)))
 }
 
 impl PackageContainer {

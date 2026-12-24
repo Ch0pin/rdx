@@ -661,8 +661,13 @@ pub fn export_directory(
     let started = loaded.exports.start(&loaded, &args, None)?;
     progress(&started);
     let id = required(&started, "job_id")?;
+    let mut cancel_sent = false;
     loop {
-        let state = loaded.exports.status(id, false)?;
+        let cancel_now = !cancel_sent && crate::session_cache::shutdown_requested();
+        if cancel_now {
+            cancel_sent = true;
+        }
+        let state = loaded.exports.status(id, cancel_now)?;
         progress(&state);
         if state["worker_finished"] == true {
             return Ok(state);

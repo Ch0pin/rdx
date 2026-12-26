@@ -32,7 +32,7 @@ fn icon_theme_choice(ui: &mut egui::Ui, theme: IconTheme, width: f32) -> egui::R
     let visuals = ui.visuals();
     let accent = visuals.selection.stroke.color;
     let border = if response.has_focus() || selected {
-        egui::Stroke::new(1.5, accent)
+        egui::Stroke::new(1.5_f32, accent)
     } else {
         ui.style().interact(&response).bg_stroke
     };
@@ -51,7 +51,7 @@ fn icon_theme_choice(ui: &mut egui::Ui, theme: IconTheme, width: f32) -> egui::R
     } else {
         visuals.text_color()
     };
-    painter.circle_stroke(radio, 5., egui::Stroke::new(1.3, color));
+    painter.circle_stroke(radio, 5., egui::Stroke::new(1.3_f32, color));
     if selected {
         painter.circle_filled(radio, 2.7, accent);
     }

@@ -593,7 +593,7 @@ impl CodeDocument {
                     {
                         painter.line_segment(
                             [r.left_bottom(), r.right_bottom()],
-                            egui::Stroke::new(1., fg),
+                            egui::Stroke::new(1.0_f32, fg),
                         );
                         if link.label.starts_with(rdx::resource_table::PREFIX) {
                             let text = link

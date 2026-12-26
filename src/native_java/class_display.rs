@@ -39,12 +39,12 @@ fn header_name(token: &str) -> Option<String> {
             name.push('.');
         }
         if let Some(hex) = part.strip_prefix("_rdx_") {
-            if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+            if !remainder.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
-            let bytes = hex
-                .as_bytes()
-                .chunks_exact(2)
+            let bytes = pairs
+                .iter()
                 .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
                 .collect::<Option<Vec<_>>>()?;
             name.push_str(std::str::from_utf8(&bytes).ok()?);
@@ -247,6 +247,14 @@ impl ClassNames {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn header_names_require_complete_hex_pairs_and_valid_utf8() {
+        assert_eq!(header_name("X._rdx_30c389").as_deref(), Some("X.0É"));
+        for token in ["X._rdx_30c", "X._rdx_3z", "X._rdx_c3"] {
+            assert_eq!(header_name(token), None, "{token}");
+        }
+    }
+
     #[test]
     fn package_and_import_names_use_their_original_spelling() {
         let source = "package _rdx_31;\nimport X._rdx_30527453;\nclass C {}";

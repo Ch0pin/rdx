@@ -1176,6 +1176,7 @@ mod tests {
                     site: wrong,
                     additional_sites: Vec::new()
                 },
+                &|| false,
             )
             .is_err()
         );
@@ -1199,6 +1200,7 @@ mod tests {
                         site: wrong_site,
                         additional_sites: Vec::new()
                     },
+                    &|| false,
                 )
                 .is_err()
             );

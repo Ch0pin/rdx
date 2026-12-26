@@ -77,12 +77,18 @@ impl Reporter {
     fn wants_more(&self, summary: &SearchSummary) -> bool {
         !self.timed_out && self.partial.is_none() && summary.hits < self.limit
     }
-    /// Matches worth collecting from one class: the limit, the ones a
-    /// continuation skips in its first class, and one more to tell a class
-    /// that ends at the limit from one the limit cuts off.
-    fn room(&self, index: usize) -> usize {
+    fn skip_count(&self, index: usize) -> usize {
+        if index == 0 && self.source_from == 0 {
+            self.skip
+        } else {
+            0
+        }
+    }
+    // Only the remaining budget plus a lookahead hit and any legacy skip.
+    fn room(&self, index: usize, reported: usize) -> usize {
         self.limit
-            .saturating_add(if index == 0 { self.skip } else { 0 })
+            .saturating_sub(reported)
+            .saturating_add(self.skip_count(index))
             .saturating_add(1)
     }
     #[cfg(test)]
@@ -93,7 +99,7 @@ impl Reporter {
         rendered: std::result::Result<CachedValue, String>,
         query: &CompiledQuery,
     ) -> Outcome {
-        self.resolve_until(index, name, rendered, query, &|| false)
+        self.resolve_until(index, name, rendered, query, 0, &|| false)
     }
     fn resolve_until(
         &self,
@@ -101,12 +107,13 @@ impl Reporter {
         name: &str,
         rendered: std::result::Result<CachedValue, String>,
         query: &CompiledQuery,
+        reported: usize,
         cancelled: &impl Fn() -> bool,
     ) -> Outcome {
         match rendered {
             Err(error) => Outcome::Failed(format!("{name}: {error}")),
             Ok(None) => Outcome::Skipped,
-            Ok(Some((document, definitions, note))) => {
+            Ok(Some((document, definitions, note, plan))) => {
                 let from = if index == 0 { self.source_from } else { 0 };
                 if from > 0 && from > document.source.chars().count() {
                     return Outcome::Failed("Invalid source_offset".into());
@@ -114,9 +121,10 @@ impl Reporter {
                 Outcome::Resolved {
                     hits: matches_after_until(
                         document,
+                        plan.get().map(AsRef::as_ref),
                         &definitions,
                         query,
-                        self.room(index),
+                        self.room(index, reported),
                         from,
                         cancelled,
                     ),
@@ -193,19 +201,20 @@ impl Reporter {
                     summary.skipped += 1;
                 }
                 Outcome::Resolved { mut hits, note } => {
-                    let reported = if self.next == 0 {
-                        self.skip.min(hits.len())
-                    } else {
-                        0
-                    };
+                    let reported = self.skip_count(self.next).min(hits.len());
                     hits.drain(..reported);
                     let room = self.limit - summary.hits;
                     if hits.len() > room {
+                        self.partial_source = if self.numeric_page {
+                            hits[room - 1].end
+                        } else {
+                            next_hit_start(&hits, room)
+                        };
                         hits.truncate(room);
                         summary.hits += room;
-                        self.partial_source = hits.last().map_or(0, |hit| hit.end);
                         emit(SearchUpdate::Batch(hits));
-                        self.partial = Some(reported + room);
+                        let prior = if self.next == 0 { self.skip } else { 0 };
+                        self.partial = Some(prior.saturating_add(room));
                         return;
                     }
                     if let Some(note) = note {
@@ -232,6 +241,7 @@ impl Reporter {
                 .map(|name| (*name).clone())
                 .collect(),
             skip: self.partial.unwrap_or(0),
+            source_from: self.partial_source,
             resources_from: None,
         })
     }
@@ -298,9 +308,18 @@ fn drain_ready(
             Outcome::Source { value, reserved } => (Ok(value), reserved),
             Outcome::Cached => {
                 let key = SearchTarget::Class(name.clone());
-                let loaded = if let Some(value) = cache.lookup(&key) {
+                let matching = query.display_names && !query.needs_link_aliases();
+                let value = cache.lookup_for(&key, matching);
+                let q = &query.query;
+                let need_metadata = (q.classes || q.methods || q.fields)
+                    && matches!(&value, Some(Some((doc, _, _, _))) if !doc.metadata_complete);
+                let loaded = if let Some(value) = value.filter(|_| !need_metadata) {
                     Ok(value)
                 } else {
+                    if need_metadata {
+                        cache.remove(&key);
+                        cache.disk.remove(&key);
+                    }
                     // A failed/evicted cache record must not queue the required
                     // head behind workers blocked on the byte budget.
                     cache.source_fetches += 1;
@@ -318,7 +337,7 @@ fn drain_ready(
                 return;
             }
         };
-        let outcome = reporter.resolve_until(index, name, value, query, &|| {
+        let outcome = reporter.resolve_until(index, name, value, query, summary.hits, &|| {
             cancel.load(Ordering::Relaxed)
         });
         budget.release(reserved);
@@ -459,7 +478,12 @@ fn render_job(
             source_hash: Some(code.source_hash),
             metadata_complete: true,
         });
-        let value = Some((document, Arc::new(code.definitions), None));
+        let value = Some((
+            document,
+            Arc::new(code.definitions),
+            None,
+            DisplayPlan::new(),
+        ));
         let prepared = if legacy {
             None
         } else {
@@ -519,7 +543,7 @@ fn rendered_bytes(result: &Rendered) -> usize {
         Ok((value, prepared)) => {
             value
                 .as_ref()
-                .map_or(0, |(doc, _, _)| queued_cost(&doc.target, value))
+                .map_or(0, |(doc, _, _, _)| queued_cost(&doc.target, value))
                 + prepared
                     .as_ref()
                     .map_or(0, crate::search_index::PreparedEntry::estimated_bytes)
@@ -555,7 +579,7 @@ pub(super) fn run(
         interactive,
         resolve_workers(workers),
         limit,
-        resume.map_or(0, |page| page.skip),
+        resume,
         rank,
         None,
     )
@@ -599,7 +623,10 @@ pub(super) fn run_with_workers(
         interactive,
         workers,
         limit,
-        skip,
+        Some(&SearchResume {
+            skip,
+            ..Default::default()
+        }),
         None,
         None,
     )
@@ -623,12 +650,12 @@ pub(super) fn run_page(
     interactive: &mut impl FnMut(&mut NativeEngine, &mut SearchCache),
     workers: usize,
     limit: usize,
-    skip: usize,
+    resume: Option<&SearchResume>,
     pending_rank: Option<std::ops::Range<usize>>,
     page: Option<PageControl>,
 ) -> SearchSummary {
     let workers = workers.clamp(1, MAX_WORKERS);
-    // `0` is unlimited; `skip` is what a continuation's first class already reported.
+    // A zero limit is unlimited.
     let limit = if limit == 0 { usize::MAX } else { limit };
     let window = workers * 16;
     let budget = ResultBudget::new(if page.is_some() { 32 } else { 128 } * 1024 * 1024);
@@ -690,7 +717,8 @@ pub(super) fn run_page(
             total: input.len(),
             ..Default::default()
         };
-        let mut reporter = Reporter::new(limit, skip);
+        let mut reporter = Reporter::new(limit, resume.map_or(0, |r| r.skip));
+        reporter.source_from = resume.map_or(0, |r| r.source_from);
         if let Some(page) = page {
             reporter.source_from = page.source_from;
             reporter.deadline = Some(page.deadline);
@@ -731,9 +759,13 @@ pub(super) fn run_page(
                 let key = SearchTarget::Class(name.clone());
                 let q = &query.query;
                 let rejected = !(next == 0 && page.is_some_and(|page| page.source_from > 0))
-                    && cache
-                        .disk
-                        .rejects(&key, &q.text, q.case_sensitive, q.regex, false);
+                    && cache.disk.rejects(
+                        &key,
+                        &q.text,
+                        q.case_sensitive,
+                        q.regex,
+                        q.classes || q.methods || q.fields,
+                    );
                 // A proven miss can be counted immediately. For possible hits,
                 // deliver exact names and DEX hints before the generated-Java tail.
                 if unranked
@@ -877,7 +909,9 @@ pub(super) fn run_page(
         drop(jobs_tx);
         // A worker may be finishing resource decoration when cancellation lands.
         // Keep serving navigation during shutdown as well as during rendering.
-        while handles.iter().any(|handle| !handle.is_finished()) {
+        // Idle workers wake on channel close and the scope joins them.
+        // Do not pay a five-millisecond polling interval per cached page.
+        while !in_flight.is_empty() && handles.iter().any(|handle| !handle.is_finished()) {
             interactive(engine, cache);
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -968,7 +1002,7 @@ mod tests {
                     metadata_complete: true,
                 });
                 let weak = Arc::downgrade(&document);
-                let value = Some((document, Arc::new(vec![]), None));
+                let value = Some((document, Arc::new(vec![]), None, DisplayPlan::new()));
                 let prepared =
                     disk.then(|| crate::search_index::PreparedEntry::prepare(&value).unwrap());
                 let rendered = Ok((value, prepared));
@@ -1205,6 +1239,7 @@ mod tests {
                 }),
                 Arc::new(vec![]),
                 None,
+                Default::default(),
             ))
         };
         let mut reporter = Reporter::new(usize::MAX, 0);
@@ -1444,6 +1479,7 @@ mod tests {
                 }),
                 Arc::new(vec![]),
                 Some("partial".to_string()),
+                Default::default(),
             ))
         };
         let names: Vec<String> = ["A", "B", "C"].iter().map(|n| n.to_string()).collect();
@@ -1663,6 +1699,7 @@ mod tests {
                     }),
                     Arc::new(vec![]),
                     None,
+                    Default::default(),
                 )),
             );
         }
@@ -1692,7 +1729,7 @@ mod tests {
                 &mut |_, _| {},
                 2,
                 500,
-                0,
+                None,
                 None,
                 Some(PageControl {
                     source_from: 0,

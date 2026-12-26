@@ -2,7 +2,7 @@
 use super::identifier;
 use anyhow::{Result, bail};
 
-const PREFIX: &str = "_rdx_";
+pub(super) const PREFIX: &str = "_rdx_";
 const MAX_ENCODED_LENGTH: usize = 4096;
 
 /// Maps every non-Java member name to an injective ASCII identifier.  Names

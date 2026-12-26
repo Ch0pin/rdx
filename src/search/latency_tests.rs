@@ -345,7 +345,12 @@ fn apk_code_search_profile() {
             metadata_complete: true,
         });
         let definitions = Arc::new(code.definitions);
-        let value: CachedValue = Some((document.clone(), definitions.clone(), None));
+        let value: CachedValue = Some((
+            document.clone(),
+            definitions.clone(),
+            None,
+            Default::default(),
+        ));
         let t = Instant::now();
         let prepared = crate::search_index::PreparedEntry::prepare(&value).unwrap();
         prepare += t.elapsed();
@@ -508,5 +513,156 @@ fn apk_code_search_scaling() {
                 "classes_per_second":count as f64/seconds,"speedup":serial/seconds,
                 "scanned":summary.scanned,"hits":summary.hits,"errors":summary.errors.len()})
         );
+    }
+}
+
+#[test]
+fn comment_and_symbol_scopes_use_workers_without_losing_definitions() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/navigation.apk");
+    let mut engine = NativeEngine::start().unwrap();
+    let project = engine.open(&path).unwrap();
+    for (text, classes, methods, fields) in [
+        ("sample", true, false, false),
+        ("doubleValue", false, true, false),
+        (".", false, false, true),
+    ] {
+        let query = CompiledQuery::new(SearchQuery {
+            text: text.into(),
+            regex: fields,
+            classes,
+            methods,
+            fields,
+            code: false,
+            comments: true,
+            excluded_packages: vec![],
+            ..Default::default()
+        })
+        .unwrap()
+        .with_display_names();
+        let idx = engine.search_index();
+        idx.clear();
+        let mut scan = |cache: &mut SearchCache, workers| {
+            let mut hits = Vec::new();
+            let summary = run_search_interactive(
+                &mut engine,
+                cache,
+                1,
+                &project.classes,
+                None,
+                &query,
+                &AtomicBool::new(false),
+                |u| {
+                    if let SearchUpdate::Batch(batch) = u {
+                        hits.extend(
+                            batch
+                                .into_iter()
+                                .map(|h| (h.origin.name.clone(), h.kind, h.start, h.end)),
+                        );
+                    }
+                },
+                |_, _| {},
+                &ScanOptions {
+                    workers,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(summary.error_count, 0);
+            assert_eq!(summary.scanned, project.classes.len());
+            hits
+        };
+        let expected = scan(&mut SearchCache::legacy_for_benchmark(), 1);
+        // The serial reference also populates the shared source index.
+        idx.clear();
+        let before = idx.renders();
+        let mut cache = SearchCache::default();
+        assert_eq!(scan(&mut cache, 4), expected);
+        assert_eq!(idx.renders() - before, project.classes.len() as u64);
+        let warm = idx.renders();
+        assert_eq!(scan(&mut cache, 4), expected);
+        assert_eq!(idx.renders(), warm);
+    }
+}
+
+#[test]
+fn gui_resume_seeks_to_next_visible_hit_and_preserves_regex_context() {
+    use crate::engine::{DecompiledCode, SharedCode};
+    let mut engine = NativeEngine::default();
+    let names = vec!["X.0001".to_string()];
+    let source = "class _rdx_30303031 {\n  // café café\n  String x = \"ééé café\";\n  // café\n}"
+        .to_owned();
+    let code = SharedCode::from(DecompiledCode {
+        source,
+        source_hash: "raw".into(),
+        links: vec![CodeLink {
+            start: 6,
+            end: 19,
+            label: "X.0001".into(),
+        }],
+        definitions: vec![CodeDefinition {
+            start: 6,
+            end: 19,
+            name: "X.0001".into(),
+            kind: "class".into(),
+        }],
+    });
+    engine.search_index().cache_class_code(&names[0], &code);
+    for (text, regex) in [
+        ("café", false),
+        ("é", false),
+        (r"(?m)^  //|\bcafé\b|0001", true),
+        (r"^class|éé|café", true),
+    ] {
+        let query = CompiledQuery::new(SearchQuery {
+            text: text.into(),
+            regex,
+            code: true,
+            comments: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .with_display_names();
+        let mut scan = |limit, resume| {
+            let mut hits = Vec::new();
+            let summary = run_search_interactive(
+                &mut engine,
+                &mut SearchCache::default(),
+                1,
+                &names,
+                None,
+                &query,
+                &AtomicBool::new(false),
+                |u| {
+                    if let SearchUpdate::Batch(batch) = u {
+                        hits.extend(
+                            batch
+                                .into_iter()
+                                .map(|h| (h.start, h.end, h.preview, h.preview_match)),
+                        );
+                    }
+                },
+                |_, _| {},
+                &ScanOptions {
+                    workers: 2,
+                    limit,
+                    resume,
+                },
+            );
+            assert_eq!(summary.error_count, 0);
+            (hits, summary.resume)
+        };
+        let (expected, rest) = scan(0, None);
+        assert!(rest.is_none() && expected.len() > 1);
+        let mut resume = None;
+        for (i, hit) in expected.iter().enumerate() {
+            let (page, next) = scan(1, resume);
+            assert_eq!(page.as_slice(), std::slice::from_ref(hit), "{text}");
+            if let Some(ref cursor) = next {
+                assert_eq!(cursor.skip, i + 1);
+                assert_eq!(cursor.source_from, expected[i + 1].0);
+            }
+            resume = next;
+        }
+        assert!(resume.is_none());
     }
 }

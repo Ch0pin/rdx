@@ -4,6 +4,10 @@ Choose **View → Preferences… → Decompilation → Fallback decompiler → R
 RDX first renders native source, then requests alternate text for methods that retained
 DEX fallback. Native-complete methods retain their original source and navigation.
 The same browsing policy applies when opening code-search results.
+For string matches, RDX highlights the selected occurrence inside an identical
+literal when it is unique in both versions of the same method. If the match
+only exists in DEX or the Java text is ambiguous, RDX expands the original
+DEX block and highlights the selected occurrence there.
 
 Each inserted method displays a red **Unverified RadGuard reconstruction** warning.
 Expand **Original DEX** to inspect the exact original method, native failure reason,

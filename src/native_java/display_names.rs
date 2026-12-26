@@ -349,6 +349,12 @@ fn inferred_name(
                 return name;
             }
             let call = tokens[call_index].text;
+            // A Java escape or synthetic bridge identifies a call, not a
+            // useful local. Let normal type naming handle collisions (flag,
+            // flag2, …) and keep the original method link intact.
+            if call.starts_with(super::names::PREFIX) {
+                return type_name(ty, array);
+            }
             if let Some(suffix) = call
                 .strip_prefix("get")
                 .filter(|s| s.chars().next().is_some_and(char::is_uppercase))
@@ -809,6 +815,49 @@ mod tests {
         let c = rename(code("void f(Foo$1 p0) { return; }"));
         assert!(c.source.contains("Foo$1 value"), "{}", c.source);
     }
+    #[test]
+    fn escaped_boolean_calls_keep_method_links_without_lending_names_to_locals() {
+        let method = super::super::names::member("isReady-abc").unwrap();
+        let source = format!(
+            "boolean f() {{ boolean flag = false; boolean v0 = ((T) this.x).{method}(1); boolean v1 = T.{method}(\n 2); return flag || v0 || v1; }}"
+        );
+        let mut input = code(&source);
+        for (byte, _) in source.match_indices(&method) {
+            let start = source[..byte].chars().count();
+            input.links.push(CodeLink {
+                start,
+                end: start + method.len(),
+                label: "T.isReady-abc(I)Z".into(),
+            });
+        }
+        let output = rename(input);
+        assert!(output.source.contains("boolean flag2 = ((T) this.x)."));
+        assert!(output.source.contains("boolean flag3 = T."));
+        assert!(output.source.contains("return flag || flag2 || flag3;"));
+        assert_eq!(output.source.matches(&method).count(), 2);
+        let (shown, map) =
+            super::super::class_display::ClassNames::project(&output.source, &output.links)
+                .unwrap();
+        assert_eq!(shown.matches("isReady-abc").count(), 2);
+        assert!(!shown.contains("_rdx_"));
+        for link in &output.links {
+            let span = map.display_range(link.start..link.end);
+            assert_eq!(&shown[span], "isReady-abc");
+        }
+        assert_eq!(output.source_hash, source_identity(&output.source));
+    }
+
+    #[test]
+    fn reserved_helper_names_never_become_local_names() {
+        let output = rename(code(
+            "boolean f() { boolean v0 = obj._rdx_super_7(); return v0; }",
+        ));
+        assert_eq!(
+            output.source,
+            "boolean f() { boolean flag = obj._rdx_super_7(); return flag; }"
+        );
+    }
+
     #[test]
     fn chained_boolean_uses_final_outer_call_not_receiver_or_arguments() {
         let c = rename(code(

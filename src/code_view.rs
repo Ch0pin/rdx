@@ -1,6 +1,8 @@
 //! Bounded, selectable source previews. Original source is never normalized or edited.
 use crate::code_fonts::CodeFont;
 use rdx::engine::CodeLink;
+use rdx::native_java::class_display::ClassNames;
+mod large;
 mod link_tooltip;
 mod metadata_fold;
 mod palettes;
@@ -276,6 +278,22 @@ pub fn search_preview(text: &str, syntax: &str, matched: Range<usize>, dark: boo
     job
 }
 
+fn galley_bytes(galley: &egui::Galley) -> usize {
+    galley.job.text.capacity()
+        + galley.job.sections.capacity() * std::mem::size_of::<egui::text::LayoutSection>()
+        + galley.rows.capacity() * std::mem::size_of::<egui::epaint::text::Row>()
+        + galley
+            .rows
+            .iter()
+            .map(|row| {
+                row.glyphs.capacity() * std::mem::size_of::<egui::epaint::text::Glyph>()
+                    + row.visuals.mesh.vertices.capacity()
+                        * std::mem::size_of::<egui::epaint::Vertex>()
+                    + row.visuals.mesh.indices.capacity() * std::mem::size_of::<u32>()
+            })
+            .sum::<usize>()
+}
+
 struct Cache {
     theme: CodeTheme,
     size: f32,
@@ -308,7 +326,11 @@ pub struct CodeDocument {
     find: FileFind,
     word_wrap: bool,
     code_font: CodeFont,
+    // The editor and folds use visible names. Links, history, bytecode, hashes
+    // and exports always address the engine's immutable Java source.
     source: rdx::source_text::SourceText,
+    canonical: Option<rdx::source_text::SourceText>,
+    names: ClassNames,
     metadata_fold: Option<MetadataFolds>,
     syntax: String,
     preview_end: usize,
@@ -341,6 +363,7 @@ pub struct CodeDocument {
     #[cfg(test)]
     last_editor_visible_rect: Option<egui::Rect>,
     cache: Option<Cache>,
+    large: Option<Box<large::View>>,
 }
 impl CodeDocument {
     pub fn new(text: String, syntax: &str) -> Self {
@@ -375,6 +398,8 @@ impl CodeDocument {
             word_wrap: false,
             code_font: CodeFont::default(),
             source: text,
+            canonical: None,
+            names: ClassNames::default(),
             metadata_fold,
             syntax: syntax.to_owned(),
             preview_end: end,
@@ -406,6 +431,7 @@ impl CodeDocument {
             #[cfg(test)]
             last_editor_visible_rect: None,
             cache: None,
+            large: None,
         };
         document.set_shared_links(links);
         document
@@ -423,9 +449,9 @@ impl CodeDocument {
                 project,
                 name,
                 hash,
-                source: &self.source,
+                source: self.canonical.as_deref().unwrap_or(&self.source),
                 links: &self.links,
-                position: self.navigation_position,
+                position: self.names.original(self.navigation_position),
             },
         ) {
             let _ = self.jump_to(position);
@@ -479,12 +505,14 @@ impl CodeDocument {
         if self.code_font != font {
             self.code_font = font;
             self.cache = None;
+            self.large = None;
         }
     }
     pub fn set_word_wrap(&mut self, enabled: bool) {
         if self.word_wrap != enabled {
             self.word_wrap = enabled;
             self.cache = None;
+            self.large = None;
         }
     }
 
@@ -517,10 +545,22 @@ impl CodeDocument {
             .iter()
             .flat_map(|pattern| pattern.find_iter(&self.source).map(|m| m.range()))
             .peekable();
-        let mut aliases =
-            rdx::resource_search::byte_aliases(&self.source, &self.links, &self.find.query)
-                .into_iter()
-                .peekable();
+        let mut resources;
+        let links = if self.canonical.is_some()
+            && rdx::resource_search::query_id(&self.find.query).is_some()
+        {
+            resources = self.resource_links();
+            for link in &mut resources {
+                link.start = self.names.display(link.start);
+                link.end = self.names.display(link.end);
+            }
+            &resources
+        } else {
+            &self.links
+        };
+        let mut aliases = rdx::resource_search::byte_aliases(&self.source, links, &self.find.query)
+            .into_iter()
+            .peekable();
         std::iter::from_fn(move || match (text.peek(), aliases.peek()) {
             (Some(a), Some(b)) if a == b => {
                 aliases.next();
@@ -538,7 +578,7 @@ impl CodeDocument {
         if let Some((_, matched)) = &self.find.current {
             let start = self.source[..matched.start].chars().count();
             let end = start + self.source[matched.clone()].chars().count();
-            let _ = self.jump_to_range(start, end);
+            let _ = self.jump_to_range(self.names.original(start), self.names.original(end));
         } else {
             self.highlight = None;
         }
@@ -658,27 +698,79 @@ impl CodeDocument {
             .cloned()
             .collect()
     }
-    pub fn set_links(&mut self, mut links: Vec<CodeLink>) {
-        let count = self.source.chars().count();
-        links.retain(|link| link.start < link.end && link.end <= count);
-        links.sort_by_key(|link| link.start);
-        self.links = Arc::new(links);
+    pub fn set_links(&mut self, links: Vec<CodeLink>) {
+        self.set_shared_links(Arc::new(links));
     }
 
-    pub fn set_shared_links(&mut self, links: Arc<Vec<CodeLink>>) {
-        let count = self.source.chars().count();
+    pub fn set_shared_links(&mut self, mut links: Arc<Vec<CodeLink>>) {
+        if Arc::ptr_eq(&links, &self.links) {
+            return;
+        }
+        let count = self.text().chars().count();
         if links
             .iter()
-            .all(|link| link.start < link.end && link.end <= count)
-            && links.windows(2).all(|pair| pair[0].start <= pair[1].start)
+            .any(|link| link.start >= link.end || link.end > count)
+            || !links.windows(2).all(|pair| pair[0].start <= pair[1].start)
         {
-            self.links = links;
+            let sorted = Arc::make_mut(&mut links);
+            sorted.retain(|link| link.start < link.end && link.end <= count);
+            sorted.sort_by_key(|link| link.start);
+        }
+        if self.canonical.is_some()
+            && self.links.len() == links.len()
+            && self
+                .links
+                .iter()
+                .zip(links.iter())
+                .all(|(a, b)| a.start == b.start && a.end == b.end && a.label == b.label)
+        {
+            return;
+        }
+        self.links = links;
+        if self.syntax != "java" {
+            return;
+        }
+        let projected = ClassNames::project(self.text(), &self.links);
+        if projected.is_none() && self.canonical.is_none() {
+            return;
+        }
+        let original = self.canonical.take().unwrap_or_else(|| self.source.clone());
+        let names = if let Some((text, names)) = projected {
+            self.canonical = Some(original);
+            self.source = rdx::source_text::SourceText::new(Arc::new(text));
+            names
         } else {
-            self.set_links((*links).clone());
+            self.source = original;
+            ClassNames::default()
+        };
+        // A delayed metadata response may arrive after the initial search jump.
+        let remap = |pos| names.display(self.names.original(pos));
+        self.navigation_position = remap(self.navigation_position);
+        self.jump = self.jump.map(remap);
+        for span in [&mut self.highlight, &mut self.original_search_match]
+            .into_iter()
+            .flatten()
+        {
+            *span = remap(span.start)..remap(span.end);
+        }
+        self.names = names;
+        self.preview_end = self.source.len();
+        self.metadata_fold = MetadataFolds::detect(&self.source, &self.syntax);
+        if let Some(range) = self.highlight.clone() {
+            self.expand_for_range(range);
+        }
+        self.cache = None;
+        self.large = None;
+        self.selection_key = None;
+        if self.find.open {
+            self.update_find();
         }
     }
     pub fn page_out_source(&mut self) -> std::io::Result<bool> {
         self.discard_layout_cache();
+        if let Some(original) = &mut self.canonical {
+            original.page_out()?;
+        }
         self.source.page_out()
     }
     pub fn set_exported_components(&mut self, mut ranges: Vec<Range<usize>>) {
@@ -692,18 +784,18 @@ impl CodeDocument {
     /// Replace a stale search snapshot with the annotated current source. Never
     /// transfer old offsets unless the entire matched line block is unique.
     pub fn refresh_search_source(&mut self, source: String, links: Vec<CodeLink>) -> bool {
+        let old = self.text();
         let relocated = self.highlight.as_ref().and_then(|range| {
-            let start = self.source.char_indices().nth(range.start)?.0;
-            let end = if range.end == self.source.chars().count() {
-                self.source.len()
+            let range = self.names.original(range.start)..self.names.original(range.end);
+            let start = old.char_indices().nth(range.start)?.0;
+            let end = if range.end == old.chars().count() {
+                old.len()
             } else {
-                self.source.char_indices().nth(range.end)?.0
+                old.char_indices().nth(range.end)?.0
             };
-            let line_start = self.source[..start].rfind('\n').map_or(0, |i| i + 1);
-            let line_end = self.source[end..]
-                .find('\n')
-                .map_or(self.source.len(), |i| end + i);
-            let anchor = &self.source[line_start..line_end];
+            let line_start = old[..start].rfind('\n').map_or(0, |i| i + 1);
+            let line_end = old[end..].find('\n').map_or(old.len(), |i| end + i);
+            let anchor = &old[line_start..line_end];
             if anchor.is_empty() {
                 return None;
             }
@@ -733,18 +825,21 @@ impl CodeDocument {
         matched
     }
     pub fn navigation_position(&self) -> usize {
-        self.navigation_position
-            .min(self.source.chars().count().saturating_sub(1))
+        self.names.original(
+            self.navigation_position
+                .min(self.source.chars().count().saturating_sub(1)),
+        )
     }
 
     /// Positions are Unicode scalar offsets, matching the engine protocol.
     pub fn jump_to(&mut self, position: usize) -> Result<(), String> {
-        self.source
+        self.text()
             .chars()
             .nth(position)
             .ok_or_else(|| "Declaration position is outside the source".to_owned())?;
         self.bytecode.select_java();
         self.original_search_match = None;
+        let position = self.names.display(position);
         self.navigation_position = position;
         self.jump = Some(position);
         self.highlight = Some(self.symbol_range(position));
@@ -752,46 +847,29 @@ impl CodeDocument {
         Ok(())
     }
     pub fn jump_to_range(&mut self, start: usize, end: usize) -> Result<(), String> {
-        if start >= end || end > self.source.chars().count() {
+        if start >= end || end > self.text().chars().count() {
             return Err("Search match is outside the source".into());
         }
         self.jump_to(start)?;
-        self.highlight = Some(start..end);
-        self.expand_for_range(start..end);
+        let range = self.names.display_range(start..end);
+        self.highlight = Some(range.clone());
+        self.expand_for_range(range);
         Ok(())
     }
-    /// Keep an original-DEX search match exact but folded until the user expands it.
+    /// Search navigation must reveal the matched text. A range that still
+    /// lands in preserved DEX has no unambiguous counterpart in the Java.
     pub fn jump_to_search_range(&mut self, start: usize, end: usize) -> Result<bool, String> {
-        self.bytecode.select_java();
-        if start >= end || end > self.source.chars().count() {
-            return Err("Search match is outside the source".into());
-        }
-        let original = self.metadata_fold.as_mut().and_then(|group| {
-            group.folds.iter_mut().find(|fold| {
-                matches!(fold.kind, metadata_fold::FoldKind::OriginalDex)
-                    && fold.overlaps(&(start..end))
+        self.jump_to_range(start, end)?;
+        let visible = self.names.display_range(start..end);
+        let in_dex = self.metadata_fold.as_ref().is_some_and(|group| {
+            group.folds.iter().any(|fold| {
+                matches!(fold.kind, metadata_fold::FoldKind::OriginalDex) && fold.overlaps(&visible)
             })
         });
-        if let Some(fold) = original {
-            fold.expanded = false;
-            let anchor = [
-                rdx::alternate_source::UNVERIFIED_WARNING,
-                rdx::alternate_source::RADGUARD_WARNING,
-            ]
-            .iter()
-            .filter_map(|warning| self.source[..fold.bytes.start].rfind(&format!("// {warning}\n")))
-            .max()
-            .unwrap_or(fold.bytes.start);
-            let position = self.source[..anchor].chars().count();
-            self.original_search_match = Some(start..end);
-            self.navigation_position = position;
-            self.jump = Some(position);
-            self.highlight = None;
-            self.cache = None;
-            return Ok(true);
+        if in_dex {
+            self.original_search_match = Some(visible);
         }
-        self.jump_to_range(start, end)?;
-        Ok(false)
+        Ok(in_dex)
     }
     #[cfg(test)]
     pub fn original_search_match(&self) -> Option<Range<usize>> {
@@ -842,6 +920,7 @@ impl CodeDocument {
                 if fold.collapsed() && fold.overlaps(&range) {
                     fold.expanded = true;
                     self.cache = None;
+                    self.large = None;
                 }
             }
         }
@@ -864,11 +943,12 @@ impl CodeDocument {
         }
     }
     fn symbol_range(&self, position: usize) -> Range<usize> {
-        let next = self.links.partition_point(|link| link.start <= position);
+        let original = self.names.original(position);
+        let next = self.links.partition_point(|link| link.start <= original);
         if let Some(link) = next.checked_sub(1).and_then(|index| self.links.get(index))
-            && position < link.end
+            && original < link.end
         {
-            return link.start..link.end;
+            return self.names.display_range(link.start..link.end);
         }
         // Some declarations do not have a usage annotation. Expand their actual
         // identifier in scalar coordinates, never bytes or UTF-16 code units.
@@ -923,22 +1003,26 @@ impl CodeDocument {
 
     fn link_at_pointer(&self, galley: &egui::Galley, position: egui::Vec2) -> Option<&CodeLink> {
         let global = self.display_to_source(Self::glyph_at_pointer(galley, position)?)?;
+        let global = self.names.original(global);
         let next = self.links.partition_point(|link| link.start <= global);
         next.checked_sub(1)
             .and_then(|index| self.links.get(index))
             .filter(|link| global < link.end)
     }
     pub fn text(&self) -> &str {
-        &self.source
+        self.canonical.as_deref().unwrap_or(&self.source)
     }
     /// Release rendered glyphs without losing source, selection, or navigation.
     pub fn discard_layout_cache(&mut self) {
         self.cache = None;
+        self.large = None;
     }
 
     /// Source and navigation state survive eviction of rendered glyphs.
     pub fn source_bytes(&self) -> usize {
         self.source.heap_bytes()
+            + self.names.heap_bytes()
+            + self.canonical.as_ref().map_or(0, |text| text.heap_bytes())
             + self.bytecode.retained_bytes()
             + self.syntax.capacity()
             + self.find.query.capacity()
@@ -956,10 +1040,13 @@ impl CodeDocument {
     pub fn retained_bytes(&self) -> usize {
         self.source_bytes()
             .saturating_add(self.cache.as_ref().map_or(0, |cache| cache.retained_bytes))
+            .saturating_add(self.large.as_ref().map_or(0, |view| view.retained_bytes()))
     }
     fn job(&self, theme: CodeTheme, size: f32) -> LayoutJob {
-        let display = self.display_text();
-        let text = display.as_ref();
+        self.job_for_text(theme, size, &self.display_text())
+    }
+
+    fn job_for_text(&self, theme: CodeTheme, size: f32, text: &str) -> LayoutJob {
         let palette = &themes().themes[theme.key()];
         let foreground = palette
             .settings
@@ -1030,6 +1117,9 @@ impl CodeDocument {
         self.find_bar(ui);
         let mut clicked = None;
         let size = font_size.clamp(10.0, 28.0);
+        if self.syntax == "java" && self.source.len() > large::THRESHOLD {
+            return self.show_large(ui, theme, size, paint_selection);
+        }
         let lines = self.source[self.preview_start..self.preview_end]
             .bytes()
             .filter(|b| *b == b'\n')
@@ -1060,19 +1150,7 @@ impl CodeDocument {
             let mut job = self.job(theme, size);
             job.wrap.max_width = wrap_width;
             let galley = ui.fonts(|fonts| fonts.layout_job(job));
-            let retained_bytes = galley.job.text.capacity()
-                + galley.job.sections.capacity() * std::mem::size_of::<egui::text::LayoutSection>()
-                + galley.rows.capacity() * std::mem::size_of::<egui::epaint::text::Row>()
-                + galley
-                    .rows
-                    .iter()
-                    .map(|row| {
-                        row.glyphs.capacity() * std::mem::size_of::<egui::epaint::text::Glyph>()
-                            + row.visuals.mesh.vertices.capacity()
-                                * std::mem::size_of::<egui::epaint::Vertex>()
-                            + row.visuals.mesh.indices.capacity() * std::mem::size_of::<u32>()
-                    })
-                    .sum::<usize>();
+            let retained_bytes = galley_bytes(&galley);
             self.cache = Some(Cache {
                 theme,
                 size,
@@ -1116,7 +1194,9 @@ impl CodeDocument {
                 let mut scroll =
                     egui::ScrollArea::new([!self.word_wrap, true]).auto_shrink([false, false]);
                 if let Some(position) = self.jump {
-                    let target = galley.pos_from_ccursor(egui::text::CCursor::new(self.source_to_display(position)));
+                    let target = galley.pos_from_ccursor(egui::text::CCursor::new(
+                        self.source_to_display(position),
+                    ));
                     scroll = scroll.vertical_scroll_offset(
                         (target.center().y - ui.available_height() * 0.5).max(0.0),
                     );
@@ -1153,10 +1233,22 @@ impl CodeDocument {
                             line_beginning = row.ends_with_newline;
                             if row.ends_with_newline {
                                 line += self.metadata_fold.as_ref().map_or(1, |group| {
-                                    1 + group.folds.iter().filter(|fold| {
-                                        let end = group.display_range(fold).end;
-                                        fold.collapsed() && row_start <= end && end <= row_start + row.glyphs.len()
-                                    }).map(|fold| self.source[fold.bytes.clone()].bytes().filter(|b| *b == b'\n').count()).sum::<usize>()
+                                    1 + group
+                                        .folds
+                                        .iter()
+                                        .filter(|fold| {
+                                            let end = group.display_range(fold).end;
+                                            fold.collapsed()
+                                                && row_start <= end
+                                                && end <= row_start + row.glyphs.len()
+                                        })
+                                        .map(|fold| {
+                                            self.source[fold.bytes.clone()]
+                                                .bytes()
+                                                .filter(|b| *b == b'\n')
+                                                .count()
+                                        })
+                                        .sum::<usize>()
                                 });
                             }
                             row_start += row.glyphs.len() + usize::from(row.ends_with_newline);
@@ -1164,12 +1256,30 @@ impl CodeDocument {
                         let mut fold_clicked = None;
                         if let Some(group) = &self.metadata_fold {
                             for (index, fold) in group.folds.iter().enumerate() {
-                                let position = galley.pos_from_ccursor(egui::text::CCursor::new(group.source_to_display(fold.chars.start)));
-                                let button = egui::Rect::from_min_size(rect.min + egui::vec2(2.0, position.top()), egui::vec2(disclosure_width, position.height()));
-                                let response = ui.interact(button, ui.make_persistent_id(("source_fold_disclosure", index)), egui::Sense::click())
+                                let position = galley.pos_from_ccursor(egui::text::CCursor::new(
+                                    group.source_to_display(fold.chars.start),
+                                ));
+                                let button = egui::Rect::from_min_size(
+                                    rect.min + egui::vec2(2.0, position.top()),
+                                    egui::vec2(disclosure_width, position.height()),
+                                );
+                                let response = ui
+                                    .interact(
+                                        button,
+                                        ui.make_persistent_id(("source_fold_disclosure", index)),
+                                        egui::Sense::click(),
+                                    )
                                     .on_hover_text(fold.tooltip());
-                                ui.painter().text(button.left_center(), egui::Align2::LEFT_CENTER, if fold.expanded { "▼" } else { "▶" }, self.code_font.font_id(size), foreground);
-                                if response.clicked() { fold_clicked = Some(index); }
+                                ui.painter().text(
+                                    button.left_center(),
+                                    egui::Align2::LEFT_CENTER,
+                                    if fold.expanded { "▼" } else { "▶" },
+                                    self.code_font.font_id(size),
+                                    foreground,
+                                );
+                                if response.clicked() {
+                                    fold_clicked = Some(index);
+                                }
                             }
                         }
                         let mut source = display.as_str();
@@ -1200,18 +1310,29 @@ impl CodeDocument {
                             .layouter(&mut layouter)
                             .show(ui);
                         scroll_drag_selection(ui, &output);
-                        if fold_clicked.is_none() && output.response.clicked_by(egui::PointerButton::Primary)
-                            && let Some(position) = output.response.interact_pointer_pos()
+                        if fold_clicked.is_none()
+                            && output.response.clicked_by(egui::PointerButton::Primary)
+                            && let Some(position) = output
+                                .response
+                                .interact_pointer_pos()
                                 .filter(|point| output.text_clip_rect.contains(*point))
-                                .and_then(|point| Self::glyph_at_pointer(&output.galley, point - output.galley_pos))
-                                && let Some(group) = &self.metadata_fold {
-                                fold_clicked = group.folds.iter().position(|fold| {
-                                    let range = group.display_range(fold);
-                                    let end = if fold.collapsed() { range.end } else {
-                                        range.start + fold.expanded_header_len(&self.source)
-                                    };
-                                    (range.start..end).contains(&position)
-                                });
+                                .and_then(|point| {
+                                    Self::glyph_at_pointer(
+                                        &output.galley,
+                                        point - output.galley_pos,
+                                    )
+                                })
+                            && let Some(group) = &self.metadata_fold
+                        {
+                            fold_clicked = group.folds.iter().position(|fold| {
+                                let range = group.display_range(fold);
+                                let end = if fold.collapsed() {
+                                    range.end
+                                } else {
+                                    range.start + fold.expanded_header_len(&self.source)
+                                };
+                                (range.start..end).contains(&position)
+                            });
                         }
                         if preserve_selection {
                             output.state.cursor.set_char_range(previous_selection);
@@ -1219,9 +1340,9 @@ impl CodeDocument {
                         }
                         // Cmd/Ctrl + right button is the region-screenshot gesture (see
                         // `screenshot.rs`); it must not open the context menu.
-                        let screenshot_gesture =
-                            ui.input(|i| crate::screenshot::modifier_held(&i.modifiers))
-                                && output.response.secondary_clicked();
+                        let screenshot_gesture = ui
+                            .input(|i| crate::screenshot::modifier_held(&i.modifiers))
+                            && output.response.secondary_clicked();
                         if output.response.secondary_clicked() && !screenshot_gesture {
                             self.menu_link = ui
                                 .ctx()
@@ -1244,164 +1365,25 @@ impl CodeDocument {
                                 })
                                 .filter(|range| !range.is_empty());
                         }
-                        if !screenshot_gesture { output.response.context_menu(|ui| {
-                            // Popup text follows the interface theme, independently of code colors.
-                            ui.visuals_mut().override_text_color = None;
-                            #[cfg(test)]
-                            self.menu_items.clear();
-                            ui.weak("Navigation");
-                            let go = ui.add_enabled(
-                                self.menu_link.is_some(),
-                                egui::Button::new("Go to declaration"),
-                            ).on_disabled_hover_text("Select a linked symbol. For fallback methods, exact references are available under Original DEX.");
-                            #[cfg(test)]
-                            self.menu_items.push((
-                                "Go to declaration".into(),
-                                go.rect,
-                                go.enabled(),
-                            ));
-                            if go.clicked() {
-                                clicked = self.menu_link.as_ref().map(|link| link.start);
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            ui.weak("X-Refs");
-                            let usages = ui.add_enabled(
-                                self.usages_enabled && self.menu_link.as_ref().is_some_and(|link| !link.label.starts_with(rdx::resource_table::PREFIX)),
-                                egui::Button::new("Find usages"),
-                            );
-                            #[cfg(test)]
-                            self.menu_items.push((
-                                "Find usages".into(),
-                                usages.rect,
-                                usages.enabled(),
-                            ));
-                            if usages.clicked() {
-                                self.usages_requested =
-                                    self.menu_link.as_ref().map(|link| link.start);
-                                ui.close_menu();
-                            }
-                            let subclasses = ui.add_enabled(
-                                self.usages_enabled && self.menu_link.as_ref()
-                                    .is_some_and(|link| !link.label.contains(['(', ':'])),
-                                egui::Button::new("Find direct subclasses"),
-                            ).on_hover_text("Find classes whose immediate superclass is this type; excludes grandchildren and interface implementations.");
-                            #[cfg(test)]
-                            self.menu_items.push(("Find direct subclasses".into(), subclasses.rect, subclasses.enabled()));
-                            if subclasses.clicked() {
-                                self.subclasses_requested = self.menu_link.as_ref().map(|link| link.start);
-                                ui.close_menu();
-                            }
-                            let implementations = ui.add_enabled(
-                                self.usages_enabled && self.menu_link.as_ref().is_some_and(|link|
-                                    !link.label.contains(':') && !link.label.contains(".<init>(") && !link.label.contains(".<clinit>(")),
-                                egui::Button::new("Find implementations"),
-                            ).on_hover_text("Find concrete implementing classes or overriding method declarations across the loaded hierarchy.");
-                            #[cfg(test)]
-                            self.menu_items.push(("Find implementations".into(), implementations.rect, implementations.enabled()));
-                            if implementations.clicked() {
-                                self.implementations_requested = self.menu_link.as_ref().map(|link| link.start);
-                                ui.close_menu();
-                            }
-                            let method_enabled = self.usages_enabled && self.menu_link.as_ref()
-                                .is_some_and(|link| link.label.contains('(') && !link.label.starts_with(rdx::resource_table::PREFIX));
-                            ui.add_enabled_ui(method_enabled, |ui| {
-                                let submenu = ui.menu_button("Method references", |ui| {
-                                    let graph_action = ui.button("Call graph…");
-                                    #[cfg(test)]
-                                    self.menu_items.push(("Call graph…".into(), graph_action.rect, graph_action.enabled()));
-                                    if graph_action.clicked() {
-                                        self.call_graph_requested = self.menu_link.as_ref().map(|link| link.start);
-                                        ui.close_menu();
-                                    }
-                                    for (label, callers) in [("Callers", true), ("Callees", false)] {
-                                        let response = ui.button(label);
-                                        #[cfg(test)]
-                                        self.menu_items.push((label.into(), response.rect, response.enabled()));
-                                        if response.clicked() {
-                                            self.method_xrefs_requested = self.menu_link.as_ref().map(|link| (link.start, callers));
-                                            ui.close_menu();
-                                        }
-                                    }
-                                });
-                                #[cfg(test)]
-                                self.menu_items.push(("Method references".into(), submenu.response.rect, submenu.response.enabled()));
-                                #[cfg(not(test))]
-                                let _ = submenu;
-                            });
-                            ui.separator();
-                            ui.weak("Copy");
-                            let symbol = ui.add_enabled(
-                                self.menu_link.is_some(),
-                                egui::Button::new("Copy symbol name"),
-                            );
-                            #[cfg(test)]
-                            self.menu_items.push((
-                                "Copy symbol name".into(),
-                                symbol.rect,
-                                symbol.enabled(),
-                            ));
-                            if symbol.clicked() {
-                                if let Some(link) = &self.menu_link {
-                                    ui.ctx().copy_text(link.label.clone());
-                                }
-                                ui.close_menu();
-                            }
-                            let snippet = self.menu_link.as_ref().and_then(|link| rdx::frida_snippet::for_method(&link.label));
-                            let frida = ui.add_enabled(snippet.is_some(), egui::Button::new("Copy as Frida snippet"));
-                            #[cfg(test)]
-                            self.menu_items.push(("Copy as Frida snippet".into(), frida.rect, frida.enabled()));
-                            if frida.clicked() {
-                                if let Some(snippet) = snippet { ui.ctx().copy_text(snippet); }
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            let selection = ui.add_enabled(
-                                self.menu_selection.is_some(),
-                                egui::Button::new("Copy selection"),
-                            );
-                            #[cfg(test)]
-                            self.menu_items.push((
-                                "Copy selection".into(),
-                                selection.rect,
-                                selection.enabled(),
-                            ));
-                            if selection.clicked() {
-                                if let Some(range) = &self.menu_selection {
-                                    ui.ctx().copy_text(
-                                        self.copy_display_range(range.clone()),
-                                    );
-                                }
-                                ui.close_menu();
-                            }
-                            let export = ui.button("Export…");
-                            #[cfg(test)]
-                            self.menu_items
-                                .push(("Export…".into(), export.rect, export.enabled()));
-                            if export.clicked() {
-                                self.export_requested = true;
-                                ui.close_menu();
-                            }
-                            let source = ui.button("Copy source");
-                            #[cfg(test)]
-                            self.menu_items.push((
-                                "Copy source".into(),
-                                source.rect,
-                                source.enabled(),
-                            ));
-                            if source.clicked() {
-                                ui.ctx().copy_text(self.clipboard_source());
-                                ui.close_menu();
-                            }
-                        }); }
+                        if !screenshot_gesture {
+                            output
+                                .response
+                                .context_menu(|ui| self.source_menu(ui, &mut clicked));
+                        }
                         #[cfg(test)]
                         {
                             self.last_galley_pos = Some(output.galley_pos);
                             self.last_editor_id = Some(editor_id);
-                            self.last_editor_visible_rect = Some(output.text_clip_rect.intersect(ui.clip_rect()));
+                            self.last_editor_visible_rect =
+                                Some(output.text_clip_rect.intersect(ui.clip_rect()));
                         }
                         if let Some(cursor) = output.state.cursor.char_range() {
-                            let position = self.metadata_fold.as_ref().map_or(cursor.primary.index, |group| group.source_boundary(cursor.primary.index, false));
+                            let position = self
+                                .metadata_fold
+                                .as_ref()
+                                .map_or(cursor.primary.index, |group| {
+                                    group.source_boundary(cursor.primary.index, false)
+                                });
                             if self.jump.is_none() && self.last_navigation_cursor != Some(position)
                             {
                                 self.navigation_position = position;
@@ -1418,11 +1400,17 @@ impl CodeDocument {
                             })
                             .filter(|range| !range.is_empty());
                         if output.response.has_focus()
-                            && ui.input(|input| input.events.iter().any(|event| matches!(event, egui::Event::Copy)))
+                            && ui.input(|input| {
+                                input
+                                    .events
+                                    .iter()
+                                    .any(|event| matches!(event, egui::Event::Copy))
+                            })
                             && let Some(range) = &selected
                             && let Some(group) = &self.metadata_fold
                         {
-                            ui.ctx().copy_text(group.copy_display_range(&self.source, range.clone()));
+                            ui.ctx()
+                                .copy_text(group.copy_display_range(&self.source, range.clone()));
                         }
                         let caret = output
                             .state
@@ -1455,12 +1443,7 @@ impl CodeDocument {
                                         point - output.galley_pos,
                                     )
                                 })
-                                .and_then(|index| {
-                                    crate::word_occurrences::word_at(
-                                        display,
-                                        index,
-                                    )
-                                })
+                                .and_then(|index| crate::word_occurrences::word_at(display, index))
                                 .zip(caret)
                                 .map(|(range, position)| (position, range));
                         }
@@ -1472,18 +1455,21 @@ impl CodeDocument {
                                 })
                                 && ui.input(|input| {
                                     input.events.iter().any(|event| {
-                                        matches!(event, egui::Event::Key {
-                                            key: egui::Key::ArrowUp
-                                                | egui::Key::ArrowDown
-                                                | egui::Key::ArrowLeft
-                                                | egui::Key::ArrowRight
-                                                | egui::Key::Home
-                                                | egui::Key::End
-                                                | egui::Key::PageUp
-                                                | egui::Key::PageDown,
-                                            pressed: true,
-                                            ..
-                                        })
+                                        matches!(
+                                            event,
+                                            egui::Event::Key {
+                                                key: egui::Key::ArrowUp
+                                                    | egui::Key::ArrowDown
+                                                    | egui::Key::ArrowLeft
+                                                    | egui::Key::ArrowRight
+                                                    | egui::Key::Home
+                                                    | egui::Key::End
+                                                    | egui::Key::PageUp
+                                                    | egui::Key::PageDown,
+                                                pressed: true,
+                                                ..
+                                            }
+                                        )
                                     })
                                 }));
                         if self.jump.is_none()
@@ -1492,7 +1478,10 @@ impl CodeDocument {
                         {
                             let line =
                                 |at| self.source.chars().take(at).filter(|c| *c == '\n').count();
-                            if self.display_to_source(caret).is_some_and(|caret| line(caret) != line(target.start)) {
+                            if self
+                                .display_to_source(caret)
+                                .is_some_and(|caret| line(caret) != line(target.start))
+                            {
                                 self.highlight = None;
                             }
                         }
@@ -1516,8 +1505,14 @@ impl CodeDocument {
                                 .clip_rect()
                                 .intersects(row.rect.translate(output.galley_pos.to_vec2()))
                             {
-                                let global_start = self.metadata_fold.as_ref().map_or(row_start, |group| group.source_boundary(row_start, false));
-                                let global_end = self.metadata_fold.as_ref().map_or(row_end, |group| group.source_boundary(row_end, true));
+                                let global_start =
+                                    self.metadata_fold.as_ref().map_or(row_start, |group| {
+                                        group.source_boundary(row_start, false)
+                                    });
+                                let global_end = self
+                                    .metadata_fold
+                                    .as_ref()
+                                    .map_or(row_end, |group| group.source_boundary(row_end, true));
                                 let first = self
                                     .exported_components
                                     .partition_point(|range| range.end <= global_start);
@@ -1525,8 +1520,14 @@ impl CodeDocument {
                                     .iter()
                                     .take_while(|range| range.start < global_end)
                                 {
-                                    let left = row.x_offset(self.source_to_display(range.start).saturating_sub(row_start));
-                                    let right = row.x_offset(self.source_to_display(range.end.min(global_end)).saturating_sub(row_start));
+                                    let left = row.x_offset(
+                                        self.source_to_display(range.start)
+                                            .saturating_sub(row_start),
+                                    );
+                                    let right = row.x_offset(
+                                        self.source_to_display(range.end.min(global_end))
+                                            .saturating_sub(row_start),
+                                    );
                                     let rect = egui::Rect::from_min_max(
                                         egui::pos2(left, row.rect.top()),
                                         egui::pos2(right, row.rect.bottom()),
@@ -1568,7 +1569,8 @@ impl CodeDocument {
                         }
                         if let Some(target) = &self.highlight {
                             let local_start = self.source_to_display(target.start);
-                            let local_end = self.source_to_display(target.end)
+                            let local_end = self
+                                .source_to_display(target.end)
                                 .min(galley.job.text.chars().count());
                             let first = output
                                 .galley
@@ -1625,12 +1627,15 @@ impl CodeDocument {
                                 egui::Shape::rect_filled(marker, 2.0, jump_gutter_tint(theme)),
                             );
                         }
-                        // Folded DEX search results land on their warning without
-                        // a highlight. Consume that jump too, so later frames do
-                        // not keep resetting the user's scroll position.
+                        // Consume each jump once so later frames preserve manual scrolling.
                         if let Some(position) = self.jump.take() {
-                            let position = self.highlight.as_ref().map_or(position, |range| range.start);
-                            let target = output.galley.pos_from_ccursor(egui::text::CCursor::new(self.source_to_display(position)));
+                            let position = self
+                                .highlight
+                                .as_ref()
+                                .map_or(position, |range| range.start);
+                            let target = output.galley.pos_from_ccursor(egui::text::CCursor::new(
+                                self.source_to_display(position),
+                            ));
                             ui.scroll_to_rect_animation(
                                 target.translate(output.galley_pos.to_vec2()),
                                 Some(egui::Align::Center),
@@ -1649,10 +1654,10 @@ impl CodeDocument {
                         {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             let first = output.galley.pos_from_ccursor(egui::text::CCursor::new(
-                                self.source_to_display(link.start),
+                                self.source_to_display(self.names.display(link.start)),
                             ));
                             let last = output.galley.pos_from_ccursor(egui::text::CCursor::new(
-                                self.source_to_display(link.end),
+                                self.source_to_display(self.names.display(link.end)),
                             ));
                             if first.top() == last.top() {
                                 ui.painter().line_segment(
@@ -1670,7 +1675,10 @@ impl CodeDocument {
                             let label = if hovered_exported {
                                 format!("{}\nExported Android component", link.label)
                             } else {
-                                link.label.split_once(" | ").map_or_else(|| link.label.clone(), |(_, preview)| preview.to_owned())
+                                link.label.split_once(" | ").map_or_else(
+                                    || link.label.clone(),
+                                    |(_, preview)| preview.to_owned(),
+                                )
                             };
                             if link.label.starts_with(rdx::resource_table::PREFIX) {
                                 let token = egui::Rect::from_min_max(first.min, last.max)
@@ -1679,10 +1687,16 @@ impl CodeDocument {
                                 hovered_link = Some((link.start, token, label));
                             }
                         } else if hovered_exported {
-                            output.response.clone().on_hover_text_at_pointer("Exported Android component");
+                            output
+                                .response
+                                .clone()
+                                .on_hover_text_at_pointer("Exported Android component");
                         }
-                        self.link_tooltip.show(ui, editor_id, output.galley_pos, hovered_link);
-                        if let Some(index) = fold_clicked && let Some(fold) = &mut self.metadata_fold {
+                        self.link_tooltip
+                            .show(ui, editor_id, output.galley_pos, hovered_link);
+                        if let Some(index) = fold_clicked
+                            && let Some(fold) = &mut self.metadata_fold
+                        {
                             let before = fold.clone();
                             fold.folds[index].expanded = !fold.folds[index].expanded;
                             let selected = previous_selection.and_then(|range| {
@@ -1693,16 +1707,28 @@ impl CodeDocument {
                                     egui::text::CCursor::new(fold.source_to_display(end)),
                                 ))
                             });
-                            output.state.cursor.set_char_range(selected.or_else(|| Some(
-                                egui::text::CCursorRange::one(egui::text::CCursor::new(fold.source_to_display(fold.folds[index].chars.start)))
-                            )));
+                            output.state.cursor.set_char_range(selected.or_else(|| {
+                                Some(egui::text::CCursorRange::one(egui::text::CCursor::new(
+                                    fold.source_to_display(fold.folds[index].chars.start),
+                                )))
+                            }));
                             output.state.clone().store(ui.ctx(), editor_id);
                             self.clicked_word = None;
                             self.selection_key = None;
-                            if self.highlight.as_ref().is_some_and(|range| fold.folds[index].overlaps(range)) && fold.folds[index].collapsed() {
+                            if self
+                                .highlight
+                                .as_ref()
+                                .is_some_and(|range| fold.folds[index].overlaps(range))
+                                && fold.folds[index].collapsed()
+                            {
                                 self.highlight = None;
                             }
-                            if fold.folds[index].expanded && let Some(range) = self.original_search_match.clone().filter(|range| fold.folds[index].overlaps(range)) {
+                            if fold.folds[index].expanded
+                                && let Some(range) = self
+                                    .original_search_match
+                                    .clone()
+                                    .filter(|range| fold.folds[index].overlaps(range))
+                            {
                                 self.navigation_position = range.start;
                                 self.jump = Some(range.start);
                                 self.highlight = Some(range);
@@ -1716,6 +1742,171 @@ impl CodeDocument {
         clicked
     }
 
+    fn source_menu(&mut self, ui: &mut egui::Ui, clicked: &mut Option<usize>) {
+        // Popup text follows the interface theme, independently of code colors.
+        ui.visuals_mut().override_text_color = None;
+        #[cfg(test)]
+        self.menu_items.clear();
+        ui.weak("Navigation");
+        let go = ui.add_enabled(
+                                self.menu_link.is_some(),
+                                egui::Button::new("Go to declaration"),
+                            ).on_disabled_hover_text("Select a linked symbol. For fallback methods, exact references are available under Original DEX.");
+        #[cfg(test)]
+        self.menu_items
+            .push(("Go to declaration".into(), go.rect, go.enabled()));
+        if go.clicked() {
+            *clicked = self.menu_link.as_ref().map(|link| link.start);
+            ui.close_menu();
+        }
+        ui.separator();
+        ui.weak("X-Refs");
+        let usages = ui.add_enabled(
+            self.usages_enabled
+                && self
+                    .menu_link
+                    .as_ref()
+                    .is_some_and(|link| !link.label.starts_with(rdx::resource_table::PREFIX)),
+            egui::Button::new("Find usages"),
+        );
+        #[cfg(test)]
+        self.menu_items
+            .push(("Find usages".into(), usages.rect, usages.enabled()));
+        if usages.clicked() {
+            self.usages_requested = self.menu_link.as_ref().map(|link| link.start);
+            ui.close_menu();
+        }
+        let subclasses = ui.add_enabled(
+                                self.usages_enabled && self.menu_link.as_ref()
+                                    .is_some_and(|link| !link.label.contains(['(', ':'])),
+                                egui::Button::new("Find direct subclasses"),
+                            ).on_hover_text("Find classes whose immediate superclass is this type; excludes grandchildren and interface implementations.");
+        #[cfg(test)]
+        self.menu_items.push((
+            "Find direct subclasses".into(),
+            subclasses.rect,
+            subclasses.enabled(),
+        ));
+        if subclasses.clicked() {
+            self.subclasses_requested = self.menu_link.as_ref().map(|link| link.start);
+            ui.close_menu();
+        }
+        let implementations = ui.add_enabled(
+                                self.usages_enabled && self.menu_link.as_ref().is_some_and(|link|
+                                    !link.label.contains(':') && !link.label.contains(".<init>(") && !link.label.contains(".<clinit>(")),
+                                egui::Button::new("Find implementations"),
+                            ).on_hover_text("Find concrete implementing classes or overriding method declarations across the loaded hierarchy.");
+        #[cfg(test)]
+        self.menu_items.push((
+            "Find implementations".into(),
+            implementations.rect,
+            implementations.enabled(),
+        ));
+        if implementations.clicked() {
+            self.implementations_requested = self.menu_link.as_ref().map(|link| link.start);
+            ui.close_menu();
+        }
+        let method_enabled = self.usages_enabled
+            && self.menu_link.as_ref().is_some_and(|link| {
+                link.label.contains('(') && !link.label.starts_with(rdx::resource_table::PREFIX)
+            });
+        ui.add_enabled_ui(method_enabled, |ui| {
+            let submenu = ui.menu_button("Method references", |ui| {
+                let graph_action = ui.button("Call graph…");
+                #[cfg(test)]
+                self.menu_items.push((
+                    "Call graph…".into(),
+                    graph_action.rect,
+                    graph_action.enabled(),
+                ));
+                if graph_action.clicked() {
+                    self.call_graph_requested = self.menu_link.as_ref().map(|link| link.start);
+                    ui.close_menu();
+                }
+                for (label, callers) in [("Callers", true), ("Callees", false)] {
+                    let response = ui.button(label);
+                    #[cfg(test)]
+                    self.menu_items
+                        .push((label.into(), response.rect, response.enabled()));
+                    if response.clicked() {
+                        self.method_xrefs_requested =
+                            self.menu_link.as_ref().map(|link| (link.start, callers));
+                        ui.close_menu();
+                    }
+                }
+            });
+            #[cfg(test)]
+            self.menu_items.push((
+                "Method references".into(),
+                submenu.response.rect,
+                submenu.response.enabled(),
+            ));
+            #[cfg(not(test))]
+            let _ = submenu;
+        });
+        ui.separator();
+        ui.weak("Copy");
+        let symbol = ui.add_enabled(
+            self.menu_link.is_some(),
+            egui::Button::new("Copy symbol name"),
+        );
+        #[cfg(test)]
+        self.menu_items
+            .push(("Copy symbol name".into(), symbol.rect, symbol.enabled()));
+        if symbol.clicked() {
+            if let Some(link) = &self.menu_link {
+                ui.ctx().copy_text(link.label.clone());
+            }
+            ui.close_menu();
+        }
+        let snippet = self
+            .menu_link
+            .as_ref()
+            .and_then(|link| rdx::frida_snippet::for_method(&link.label));
+        let frida = ui.add_enabled(
+            snippet.is_some(),
+            egui::Button::new("Copy as Frida snippet"),
+        );
+        #[cfg(test)]
+        self.menu_items
+            .push(("Copy as Frida snippet".into(), frida.rect, frida.enabled()));
+        if frida.clicked() {
+            if let Some(snippet) = snippet {
+                ui.ctx().copy_text(snippet);
+            }
+            ui.close_menu();
+        }
+        ui.separator();
+        let selection = ui.add_enabled(
+            self.menu_selection.is_some(),
+            egui::Button::new("Copy selection"),
+        );
+        #[cfg(test)]
+        self.menu_items
+            .push(("Copy selection".into(), selection.rect, selection.enabled()));
+        if selection.clicked() {
+            if let Some(range) = &self.menu_selection {
+                ui.ctx().copy_text(self.copy_display_range(range.clone()));
+            }
+            ui.close_menu();
+        }
+        let export = ui.button("Export…");
+        #[cfg(test)]
+        self.menu_items
+            .push(("Export…".into(), export.rect, export.enabled()));
+        if export.clicked() {
+            self.export_requested = true;
+            ui.close_menu();
+        }
+        let source = ui.button("Copy source");
+        #[cfg(test)]
+        self.menu_items
+            .push(("Copy source".into(), source.rect, source.enabled()));
+        if source.clicked() {
+            ui.ctx().copy_text(self.clipboard_source());
+            ui.close_menu();
+        }
+    }
     pub fn document_body_rect(&self) -> Option<egui::Rect> {
         self.document_body_rect
     }
@@ -1723,6 +1914,67 @@ impl CodeDocument {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn actual_class_names_keep_engine_offsets_through_folds_find_and_reload() {
+        use super::*;
+        let raw = "package X;\nimport a.A;\nimport b.B;\n// é\nclass _rdx_30527453 {\n  _rdx_30527453() { target(); }\n}";
+        let mut links = Vec::new();
+        for ((byte, _), label) in raw
+            .match_indices("_rdx_")
+            .zip(["X.0RtS", "X.0RtS.<init>()V"])
+        {
+            let start = raw[..byte].chars().count();
+            links.push(CodeLink {
+                start,
+                end: start + 13,
+                label: label.into(),
+            });
+        }
+        let call = raw[..raw.find("target").unwrap()].chars().count();
+        links.push(CodeLink {
+            start: call,
+            end: call + 6,
+            label: "X.0RtS.target()V".into(),
+        });
+        let mut doc = CodeDocument::new(raw.into(), "java");
+        doc.jump_to_range(call, call + 6).unwrap();
+        doc.set_links(links.clone());
+        assert_eq!(doc.text(), raw);
+        assert!(doc.display_text().contains("class 0RtS {"));
+        assert!(doc.display_text().contains("0RtS() { target();"));
+        assert_eq!(doc.clipboard_source(), raw.replace("_rdx_30527453", "0RtS"));
+        assert_eq!(doc.navigation_position(), call);
+        assert_eq!(
+            doc.copy_source_range(doc.highlight.clone().unwrap()),
+            "target"
+        );
+        for link in &links {
+            doc.jump_to_range(link.start, link.end).unwrap();
+            let shown = doc.highlight.clone().unwrap();
+            assert_eq!(doc.navigation_position(), link.start);
+            assert_eq!(doc.names.original(shown.start), link.start);
+            assert_eq!(doc.names.original(shown.end), link.end);
+            assert_eq!(
+                doc.link_at(doc.navigation_position()).unwrap().label,
+                link.label
+            );
+            assert_eq!(
+                doc.copy_source_range(shown),
+                if link.start == call { "target" } else { "0RtS" }
+            );
+        }
+        doc.find.query = "0RtS".into();
+        doc.update_find();
+        assert_eq!(doc.find.total, 2);
+        doc.step_find(false);
+        assert_eq!(doc.navigation_position(), links[1].start);
+        doc.page_out_source().unwrap();
+        assert_eq!(doc.text(), raw);
+        assert!(doc.display_text().contains("class 0RtS"));
+        assert!(doc.refresh_search_source(raw.into(), links.clone()));
+        assert_eq!(doc.navigation_position(), links[1].start);
+    }
+
     #[test]
     fn memory_paging_preserves_text_links_find_folds_and_selection() {
         use super::*;
@@ -3657,7 +3909,7 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_original_dex_search_jump_allows_manual_scrolling() {
+    fn revealed_original_dex_search_jump_allows_manual_scrolling() {
         use rdx::alternate_source::{ORIGINAL_DEX_BEGIN, ORIGINAL_DEX_END, UNVERIFIED_WARNING};
         let dex =
             ".method sample.C.run()V // access=0x1\n    const-string \"needle\"\n.end method\n";
@@ -3670,6 +3922,9 @@ mod tests {
         let hit = source[..source.find("needle").unwrap()].chars().count();
         let mut doc = CodeDocument::new(source, "java");
         assert!(doc.jump_to_search_range(hit, hit + 6).unwrap());
+        assert_eq!(doc.highlight, Some(hit..hit + 6));
+        assert_eq!(doc.navigation_position(), hit);
+        assert!(doc.display_text().contains("needle"));
         let context = egui::Context::default();
         let render = |doc: &mut CodeDocument, time, events| {
             context.run(
@@ -3716,11 +3971,11 @@ mod tests {
             doc.last_galley_pos.unwrap().y <= after + 1.0,
             "later frames must not snap back"
         );
-        assert!(doc.original_search_is_collapsed());
+        assert!(!doc.original_search_is_collapsed());
         assert_eq!(doc.original_search_match(), Some(hit..hit + 6));
     }
     #[test]
-    fn radguard_collapsed_original_dex_search_jump_allows_manual_scrolling() {
+    fn radguard_revealed_original_dex_search_jump_allows_manual_scrolling() {
         use rdx::alternate_source::{ORIGINAL_DEX_BEGIN, ORIGINAL_DEX_END, RADGUARD_WARNING};
         let dex =
             ".method sample.C.run()V // access=0x1\n    const-string \"needle\"\n.end method\n";
@@ -3733,6 +3988,9 @@ mod tests {
         let hit = source[..source.find("needle").unwrap()].chars().count();
         let mut doc = CodeDocument::new(source, "java");
         assert!(doc.jump_to_search_range(hit, hit + 6).unwrap());
+        assert_eq!(doc.highlight, Some(hit..hit + 6));
+        assert_eq!(doc.navigation_position(), hit);
+        assert!(doc.display_text().contains("needle"));
         let context = egui::Context::default();
         let render = |doc: &mut CodeDocument, time, events| {
             context.run(
@@ -3779,7 +4037,7 @@ mod tests {
             doc.last_galley_pos.unwrap().y <= after + 1.0,
             "later frames must not snap back"
         );
-        assert!(doc.original_search_is_collapsed());
+        assert!(!doc.original_search_is_collapsed());
         assert_eq!(doc.original_search_match(), Some(hit..hit + 6));
     }
 
@@ -3797,9 +4055,10 @@ mod tests {
         let mut doc = CodeDocument::new(source.clone(), "java");
         let hit = source[..source.find("α😀").unwrap()].chars().count();
         assert!(doc.jump_to_search_range(hit, hit + 2).unwrap());
-        assert!(doc.original_search_is_collapsed());
+        assert!(!doc.original_search_is_collapsed());
         assert_eq!(doc.original_search_match(), Some(hit..hit + 2));
-        assert!(doc.highlight.is_none());
+        assert_eq!(doc.highlight, Some(hit..hit + 2));
+        assert_eq!(doc.navigation_position(), hit);
         let render = |doc: &mut CodeDocument, time, events| {
             context.run(
                 egui::RawInput {

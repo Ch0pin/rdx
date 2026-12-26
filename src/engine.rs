@@ -284,6 +284,62 @@ pub fn relocate_copied_source_range(
     displayed: &str,
     range: std::ops::Range<usize>,
 ) -> Option<std::ops::Range<usize>> {
+    relocate_range(original, displayed, range, false)
+}
+
+// A substring can occur twice in one string, and the fallback renderer can
+// reorder statements. Only use an identical, unique, complete literal from
+// the same method. Preserve the byte offset *inside* that literal.
+fn java_literal_hit(dex: &str, java: &str, hit: std::ops::Range<usize>) -> Option<usize> {
+    let line_start = dex.get(..hit.start)?.rfind('\n').map_or(0, |p| p + 1);
+    let line = dex[line_start..].lines().next()?;
+    let quote = line.find('"')?;
+    let mut parts = line[..quote].split_ascii_whitespace();
+    let first = parts.next()?;
+    let op = if first.ends_with(':') {
+        parts.next()?
+    } else {
+        first
+    };
+    if !matches!(op, "const-string" | "const-string/jumbo") {
+        return None;
+    }
+    let (end, _) = crate::search::protected_end(line.as_bytes(), quote)?;
+    let literal = line.get(quote..end)?;
+    let begin = line_start + quote;
+    if hit.is_empty()
+        || hit.start < begin
+        || hit.end > line_start + end
+        || !literal.ends_with('"')
+        || dex.match_indices(literal).take(2).count() != 1
+    {
+        return None;
+    }
+    let mut found = None;
+    let bytes = java.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some((next, comment)) = crate::search::protected_end(bytes, i) {
+            if !comment && bytes[i] == b'"' && java.get(i..next) == Some(literal) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(i + hit.start - begin);
+            }
+            i = next;
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
+fn relocate_range(
+    original: &str,
+    displayed: &str,
+    range: std::ops::Range<usize>,
+    prefer_java: bool,
+) -> Option<std::ops::Range<usize>> {
     use crate::alternate_source::{ORIGINAL_DEX_BEGIN, ORIGINAL_DEX_END};
     let byte_at = |text: &str, offset: usize| {
         text.char_indices()
@@ -295,6 +351,21 @@ pub fn relocate_copied_source_range(
     let end = byte_at(original, range.end)?;
     if begin > end {
         return None;
+    }
+    // Index the original headers once. Scanning the whole class for each
+    // retained method was especially expensive for large DEX fallbacks.
+    let mut methods = std::collections::HashMap::new();
+    if displayed.contains(ORIGINAL_DEX_BEGIN) {
+        for (byte, _) in original.match_indices(".method ") {
+            if byte != 0 && original.as_bytes()[byte - 1] != b'\n' {
+                continue;
+            }
+            let header = original[byte..].lines().next()?;
+            methods
+                .entry(header)
+                .and_modify(|at| *at = None)
+                .or_insert(Some(byte));
+        }
     }
     let mut edits = Vec::new();
     let mut cursor = 0;
@@ -348,9 +419,8 @@ pub fn relocate_copied_source_range(
         if replacement > 0 && displayed.as_bytes()[replacement - 1] != b'\n' {
             return None;
         }
-        let mut matches = original.match_indices(raw);
-        let source = matches.next()?.0;
-        if matches.next().is_some() {
+        let source = methods.get(raw.lines().next()?).copied().flatten()?;
+        if !original[source..].starts_with(raw) {
             return None;
         }
         edits.push((
@@ -358,13 +428,14 @@ pub fn relocate_copied_source_range(
             source + raw.len(),
             replacement,
             body + method_offset,
+            footer_end,
         ));
-        cursor = finish + ORIGINAL_DEX_END.len();
+        cursor = footer_end;
     }
     edits.sort_by_key(|edit| edit.0);
     let mut spans = Vec::new();
     let mut old_end = 0;
-    for (start, finish, replacement, body) in edits {
+    for (start, finish, replacement, body, footer_end) in edits {
         if start < old_end {
             return None;
         }
@@ -373,8 +444,8 @@ pub fn relocate_copied_source_range(
         if displayed.get(target..replacement)? != unchanged {
             return None;
         }
-        spans.push((old_end, start, target));
-        spans.push((start, finish, body));
+        spans.push((old_end, start, target, None));
+        spans.push((start, finish, body, Some(footer_end)));
         old_end = finish;
     }
     let suffix = original.get(old_end..)?;
@@ -382,16 +453,28 @@ pub fn relocate_copied_source_range(
     if displayed.get(target..)? != suffix {
         return None;
     }
-    spans.push((old_end, original.len(), target));
-    let (start, _, target) = spans
-        .into_iter()
-        .find(|(start, finish, _)| *start <= begin && end <= *finish)?;
-    let new_begin = target + begin - start;
-    let new_end = target + end - start;
+    spans.push((old_end, original.len(), target, None));
+    let index = spans
+        .iter()
+        .position(|&(start, finish, _, _)| start <= begin && end <= finish)?;
+    let (start, finish, target, footer) = spans[index];
+    let mut new_begin = target + (begin - start);
+    if prefer_java && let Some(java_start) = footer {
+        // The next unchanged span starts immediately after this replacement.
+        let java_end = spans.get(index + 1)?.2;
+        if let Some(java) = displayed.get(java_start..java_end)
+            && let Some(relative) =
+                java_literal_hit(&original[start..finish], java, begin - start..end - start)
+        {
+            new_begin = java_start + relative;
+        }
+    }
+    let new_end = new_begin.checked_add(end - begin)?;
     if displayed.get(new_begin..new_end)? != original.get(begin..end)? {
         return None;
     }
-    Some(displayed[..new_begin].chars().count()..displayed[..new_end].chars().count())
+    let scalar = displayed[..new_begin].chars().count();
+    Some(scalar..scalar + range.len())
 }
 
 impl NativeEngine {
@@ -982,7 +1065,7 @@ impl NativeEngine {
     }
 
     /// Open a native search result under the current browsing policy. Relocation
-    /// uses complete, byte-identical copied spans, never a Java line estimate.
+    /// prefers a unique matching Java literal, otherwise the preserved DEX span.
     pub fn browse_search_range(
         &mut self,
         class: &str,
@@ -993,7 +1076,7 @@ impl NativeEngine {
         let code = self.decompile_shared(class)?;
         let native = self.render_with_metadata(class)?;
         let mapped = if native.source_hash == native_hash && native.source == original {
-            relocate_copied_source_range(original, &code.source, range)
+            relocate_range(original, &code.source, range, true)
         } else {
             None
         };
@@ -2872,6 +2955,59 @@ mod browse_relocation_tests {
             crate::alternate_source::ORIGINAL_DEX_END
         )
     }
+    #[test]
+    fn search_maps_each_occurrence_in_a_unique_literal_in_its_own_method() {
+        let id = "sample.A.one()V";
+        let raw = format!(
+            ".method {id} // access=0x1\n  0000: const-string/jumbo v0, \"é😀 url=one url=two\"\n  0003: const-string v1, \"url=three\"\n.end method\n"
+        );
+        let later = "void other() { String s = \"é😀 url=one url=two\"; }\n";
+        let src = format!("// α\n{raw}{later}");
+        for warning in [
+            crate::alternate_source::RADGUARD_WARNING,
+            crate::alternate_source::UNVERIFIED_WARNING,
+        ] {
+            let java = "void one() { use(\"url=three\"); /* \"é😀 url=one url=two\" */ use(\"é😀 url=one url=two\"); }";
+            let shown = format!(
+                "// α\n{}{later}",
+                wrapper(id, &raw)
+                    .replace(crate::alternate_source::UNVERIFIED_WARNING, warning)
+                    .replace("void replaced() { String text = \"same\"; }", java)
+            );
+            for (at, _) in src.match_indices("url=").take(3) {
+                let start = src[..at].chars().count();
+                let range = relocate_range(&src, &shown, start..start + 4, true).unwrap();
+                let expected = &src[at..at + 7];
+                let text = shown.chars().skip(range.start).take(7).collect::<String>();
+                assert_eq!(text, expected);
+                assert!(range.start >= shown[..shown.find(java).unwrap()].chars().count());
+                assert!(range.end <= shown[..shown.find(later).unwrap()].chars().count());
+                let dex = relocate_copied_source_range(&src, &shown, start..start + 4).unwrap();
+                assert!(dex.end < range.start);
+            }
+        }
+    }
+
+    #[test]
+    fn absent_or_ambiguous_java_literals_retain_exact_dex_location() {
+        let raw = ".method sample.A.a()V // access=0x1\n    const-string \"same\"\n.end method\n";
+        let start = raw.find("same").unwrap();
+        for java in [
+            "/* \"same\" */",
+            "use(\"same\", \"same\");",
+            "use(\"same value\");",
+        ] {
+            let shown = wrapper("sample.A.a()V", raw).replace("String text = \"same\";", java);
+            let actual = relocate_range(raw, &shown, start..start + 4, true).unwrap();
+            assert_eq!(actual.start, shown.find("same").unwrap());
+        }
+        let repeated = raw.replace(".end method", "    const-string \"same\"\n.end method");
+        let shown = wrapper("sample.A.a()V", &repeated);
+        let hit = repeated.rfind("same").unwrap();
+        let actual = relocate_range(&repeated, &shown, hit..hit + 4, true).unwrap();
+        assert_eq!(actual.start, shown.match_indices("same").nth(1).unwrap().0);
+    }
+
     #[test]
     fn copied_spans_relocate_repeated_unicode_hits_in_multiple_methods_and_below_edits() {
         let prefix = "// α😀 same\nclass A {\n";

@@ -5,6 +5,7 @@ mod array_presentation;
 mod cast_cleanup;
 mod caught_checked_throw;
 mod checked_call_bridge;
+pub mod class_display;
 mod condition_cleanup;
 pub(crate) mod covariant_bridge;
 mod declaration_types;
@@ -150,6 +151,15 @@ fn access(flags: u32) -> Result<&'static str> {
 }
 
 fn render_initializer(name: &str, class: &DexClass, method: &DexMethod) -> Result<DecompiledCode> {
+    render_initializer_until(name, class, method, &|| false)
+}
+
+fn render_initializer_until(
+    name: &str,
+    class: &DexClass,
+    method: &DexMethod,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<DecompiledCode> {
     ensure!(
         method.declaring_type == class.descriptor
             && method.return_type.as_ref() == "V"
@@ -163,7 +173,7 @@ fn render_initializer(name: &str, class: &DexClass, method: &DexMethod) -> Resul
             && method.code.is_some(),
         "Invalid static initializer"
     );
-    let body = method::reconstruct(name, class, method)?;
+    let body = method::reconstruct_until(name, class, method, cancelled)?;
     let labelled_exit = initializer_exits::select(class, method).is_some();
     // The bounded CFG plan lowers each original return directly to a labelled
     // break. The legacy single-return path retains its terminal-only removal.
@@ -230,7 +240,7 @@ pub(super) fn inherited_override_exception(
 }
 
 pub fn render_method(name: &str, class: &DexClass, method: &DexMethod) -> Result<DecompiledCode> {
-    render_method_inner(name, class, method, true, true)
+    render_method_inner(name, class, method, true, true, &|| false)
 }
 
 /// Preserve fully qualified standalone source while using proven SDK member spelling.
@@ -246,7 +256,7 @@ pub(super) fn render_method_without_same_object_retry(
     class: &DexClass,
     method: &DexMethod,
 ) -> Result<DecompiledCode> {
-    render_method_inner(name, class, method, false, false)
+    render_method_inner(name, class, method, false, false, &|| false)
 }
 
 // Keep the original header-proof contract directly testable when the separate
@@ -257,7 +267,7 @@ pub(super) fn render_method_without_caught_source_retry(
     class: &DexClass,
     method: &DexMethod,
 ) -> Result<DecompiledCode> {
-    render_method_inner(name, class, method, true, false)
+    render_method_inner(name, class, method, true, false, &|| false)
 }
 
 fn render_method_inner(
@@ -266,12 +276,13 @@ fn render_method_inner(
     method: &DexMethod,
     allow_same_object_retry: bool,
     allow_caught_source_retry: bool,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<DecompiledCode> {
     if method.name.as_ref() == "<clinit>" {
         if let Ok(plan) = enums::Plan::analyze(class) {
             return plan.initializer(name, class);
         }
-        return render_initializer(name, class, method);
+        return render_initializer_until(name, class, method, cancelled);
     }
     let constructor = method.name.as_ref() == "<init>";
     let display_class = names::qualified(name, '.')?;
@@ -325,10 +336,10 @@ fn render_method_inner(
         Some(
             match interface_default_bridge::reconstruct(name, class, method)? {
                 Some(body) => body,
-                None => match method::reconstruct(name, class, method) {
+                None => match method::reconstruct_until(name, class, method, cancelled) {
                     Ok(body) => body,
                     Err(baseline_error) => {
-                        if !allow_same_object_retry {
+                        if cancelled() || !allow_same_object_retry {
                             return Err(baseline_error);
                         }
                         if let Some(failure) = baseline_error
@@ -344,6 +355,7 @@ fn render_method_inner(
                                             class,
                                             method,
                                             &proof.authorization,
+                                            cancelled,
                                         )
                                         .ok()
                                         .map(|body| (body, proof.root_header))
@@ -367,6 +379,7 @@ fn render_method_inner(
                                     class,
                                     method,
                                     failure.site.throw_pc,
+                                    cancelled,
                                 ) {
                                     Ok(body) => body,
                                     Err(source_error) => {
@@ -389,6 +402,7 @@ fn render_method_inner(
                                 class,
                                 method,
                                 failure.throw_pc,
+                                cancelled,
                             ) {
                                 Ok(body) => body,
                                 Err(_) => {
@@ -405,6 +419,7 @@ fn render_method_inner(
                                     class,
                                     method,
                                     failure.site.throw_pc,
+                                    cancelled,
                                 )
                             {
                                 body
@@ -419,6 +434,7 @@ fn render_method_inner(
                                     class,
                                     method,
                                     &proof.authorization,
+                                    cancelled,
                                 ) else {
                                     return Err(baseline_error);
                                 };
@@ -1406,13 +1422,22 @@ pub(crate) fn render_mixed_reported_with_nested(
     world: Option<&std::collections::BTreeMap<String, DexClass>>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(DecompiledCode, serde_json::Value)> {
+    // A brief foreground request can interrupt a background render. Latch
+    // cancellation so it cannot be mistaken for a DEX fallback and cached.
+    let stopped = std::cell::Cell::new(false);
+    let interrupted = || {
+        if !stopped.get() && cancelled() {
+            stopped.set(true);
+        }
+        stopped.get()
+    };
     let mut errors = std::collections::BTreeMap::new();
     let mut folded = std::collections::BTreeMap::new();
     let code = render_mixed_controlled_reported(
         name,
         class,
         |method| {
-            let result = render_method(name, class, method);
+            let result = render_method_inner(name, class, method, true, true, &interrupted);
             if let Err(error) = &result {
                 errors.insert(
                     crate::source_coverage::method_id(name, method),
@@ -1423,9 +1448,10 @@ pub(crate) fn render_mixed_reported_with_nested(
         },
         children,
         world,
-        cancelled,
+        &interrupted,
         Some(&mut folded),
     )?;
+    ensure!(!interrupted(), "decompilation cancelled");
     let coverage = crate::source_coverage::report(name, class, &code, &errors, &folded);
     Ok((code, coverage))
 }
@@ -2469,6 +2495,36 @@ mod single_pass_tests {
             assert_same(&counted(&class), &legacy("sample.Hello", &class));
         }
     }
+    #[test]
+    fn cancellation_inside_one_member_cannot_publish_a_dex_fallback() {
+        let mut class = fixture(None);
+        class.methods.truncate(1);
+        let code = class.methods[0].code.as_mut().unwrap();
+        // Repeated const/16 instructions in a single straight-line method.
+        code.instructions = [0x0013, 42].repeat(256);
+        code.instructions.push(0x000f);
+        let baseline = render_method("sample.Hello", &class, &class.methods[0]).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = method::reconstruct_until("sample.Hello", &class, &class.methods[0], &|| {
+            calls.set(calls.get() + 1);
+            calls.get() >= 3
+        });
+        assert!(
+            result
+                .err()
+                .is_some_and(|e| format!("{e:#}").contains("decompilation cancelled"))
+        );
+        // The cancellation signal can be momentary for background work.
+        let pulse = std::cell::Cell::new(0);
+        let aborted = render_mixed_reported_with_nested("sample.Hello", &class, &[], None, &|| {
+            pulse.set(pulse.get() + 1);
+            pulse.get() == 5
+        });
+        assert!(aborted.is_err());
+        let again = render_method("sample.Hello", &class, &class.methods[0]).unwrap();
+        assert_same(&baseline, &again);
+    }
+
     #[test]
     fn cancelled_class_stops_between_members_without_returning_partial_source() {
         for mut class in [fixture(None), fixture(Some(0)), fixture(Some(1))] {

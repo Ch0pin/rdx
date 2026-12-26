@@ -349,6 +349,7 @@ fn search_with(
                     }),
                     Arc::new(code.definitions),
                     None,
+                    Default::default(),
                 )),
             );
         }
@@ -581,6 +582,7 @@ mod tests {
                 }),
                 Arc::new(vec![]),
                 None,
+                Default::default(),
             )),
         );
         (
@@ -663,6 +665,7 @@ mod tests {
                 }),
                 Arc::new(vec![]),
                 None,
+                Default::default(),
             )),
         );
         let cancel = AtomicBool::new(false);
@@ -1139,10 +1142,19 @@ mod tests {
         for name in [
             "assets/oversized.txt",
             "assets/oversized.unknown",
+            "assets/text.spo",
             "assets/oversized.png",
             "assets/bundle.js.hbc",
         ] {
             zip.start_file(name, options).unwrap();
+            zip.write_all(large.as_bytes()).unwrap();
+        }
+        for (path, prefix) in [
+            ("assets/lib/libs.spo", &[0, 1, 0xc0, 0x50][..]),
+            ("assets/utf16.SPO", &[0xff, 0xfe, 65, 0][..]),
+        ] {
+            zip.start_file(path, options).unwrap();
+            zip.write_all(prefix).unwrap();
             zip.write_all(large.as_bytes()).unwrap();
         }
         zip.start_file("res/xml/oversized.xml", options).unwrap();
@@ -1153,7 +1165,12 @@ mod tests {
         let mut engine = NativeEngine::start().unwrap();
         let project = engine.open(file.path()).unwrap();
         let cancel = AtomicBool::new(false);
-        for prefix in ["assets/oversized.txt", "assets/oversized.unknown"] {
+        for prefix in [
+            "assets/oversized.txt",
+            "assets/oversized.unknown",
+            "assets/text.spo",
+            "assets/utf16.SPO",
+        ] {
             let page = search_hits(
                 &mut engine,
                 &project,
@@ -1172,7 +1189,11 @@ mod tests {
                 "{error}"
             );
         }
-        for prefix in ["assets/oversized.png", "assets/bundle.js.hbc"] {
+        for prefix in [
+            "assets/oversized.png",
+            "assets/bundle.js.hbc",
+            "assets/lib/libs.spo",
+        ] {
             let binary = search_hits(
                 &mut engine,
                 &project,

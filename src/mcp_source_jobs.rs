@@ -628,6 +628,7 @@ mod tests {
                         }),
                         Arc::new(vec![]),
                         None,
+                        Default::default(),
                     )),
                 );
             }

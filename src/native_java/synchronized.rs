@@ -554,7 +554,9 @@ pub(super) fn analyze(class: &DexClass, code: &DexCode, graph: &Graph) -> Result
         // release must run after their effects and preserve the original throw.
         // Admit only a bounded, acyclic suffix whose every path ends in throw,
         // while every normal release has a no-effect path to return.
-        let late_body: HashSet<_> = body
+        // The first failed proof becomes part of the source header and hash.
+        // Visit terminal instructions in DEX order for stable search offsets.
+        let late_body: std::collections::BTreeSet<_> = body
             .iter()
             .copied()
             .filter(|pc| *pc > last_release && !return_tails.contains(pc))

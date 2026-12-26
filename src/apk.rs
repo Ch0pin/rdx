@@ -156,18 +156,18 @@ impl Archive {
             .iter()
             .find(|e| e.index == index)
             .context("Unknown package entry index")?;
+        if expected.size > MAX_PREVIEW_BYTES {
+            let prefix = self.preview_prefix(expected)?;
+            return Ok(binary(
+                &prefix,
+                format!(
+                    "Entry is {} bytes; showing first {} bytes (8 MiB preview limit). Full-entry integrity was not checked.",
+                    expected.size,
+                    prefix.len()
+                ),
+            ));
+        }
         if let Some(source) = &self.prepared {
-            if expected.size > MAX_PREVIEW_BYTES {
-                let prefix = source.read_prefix(index, HEX_BYTES)?;
-                return Ok(binary(
-                    &prefix,
-                    format!(
-                        "Entry is {} bytes; showing first {} bytes (8 MiB preview limit). Full-entry integrity was not checked.",
-                        expected.size,
-                        prefix.len()
-                    ),
-                ));
-            }
             let bytes = source.read_member(index, MAX_PREVIEW_BYTES)?;
             ensure!(
                 bytes.len() as u64 == expected.size,
@@ -175,6 +175,28 @@ impl Archive {
             );
             return preview_bytes(&expected.path, &bytes);
         }
+        let bytes = self.read_zip_bytes(expected, MAX_PREVIEW_BYTES + 1)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_PREVIEW_BYTES,
+            "APK entry exceeds decompression preview limit"
+        );
+        ensure!(
+            bytes.len() as u64 == expected.size,
+            "Corrupt APK entry: decompressed size mismatch"
+        );
+        preview_bytes(&expected.path, &bytes)
+    }
+
+    /// Bound binary detection to the same prefix used by the hex preview.
+    pub(crate) fn preview_prefix(&self, entry: &Entry) -> Result<Vec<u8>> {
+        if let Some(source) = &self.prepared {
+            return source.read_prefix(entry.index, HEX_BYTES);
+        }
+        self.read_zip_bytes(entry, HEX_BYTES as u64)
+    }
+
+    fn read_zip_bytes(&self, expected: &Entry, limit: u64) -> Result<Vec<u8>> {
+        let index = expected.index;
         let file = File::open(&self.path).context("Cannot reopen APK")?;
         let metadata = file.metadata()?;
         ensure!(
@@ -190,37 +212,13 @@ impl Archive {
                 && entry.crc32() == self.checksums[index],
             "APK entry changed; reopen the archive"
         );
-        if expected.size > MAX_PREVIEW_BYTES {
-            let mut prefix = Vec::new();
-            entry
-                .by_ref()
-                .take(HEX_BYTES as u64)
-                .read_to_end(&mut prefix)
-                .context("Cannot decompress APK entry")?;
-            return Ok(binary(
-                &prefix,
-                format!(
-                    "Entry is {} bytes; showing first {} bytes (8 MiB preview limit). Full-entry integrity was not checked.",
-                    expected.size,
-                    prefix.len()
-                ),
-            ));
-        }
         let mut bytes = Vec::new();
         entry
             .by_ref()
-            .take(MAX_PREVIEW_BYTES + 1)
+            .take(limit)
             .read_to_end(&mut bytes)
             .context("Corrupt or unsupported APK entry")?;
-        ensure!(
-            bytes.len() as u64 <= MAX_PREVIEW_BYTES,
-            "APK entry exceeds decompression preview limit"
-        );
-        ensure!(
-            bytes.len() as u64 == expected.size,
-            "Corrupt APK entry: decompressed size mismatch"
-        );
-        preview_bytes(&expected.path, &bytes)
+        Ok(bytes)
     }
 }
 

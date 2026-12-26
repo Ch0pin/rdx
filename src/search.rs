@@ -71,9 +71,27 @@ impl Default for SearchQuery {
         }
     }
 }
+/// Only type tokens and constructors represent the class itself. In particular,
+/// a field or method owned by the class must not turn into a class-name hit.
+pub(crate) fn linked_class(link: &CodeLink) -> Option<&str> {
+    let label = link.label.as_str();
+    let name = label
+        .split_once(".<init>(")
+        .map_or(label, |(owner, _)| owner);
+    (!name.is_empty() && !name.contains([':', '(', '/', ';', '['])).then_some(name)
+}
+
+pub(crate) fn class_alias_query(text: &str) -> bool {
+    // Ordinary simple names are already searchable verbatim. A qualified name
+    // can be shortened by imports, and invalid identifiers are encoded in Java.
+    text.contains('.') || text.starts_with("_rdx_") || !crate::native_java::identifier(text)
+}
+
 pub struct CompiledQuery {
     query: SearchQuery,
     matcher: Regex,
+    class_aliases: bool,
+    display_names: bool,
 }
 impl CompiledQuery {
     pub fn new(mut query: SearchQuery) -> Result<Self, String> {
@@ -104,12 +122,30 @@ impl CompiledQuery {
             .dfa_size_limit(2 * 1024 * 1024)
             .build()
             .map_err(|e| format!("Invalid search expression: {e}"))?;
-        Ok(Self { query, matcher })
+        let class_aliases = query.code && !query.regex && class_alias_query(&query.text);
+        Ok(Self {
+            query,
+            matcher,
+            class_aliases,
+            display_names: false,
+        })
+    }
+
+    /// GUI matching and previews use DEX names. Machine-readable snippets
+    /// stay exact slices of the exported Java source.
+    pub fn with_display_names(mut self) -> Self {
+        self.display_names = true;
+        self
     }
 
     pub(crate) fn find_text<'a>(&self, text: &'a str) -> Option<regex::Match<'a>> {
         self.matcher.find(text)
     }
+    fn needs_link_aliases(&self) -> bool {
+        (self.class_aliases && (!self.display_names || self.query.text.contains('.')))
+            || crate::resource_search::query_id(&self.query.text).is_some()
+    }
+
     fn accepts_class(&self, name: &str) -> bool {
         if self
             .query
@@ -260,6 +296,81 @@ impl SearchHit {
         }
     }
 }
+/// Shared by Code search and Find Usages. Keep the hit itself in engine
+/// coordinates, converting only the visible preview and its byte highlight.
+#[derive(Default)]
+pub struct ResultPreviews {
+    projected: Option<(String, crate::native_java::class_display::ClassNames)>,
+    byte: usize,
+    scalar: usize,
+    row: usize,
+}
+impl ResultPreviews {
+    pub fn new(doc: &SearchDocument, display_names: bool) -> Self {
+        Self::with_plan(doc, display_names, None)
+    }
+
+    fn with_plan(doc: &SearchDocument, display_names: bool, plan: Option<&[u8]>) -> Self {
+        use crate::native_java::class_display::ClassNames;
+        let projected = if display_names && matches!(doc.target, SearchTarget::Class(_)) {
+            plan.and_then(|data| ClassNames::replay(&doc.source, data))
+                .or_else(|| ClassNames::project(&doc.source, &doc.links))
+        } else {
+            None
+        };
+        Self {
+            projected,
+            ..Self::default()
+        }
+    }
+
+    /// Calls follow the source order, including repeated hits on a line.
+    pub fn at(
+        &mut self,
+        source: &str,
+        row_start: usize,
+        byte: usize,
+        range: std::ops::Range<usize>,
+    ) -> (String, std::ops::Range<usize>) {
+        let (source, row_start, byte, len) = if let Some((text, names)) = &self.projected {
+            let shown = names.display_range(range);
+            if shown.start < self.scalar {
+                self.byte = 0;
+                self.scalar = 0;
+                self.row = 0;
+            }
+            let delta = text[self.byte..]
+                .char_indices()
+                .nth(shown.start - self.scalar)
+                .map_or(text.len() - self.byte, |(i, _)| i);
+            if let Some(i) = text[self.byte..self.byte + delta].rfind('\n') {
+                self.row = self.byte + i + 1;
+            }
+            self.byte += delta;
+            self.scalar = shown.start;
+            (text.as_str(), self.row, self.byte, shown.len())
+        } else {
+            (source, row_start, byte, range.len())
+        };
+        let before: Vec<char> = source[row_start..byte].chars().rev().take(61).collect();
+        let mut preview = String::new();
+        if before.len() > 60 {
+            preview.push('…');
+        }
+        preview.extend(before.iter().take(60).rev());
+        let mut preview = preview.trim_start().to_owned();
+        let match_start = preview.len();
+        let tail: String = source[byte..]
+            .chars()
+            .take_while(|c| *c != '\n')
+            .take(180)
+            .collect();
+        let match_end = match_start + tail.char_indices().nth(len).map_or(tail.len(), |(i, _)| i);
+        preview.push_str(&tail);
+        (preview, match_start..match_end)
+    }
+}
+
 pub enum SearchUpdate {
     Batch(Vec<SearchHit>),
     Progress {
@@ -300,9 +411,22 @@ pub struct SearchResume {
     pub pending_rank: Option<std::ops::Range<usize>>,
     /// Matches of the first remaining document that were already reported.
     pub skip: usize,
+    /// Scalar position of the next hit inside that document. Zero keeps
+    /// count-based continuations usable when two matches share a start.
+    pub source_from: usize,
     /// Archive entry position where the resource pass continues, when
     /// resources are in scope.
     pub resources_from: Option<usize>,
+}
+
+// The matcher retains one extra hit. Seek only across a strict boundary;
+// coincident starts still require the number already reported.
+fn next_hit_start(hits: &[SearchHit], room: usize) -> usize {
+    if room > 0 && hits[room].start > hits[room - 1].start {
+        hits[room].start
+    } else {
+        0
+    }
 }
 
 /// Scan parameters beyond the query.
@@ -341,7 +465,7 @@ pub(crate) fn source_page(
         &mut |_, _| {},
         resolve_workers(0).min(4),
         limit,
-        0,
+        None,
         None,
         Some(streaming::PageControl {
             source_from,
@@ -368,8 +492,14 @@ pub(crate) fn source_resource(
     let value = if let Some(value) = index.load(&key) {
         value
     } else {
-        let value = resource_document(engine, scan, entry)?
-            .map(|(document, definitions, note)| (Arc::new(document), Arc::new(definitions), note));
+        let value = resource_document(engine, scan, entry)?.map(|(document, definitions, note)| {
+            (
+                Arc::new(document),
+                Arc::new(definitions),
+                note,
+                DisplayPlan::new(),
+            )
+        });
         if cancel.load(Ordering::Relaxed) {
             return Err("Search cancelled".into());
         }
@@ -378,13 +508,14 @@ pub(crate) fn source_resource(
     };
     match value {
         None => Ok((Vec::new(), true, None)),
-        Some((document, definitions, note)) => {
+        Some((document, definitions, note, plan)) => {
             if source_from > document.source.chars().count() {
                 return Err("Invalid source_offset".into());
             }
             Ok((
                 matches_after_until(
                     document,
+                    plan.get().map(AsRef::as_ref),
                     &definitions,
                     query,
                     remaining,
@@ -398,10 +529,10 @@ pub(crate) fn source_resource(
     }
 }
 
-// The end of a Java comment or literal starting at this byte.
-fn protected_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
-    let tail = &bytes[start..];
-    let delimiter = match tail[0] {
+/// Exclusive byte end and whether the Java token is a comment (otherwise a literal).
+pub fn protected_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let tail = bytes.get(start..)?;
+    let delimiter = match *tail.first()? {
         b'/' if tail.starts_with(b"//") => {
             return Some((
                 start + tail.iter().position(|&b| b == b'\n').unwrap_or(tail.len()),
@@ -565,6 +696,7 @@ pub fn enclosing_node(nodes: &[(usize, String)], start: usize, rest: &str, class
     index.map_or_else(|| class.to_owned(), |index| nodes[index].1.clone())
 }
 
+#[cfg(test)]
 fn matches(
     document: Arc<SearchDocument>,
     definitions: &[CodeDefinition],
@@ -574,6 +706,7 @@ fn matches(
     matches_after(document, definitions, query, remaining, 0)
 }
 
+#[cfg(test)]
 fn matches_after(
     document: Arc<SearchDocument>,
     definitions: &[CodeDefinition],
@@ -583,6 +716,7 @@ fn matches_after(
 ) -> Vec<SearchHit> {
     matches_after_until(
         document,
+        None,
         definitions,
         query,
         remaining,
@@ -593,6 +727,7 @@ fn matches_after(
 
 fn matches_after_until(
     document: Arc<SearchDocument>,
+    plan: Option<&[u8]>,
     definitions: &[CodeDefinition],
     query: &CompiledQuery,
     remaining: usize,
@@ -603,7 +738,22 @@ fn matches_after_until(
         return Vec::new();
     }
     let source = &document.source;
+    // Search the exact spelling used by the editor. Only the match boundaries
+    // are converted back, so jumps, limits and cursors keep engine coordinates.
+    let mut previews = ResultPreviews::with_plan(&document, query.display_names, plan);
+    let (visible, names) = previews
+        .projected
+        .as_ref()
+        .map_or((source.as_str(), None), |(text, names)| {
+            (text.as_str(), Some(names))
+        });
+    // When the simple name is already in visible text the literal matcher
+    // finds it. Only a qualified query needs to inspect shortened type links.
+    let class_links = query.class_aliases
+        && (!query.display_names || query.query.text.contains('.'))
+        && !document.links.is_empty();
     let char_count = if definitions.is_empty()
+        && !class_links
         && crate::resource_search::query_id(&query.query.text).is_none()
     {
         0
@@ -628,7 +778,9 @@ fn matches_after_until(
             return Vec::new();
         }
         let selected = match d.kind.as_str() {
-            "class" => query.query.classes,
+            "class" => {
+                query.query.classes || (query.class_aliases && query.exact_class_match(&d.name))
+            }
             "method" => query.query.methods,
             "field" => query.query.fields,
             _ => false,
@@ -639,7 +791,12 @@ fn matches_after_until(
             && d.end <= char_count
             && query.matcher.is_match(&d.name)
         {
-            found.insert((d.start, d.end), d.kind.clone());
+            let kind = if d.kind == "class" && !query.query.classes {
+                "code"
+            } else {
+                &d.kind
+            };
+            found.insert((d.start, d.end), kind.to_owned());
             if found.len() > remaining {
                 found.pop_last();
             }
@@ -650,33 +807,50 @@ fn matches_after_until(
     let mut lazy_metadata = None;
     if query.query.code && !query.query.regex && !is_resource {
         let mut alias_metadata = None;
-        for (index, range) in crate::resource_search::aliases(&document.links, &query.query.text)
-            .filter(|range| {
-                range.start >= source_from && range.start < range.end && range.end <= char_count
-            })
-            .enumerate()
-        {
+        let resource_id = crate::resource_search::query_id(&query.query.text);
+        for (index, link) in document.links.iter().enumerate() {
+            if !class_links && resource_id.is_none() {
+                break;
+            }
             if index % 256 == 0 && cancelled() {
                 return Vec::new();
+            }
+            let range = link.start..link.end;
+            if range.start < source_from || range.is_empty() || range.end > char_count {
+                continue;
+            }
+            let is_resource_alias =
+                resource_id.is_some() && crate::resource_search::link_id(link) == resource_id;
+            if !(is_resource_alias
+                || (class_links
+                    && linked_class(link).is_some_and(|name| query.exact_class_match(name))
+                    && !names.is_some_and(|map| map.hidden_header_label(link.start))))
+            {
+                continue;
             }
             if filter_metadata {
                 let spans = alias_metadata.get_or_insert_with(|| {
                     let metadata = lazy_metadata
-                        .get_or_insert_with(|| compiler_metadata::ranges(source, cancelled));
-                    compiler_metadata::char_ranges(source, metadata)
+                        .get_or_insert_with(|| compiler_metadata::ranges(visible, cancelled));
+                    compiler_metadata::char_ranges(visible, metadata)
                 });
-                let next = spans.partition_point(|span| span.end <= range.start);
-                if spans.get(next).is_some_and(|span| span.start < range.end) {
+                let shown =
+                    names.map_or_else(|| range.clone(), |map| map.display_range(range.clone()));
+                let next = spans.partition_point(|span| span.end <= shown.start);
+                if spans.get(next).is_some_and(|span| span.start < shown.end) {
                     continue;
                 }
             }
-            found.insert((range.start, range.end), "code".into());
+            found
+                .entry((range.start, range.end))
+                .or_insert_with(|| "code".into());
             if found.len() > remaining {
                 found.pop_last();
             }
         }
     }
     if is_resource || query.query.code || query.query.comments {
+        let source = visible;
         // Definition and alias ranges in order. Regex matches arrive ascending
         // and never overlap each other, so one cursor over the earlier ranges
         // finds every overlap in linear time.
@@ -686,9 +860,21 @@ fn matches_after_until(
         let all_text = is_resource || (query.query.code && query.query.comments);
         let mut span_index = 0;
         let mut metadata_index = 0;
-        let (mut byte_cursor, mut char_cursor) = (0, 0);
+        // The GUI knows the start of the next unreported hit. Seek there
+        // without slicing the haystack: regex anchors and word boundaries
+        // still see the complete text. MCP accepts arbitrary source offsets,
+        // which retain their original full-document filtering semantics.
+        let mut char_cursor = if query.display_names && source_from > 0 {
+            names.map_or(source_from, |map| map.display(source_from))
+        } else {
+            0
+        };
+        let mut byte_cursor = source
+            .char_indices()
+            .nth(char_cursor)
+            .map_or(source.len(), |(i, _)| i);
         let mut matches = query.matcher.find_iter(source);
-        let mut restart_at = None;
+        let mut restart_at = (char_cursor != 0).then_some(byte_cursor);
         for index in 0usize.. {
             if index % 256 == 0 && cancelled() {
                 return Vec::new();
@@ -714,7 +900,7 @@ fn matches_after_until(
             }
             if filter_metadata {
                 let spans = lazy_metadata
-                    .get_or_insert_with(|| compiler_metadata::ranges(source, cancelled));
+                    .get_or_insert_with(|| compiler_metadata::ranges(visible, cancelled));
                 while metadata_index < spans.len() && spans[metadata_index].end <= m.start() {
                     metadata_index += 1;
                 }
@@ -750,10 +936,12 @@ fn matches_after_until(
                 continue;
             }
             char_cursor += source[byte_cursor..m.start()].chars().count();
-            let start = char_cursor;
-            let end = start + m.as_str().chars().count();
+            let shown_start = char_cursor;
+            char_cursor += m.as_str().chars().count();
             byte_cursor = m.end();
-            char_cursor = end;
+            let (start, end) = names.map_or((shown_start, char_cursor), |map| {
+                (map.original(shown_start), map.original(char_cursor))
+            });
             if start < source_from {
                 continue;
             }
@@ -814,25 +1002,7 @@ fn matches_after_until(
             byte_cursor = byte;
             char_cursor = start;
             let node = enclosing_node(&nodes, start, &source[byte..], &document.name);
-            let before: Vec<char> = source[row_start..byte].chars().rev().take(61).collect();
-            let mut preview = String::new();
-            if before.len() > 60 {
-                preview.push('…');
-            }
-            preview.extend(before.iter().take(60).rev());
-            let mut preview = preview.trim_start().to_owned();
-            let match_start = preview.len();
-            let tail: String = source[byte..]
-                .chars()
-                .take_while(|c| *c != '\n')
-                .take(180)
-                .collect();
-            let match_end = match_start
-                + tail
-                    .char_indices()
-                    .nth(end - start)
-                    .map_or(tail.len(), |(i, _)| i);
-            preview.push_str(&tail);
+            let (preview, preview_match) = previews.at(source, row_start, byte, start..end);
             SearchHit {
                 origin: origin.clone(),
                 start,
@@ -841,16 +1011,20 @@ fn matches_after_until(
                 kind,
                 node,
                 preview,
-                preview_match: match_start..match_end,
+                preview_match,
             }
         })
         .collect()
 }
 
+// Render workers fill this slot during filter construction, before the
+// result enters the bounded queue or memory cache. Snapshots can lack it.
+type DisplayPlan = std::sync::OnceLock<Arc<[u8]>>;
 pub(crate) type CachedValue = Option<(
     Arc<SearchDocument>,
     Arc<Vec<CodeDefinition>>,
     Option<String>,
+    DisplayPlan,
 )>;
 
 /// Query-independent snapshots, invalidated whenever the caller's project generation changes.
@@ -925,8 +1099,16 @@ impl SearchCache {
     }
     /// Memory tier first, then the disk index; counts a disk hit when a record loads.
     fn lookup(&mut self, key: &SearchTarget) -> Option<CachedValue> {
+        self.lookup_for(key, false)
+    }
+
+    fn lookup_for(&mut self, key: &SearchTarget, matching: bool) -> Option<CachedValue> {
         self.get(key).or_else(|| {
-            let value = self.disk.load(key);
+            let value = if matching {
+                self.disk.load_for_matching(key)
+            } else {
+                self.disk.load(key)
+            };
             if value.is_some() {
                 self.disk_hits += 1;
             }
@@ -1000,7 +1182,7 @@ impl SearchCache {
                         source_hash: Some(code.source_hash),
                         metadata_complete: false,
                     });
-                    let value = Some((document, Arc::new(Vec::new()), None));
+                    let value = Some((document, Arc::new(Vec::new()), None, DisplayPlan::new()));
                     // Preserve completed work even if a query is cancelled before
                     // every prefetched document is scanned.
                     self.insert(key, value.clone());
@@ -1022,8 +1204,9 @@ fn cached_cost(key: &SearchTarget, value: &CachedValue) -> usize {
     128 + match &key {
         SearchTarget::Class(name) => name.len(),
         _ => 0,
-    } + value.as_ref().map_or(0, |(doc, defs, note)| {
-        doc.source.len()
+    } + value.as_ref().map_or(0, |(doc, defs, note, plan)| {
+        plan.get().map_or(0, |p| p.len())
+            + doc.source.len()
             + doc.name.len()
             + doc.syntax.len()
             + doc.source_hash.as_ref().map_or(0, String::len)
@@ -1048,9 +1231,10 @@ fn queued_cost(key: &SearchTarget, value: &CachedValue) -> usize {
             SearchTarget::Class(name) => name.capacity(),
             _ => 0,
         })
-        .saturating_add(value.as_ref().map_or(0, |(doc, defs, note)| {
+        .saturating_add(value.as_ref().map_or(0, |(doc, defs, note, plan)| {
             doc.source
                 .capacity()
+                .saturating_add(plan.get().map_or(0, |p| p.len()))
                 .saturating_add(doc.name.capacity())
                 .saturating_add(doc.syntax.capacity())
                 .saturating_add(doc.source_hash.as_ref().map_or(0, String::capacity))
@@ -1206,6 +1390,25 @@ fn resource_document(
     if is_binary_path(&entry.path) {
         return Ok(None);
     }
+    // Oversized .spo assets may be binary libraries. Skip only a confirmed
+    // binary prefix, keeping UTF-16 and uncertain/text files in coverage.
+    if entry.size > crate::apk::MAX_PREVIEW_BYTES
+        && entry
+            .path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("spo"))
+    {
+        let bytes = scan
+            .archive
+            .preview_prefix(entry)
+            .map_err(|e| format!("{}: {e}", entry.path))?;
+        if !bytes.starts_with(&[0xff, 0xfe])
+            && !bytes.starts_with(&[0xfe, 0xff])
+            && bytes.contains(&0)
+        {
+            return Ok(None);
+        }
+    }
     scan.preview(engine, entry)
         .and_then(|preview| match preview {
             Preview::Text { text, syntax, note } => Ok(Some((
@@ -1242,7 +1445,7 @@ pub fn hit_source(
     if let Some(document) = &origin.retained {
         return Ok(document.clone());
     }
-    if let Some(Some((document, _, _))) = cache.lookup(&origin.target) {
+    if let Some(Some((document, _, _, _))) = cache.lookup(&origin.target) {
         return Ok(document);
     }
     let loaded = match &origin.target {
@@ -1275,11 +1478,17 @@ pub fn hit_source(
             resource_document(engine, &mut ResourceScan::new(archive), entry)
         }
     }?;
-    let value = loaded
-        .map(|(document, definitions, note)| (Arc::new(document), Arc::new(definitions), note));
+    let value = loaded.map(|(document, definitions, note)| {
+        (
+            Arc::new(document),
+            Arc::new(definitions),
+            note,
+            DisplayPlan::new(),
+        )
+    });
     cache.insert(origin.target.clone(), value.clone());
     match value {
-        Some((document, _, _)) => Ok(document),
+        Some((document, _, _, _)) => Ok(document),
         None => Err(format!("{}: source is not text", origin.name)),
     }
 }
@@ -1324,6 +1533,13 @@ pub fn run_search_interactive(
     mut interactive: impl FnMut(&mut NativeEngine, &mut SearchCache),
     options: &ScanOptions,
 ) -> SearchSummary {
+    // A superseded search should not sort the project or pause the indexer.
+    if cancel.load(Ordering::Relaxed) {
+        return SearchSummary {
+            cancelled: true,
+            ..Default::default()
+        };
+    }
     let _interactive = engine.search_index().begin_interactive();
     cache.reset(project_id, classes.len());
     cache.attach(engine, true);
@@ -1343,6 +1559,7 @@ pub fn run_search_interactive(
         None => Vec::new(),
     };
     let mut skip = resume.map_or(0, |resume| resume.skip);
+    let mut source_from = resume.map_or(0, |resume| resume.source_from);
     let resources_from = match resume {
         Some(resume) => resume.resources_from,
         None => q.resources.then_some(0),
@@ -1357,9 +1574,10 @@ pub fn run_search_interactive(
             ..Default::default()
         };
     }
-    // Stream pure code queries in priority order. Mixed symbol queries
-    // use the separate definition path below and need its order up front.
-    let stream = !cache.legacy && !q.classes && !q.methods && !q.fields;
+    // Comments require source for every candidate. Use the same bounded
+    // render pool even when class, method or field definitions are requested.
+    // Pure definition searches still use the cheap name prefilter below.
+    let stream = !cache.legacy && (q.comments || !(q.classes || q.methods || q.fields));
     if resume.is_none() && !cache.legacy && q.code && !stream {
         candidates::prioritize(
             engine,
@@ -1404,6 +1622,7 @@ pub fn run_search_interactive(
         );
         if !selected.is_empty() {
             skip = 0;
+            source_from = 0;
         }
         if result.cancelled || result.limited || resource_count == 0 {
             result.total += resource_count;
@@ -1420,6 +1639,7 @@ pub fn run_search_interactive(
                 pending_rank: None,
                 classes: Vec::new(),
                 skip: 0,
+                source_from: 0,
                 resources_from,
             });
             return result;
@@ -1479,7 +1699,7 @@ pub fn run_search_interactive(
     let mut stopped = None;
     for index in 0..selected.len() + entries.len() {
         if summary.hits >= limit {
-            stopped = Some((index, 0));
+            stopped = Some((index, 0, 0));
             break;
         }
         interactive(engine, cache);
@@ -1606,14 +1826,17 @@ pub fn run_search_interactive(
                     entry,
                 )
             };
-            let loaded = loaded
-                .map(|entry| entry.map(|(doc, defs, note)| (Arc::new(doc), Arc::new(defs), note)));
+            let loaded = loaded.map(|entry| {
+                entry.map(|(doc, defs, note)| {
+                    (Arc::new(doc), Arc::new(defs), note, DisplayPlan::new())
+                })
+            });
             if let Ok(value) = &loaded {
                 cache.insert(key.clone(), value.clone());
             }
             loaded
         };
-        if let Ok(Some((document, _, _))) = &result
+        if let Ok(Some((document, _, _, _))) = &result
             && !document.metadata_complete
             && definitions_requested
         {
@@ -1633,6 +1856,7 @@ pub fn run_search_interactive(
                         }),
                         Arc::new(code.definitions),
                         None,
+                        DisplayPlan::new(),
                     ))
                 })
                 .map_err(|e| format!("{name}: {e}"));
@@ -1644,24 +1868,30 @@ pub fn run_search_interactive(
             }
         }
         // Only the first document of a continuation has reported matches already.
-        let first_skip = std::mem::take(&mut skip);
+        let prior = std::mem::take(&mut skip);
+        let from = std::mem::take(&mut source_from);
+        let first_skip = if from == 0 { prior } else { 0 };
         let mut partial = None;
         match result {
-            Ok(Some((document, definitions, note))) => {
+            Ok(Some((document, definitions, note, plan))) => {
                 let note = note.map(|note| format!("{}: {note}", document.name));
                 let room = limit - summary.hits;
                 // One match past the room tells a cut document from a complete one.
-                let mut batch = matches(
+                let mut batch = matches_after_until(
                     document,
+                    plan.get().map(AsRef::as_ref),
                     &definitions,
                     query,
                     room.saturating_add(first_skip).saturating_add(1),
+                    from,
+                    &|| cancel.load(Ordering::Relaxed),
                 );
                 let reported = first_skip.min(batch.len());
                 batch.drain(..reported);
                 if batch.len() > room {
+                    let next = next_hit_start(&batch, room);
                     batch.truncate(room);
-                    partial = Some(reported + room);
+                    partial = Some((prior.saturating_add(room), next));
                 } else if let Some(note) = note {
                     summary.skipped += 1;
                     record_error(&mut summary, note);
@@ -1681,9 +1911,9 @@ pub fn run_search_interactive(
                 record_error(&mut summary, error);
             }
         }
-        if let Some(reported) = partial {
+        if let Some((reported, next)) = partial {
             // The cut document reports its remaining matches when the scan continues.
-            stopped = Some((index, reported));
+            stopped = Some((index, reported, next));
             break;
         }
         summary.scanned += 1;
@@ -1699,7 +1929,7 @@ pub fn run_search_interactive(
             last_progress = std::time::Instant::now();
         }
     }
-    if let Some((index, reported)) = stopped {
+    if let Some((index, reported, source_from)) = stopped {
         summary.limited = true;
         summary.resume = Some(if index < selected.len() {
             SearchResume {
@@ -1709,6 +1939,7 @@ pub fn run_search_interactive(
                     .map(|name| (*name).clone())
                     .collect(),
                 skip: reported,
+                source_from,
                 resources_from,
             }
         } else {
@@ -1716,6 +1947,7 @@ pub fn run_search_interactive(
                 pending_rank: None,
                 classes: Vec::new(),
                 skip: reported,
+                source_from,
                 resources_from: resources_from.map(|from| from + index - selected.len()),
             }
         });
@@ -1944,6 +2176,215 @@ class Target {
             assert_eq!(hits[0].line, 2);
             assert_eq!(&hits[0].preview[hits[0].preview_match.clone()], expected);
         }
+    }
+
+    #[test]
+    fn gui_matches_visible_names_and_preserves_real_prefixes_and_offsets() {
+        let mut doc = document(
+            "import X._rdx_30303031;\n// é\nclass _rdx_30303031 {\n  _rdx_30303031() {}\n  String s = \"_rdx_\";\n  Object _rdx_30557562;\n  // _rdx_\n}",
+        );
+        let d = Arc::get_mut(&mut doc).unwrap();
+        for ((byte, _), label) in d.source.match_indices("_rdx_30303031").zip([
+            "X._rdx_30303031",
+            "X.0001",
+            "X.0001.<init>()V",
+        ]) {
+            let at = d.source[..byte].chars().count();
+            d.links.push(CodeLink {
+                start: if label.starts_with("X._") { at - 2 } else { at },
+                end: at + 13,
+                label: label.into(),
+            });
+        }
+        let query = |text: &str, regex| {
+            CompiledQuery::new(SearchQuery {
+                text: text.into(),
+                regex,
+                case_sensitive: true,
+                exclude_compiler_metadata: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .with_display_names()
+        };
+        let hits = matches(doc.clone(), &[], &query("_rdx_", false), 20);
+        assert_eq!(hits.iter().map(|h| h.line).collect::<Vec<_>>(), [5, 6]);
+        for hit in &hits {
+            assert_eq!(&hit.preview[hit.preview_match.clone()], "_rdx_");
+            assert_eq!(
+                doc.source
+                    .chars()
+                    .skip(hit.start)
+                    .take(hit.end - hit.start)
+                    .collect::<String>(),
+                "_rdx_"
+            );
+        }
+        let resumed = matches_after(doc.clone(), &[], &query("_rdx_", true), 1, hits[0].end);
+        assert_eq!(resumed[0].start, hits[1].start);
+        for text in ["_rdx_30303031", "X._rdx_30303031", "30303031"] {
+            assert!(
+                matches(doc.clone(), &[], &query(text, false), 20).is_empty(),
+                "{text}"
+            );
+        }
+        for (text, regex, expected) in [
+            ("class 0001 {", false, "class 0001 {"),
+            (r"class 0+1", true, "class 0001"),
+            ("001", false, "001"),
+        ] {
+            let matches = matches(doc.clone(), &[], &query(text, regex), 20);
+            let hit = matches.iter().find(|h| h.line == 3).unwrap();
+            assert_eq!(&hit.preview[hit.preview_match.clone()], expected);
+            assert!(
+                doc.source
+                    .chars()
+                    .skip(hit.start)
+                    .take(hit.end - hit.start)
+                    .collect::<String>()
+                    .contains("30303031")
+            );
+        }
+        let raw = CompiledQuery::new(SearchQuery {
+            text: "_rdx_30303031".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(matches(doc, &[], &raw, 20).len(), 3);
+    }
+
+    #[test]
+    fn member_only_links_use_the_same_owner_in_search_and_opened_source() {
+        let mut doc = document("é obj01TG = X._rdx_30315447.A00;");
+        let d = Arc::get_mut(&mut doc).unwrap();
+        let start = d.source[..d.source.find("A00").unwrap()].chars().count();
+        d.links.push(CodeLink {
+            start,
+            end: start + 3,
+            label: "X.01TG.A00:LX/01TG;".into(),
+        });
+        let (shown, names) =
+            crate::native_java::class_display::ClassNames::project(&d.source, &d.links).unwrap();
+        for (text, regex) in [
+            ("X.01TG", false),
+            ("X.01TG.A00", false),
+            (r"X\.01TG\.A00", true),
+            ("A00", false),
+            ("_rdx_", false),
+        ] {
+            let query = CompiledQuery::new(SearchQuery {
+                text: text.into(),
+                regex,
+                case_sensitive: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .with_display_names();
+            let hits = matches(doc.clone(), &[], &query, 3);
+            if text == "_rdx_" {
+                assert!(hits.is_empty());
+                continue;
+            }
+            assert_eq!(hits.len(), 1);
+            let hit = &hits[0];
+            assert_eq!(hit.preview, shown);
+            let visible = names.display_range(hit.start..hit.end);
+            assert_eq!(
+                &hit.preview[hit.preview_match.clone()],
+                shown
+                    .chars()
+                    .skip(visible.start)
+                    .take(visible.len())
+                    .collect::<String>()
+            );
+        }
+    }
+
+    #[test]
+    fn original_class_name_matches_linked_java_tokens_with_displayed_offsets() {
+        let display = "_rdx_30527453";
+        let mut doc = document(
+            "é class _rdx_30527453 {\n  _rdx_30527453() {}\n  _rdx_30527453 v;\n  _rdx_30527453 other;\n  _rdx_30525453 variant;\n  void f() {}\n}",
+        );
+        let d = Arc::get_mut(&mut doc).unwrap();
+        let labels = ["X.0RtS", "X.0RtS.<init>()V", "X.0RtS", "Y.0RtS", "X.0RTS"];
+        for ((pos, _), label) in d.source.match_indices("_rdx_").zip(labels) {
+            let start = d.source[..pos].chars().count();
+            d.links.push(CodeLink {
+                start,
+                end: start + display.len(),
+                label: label.into(),
+            });
+        }
+        let start = d.source[..d.source.find("f()").unwrap()].chars().count();
+        d.links.push(CodeLink {
+            start,
+            end: start + 1,
+            label: "X.0RtS.f()V".into(),
+        });
+        let defs = [CodeDefinition {
+            start: d.links[0].start,
+            end: d.links[0].end,
+            kind: "class".into(),
+            name: "X.0RtS".into(),
+        }];
+        let query = |text: &str, sensitive, classes, regex| {
+            CompiledQuery::new(SearchQuery {
+                text: text.into(),
+                case_sensitive: sensitive,
+                classes,
+                regex,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let q = query("X.0RtS", true, false, false);
+        let hits = matches(doc.clone(), &defs, &q, 20);
+        let gui = matches(
+            doc.clone(),
+            &defs,
+            &query("X.0RtS", true, false, false).with_display_names(),
+            20,
+        );
+        assert_eq!(gui.len(), hits.len());
+        for (ui, raw) in gui.iter().zip(&hits) {
+            assert_eq!(&ui.preview[ui.preview_match.clone()], "0RtS");
+            assert_eq!((ui.start, ui.end, ui.line), (raw.start, raw.end, raw.line));
+        }
+        assert_eq!(hits.iter().map(|h| h.line).collect::<Vec<_>>(), [1, 2, 3]);
+        for hit in &hits {
+            assert_eq!(&hit.preview[hit.preview_match.clone()], display);
+            assert_eq!(hit.kind, "code");
+        }
+        assert_eq!(
+            matches_after(doc.clone(), &[], &q, 1, hits[1].end)[0].start,
+            hits[2].start
+        );
+        for (text, sensitive, regex, expected) in [
+            ("X.0RtS", false, false, 4),
+            ("0RtS", true, false, 4),
+            ("X.0RTS", true, false, 1),
+            ("X.0rtS", true, false, 0),
+            (display, true, false, 4),
+            ("X.0RtS", true, true, 0),
+        ] {
+            assert_eq!(
+                matches(
+                    doc.clone(),
+                    &defs,
+                    &query(text, sensitive, false, regex),
+                    20
+                )
+                .len(),
+                expected,
+                "{text}"
+            );
+        }
+        let mixed = matches(doc.clone(), &defs, &query("X.0RtS", true, true, false), 20);
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(mixed[0].kind, "class");
+        Arc::get_mut(&mut doc).unwrap().links.clear();
+        assert_eq!(matches(doc, &defs, &q, 20).len(), 1);
     }
 
     #[test]
@@ -2399,7 +2840,10 @@ class Target {
         cache.reset(1, 0);
         let key = SearchTarget::Class("example.Target".into());
         let doc = document("class Target {}");
-        cache.insert(key.clone(), Some((doc.clone(), Arc::new(Vec::new()), None)));
+        cache.insert(
+            key.clone(),
+            Some((doc.clone(), Arc::new(Vec::new()), None, DisplayPlan::new())),
+        );
         let query = CompiledQuery::new(SearchQuery {
             text: "absent".into(),
             ..Default::default()
@@ -2417,7 +2861,10 @@ class Target {
         assert!(cache.get(&key).is_none());
         assert_eq!(cache.bytes, 0);
         cache.budget = 1;
-        cache.insert(key.clone(), Some((doc, Arc::new(Vec::new()), None)));
+        cache.insert(
+            key.clone(),
+            Some((doc, Arc::new(Vec::new()), None, DisplayPlan::new())),
+        );
         assert!(cache.get(&key).is_none());
         assert_eq!(cache.bytes, 0);
         cache.budget = 128;
@@ -2871,7 +3318,7 @@ class Target {
         .unwrap();
         let document = document(&"api ".repeat(100_000));
         let checks = std::cell::Cell::new(0);
-        let hits = matches_after_until(document, &[], &query, 500, 0, &|| {
+        let hits = matches_after_until(document, None, &[], &query, 500, 0, &|| {
             checks.set(checks.get() + 1);
             checks.get() >= 3
         });

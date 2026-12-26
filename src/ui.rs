@@ -2445,7 +2445,7 @@ impl App {
     ) {
         self.search_query = query.clone();
         let query = match CompiledQuery::new(query) {
-            Ok(query) => query,
+            Ok(query) => query.with_display_names(),
             Err(error) => {
                 self.search.error(error);
                 return;
@@ -3900,7 +3900,7 @@ impl App {
                                 tab.note = if mapped.is_none() {
                                     Some("Source updated automatically. The native search range could not be mapped exactly; opened at class start.".into())
                                 } else if original_dex {
-                                    Some("Match is in original DEX; expand to inspect.".into())
+                                    Some("Showing the exact match in original DEX.".into())
                                 } else {
                                     None
                                 };
@@ -8543,7 +8543,8 @@ mod settings_tests {
     #[ignore = "requires RDX_ANDROGUARD_TEST_APK and the release helper"]
     fn real_g_search_open_upgrades_retained_reused_and_queued_native_views() {
         fn check_details(shown: &CodeDocument) {
-            let collapsed = shown.display_text();
+            let closed = CodeDocument::new(shown.text().to_owned(), "java");
+            let collapsed = closed.display_text();
             assert!(!collapsed.contains("// method_id="));
             assert!(!collapsed.contains("// Androguard diagnostic:"));
             assert!(!collapsed.contains("original DEX: dex://"));
@@ -8665,10 +8666,7 @@ mod settings_tests {
             let Content::Text(shown) = &tab.content else {
                 panic!("text source")
             };
-            let position = shown
-                .original_search_match()
-                .expect("exact native search match retained")
-                .start;
+            let position = shown.navigation_position();
             assert_eq!(
                 source
                     .chars()
@@ -8678,21 +8676,21 @@ mod settings_tests {
                 NEEDLE,
                 "{route}: exact hit relocation"
             );
-            assert!(
-                shown.original_search_is_collapsed(),
-                "{route}: initial search open keeps DEX collapsed"
-            );
+            assert!(!shown.original_search_is_collapsed());
             assert!(!shown.display_text().contains("RDX_ORIGINAL_DEX_"));
             assert!(!shown.clipboard_source().contains("RDX_ORIGINAL_DEX_"));
-            check_details(shown);
+            if shown.original_search_match().is_some() {
+                check_details(shown);
+            }
             assert_eq!(
                 app.source_policies.get(CLASS),
                 Some(&rdx::alternate_source::FallbackEngine::Androguard)
             );
-            assert!(
+            assert_eq!(
                 tab.note
                     .as_deref()
-                    .is_some_and(|note| note.contains("original DEX"))
+                    .is_some_and(|note| note.contains("original DEX")),
+                shown.original_search_match().is_some()
             );
         }
         // Same loaded APK, the latest user-reported class initializer.
@@ -8750,7 +8748,7 @@ mod settings_tests {
         let Content::Text(shown) = &tab.content else {
             panic!("adjust text source")
         };
-        assert!(shown.original_search_is_collapsed());
+        assert!(!shown.original_search_is_collapsed());
         let hit = shown.original_search_match().unwrap();
         assert_eq!(
             shown
@@ -8772,7 +8770,7 @@ mod settings_tests {
         assert!(
             tab.note
                 .as_deref()
-                .is_some_and(|note| note == "Match is in original DEX; expand to inspect.")
+                .is_some_and(|note| note == "Showing the exact match in original DEX.")
         );
     }
 

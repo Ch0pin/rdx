@@ -1,5 +1,6 @@
 //! Private, bounded, disposable project-session source index.
 use crate::engine::{CodeDefinition, CodeLink, DecompiledCode, SharedCode};
+use crate::native_java::class_display::{ClassNames, Patches};
 use crate::search::{CachedValue, SearchDocument, SearchTarget};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -34,11 +35,17 @@ const DOC_LIMIT: usize = 32 * 1024 * 1024;
 // Source stays raw UTF-8 instead of being escaped and decoded as JSON.
 const RECORD_MAGIC: &[u8; 4] = b"RDX1";
 const RECORD_HEADER: usize = 12;
+// RDX2 stores display patches and packed navigation links before the JSON.
+// Older records and records that exceed the combined budget use RDX1.
+const DISPLAY_MAGIC: &[u8; 4] = b"RDX2";
 const COMPRESSED_MAGIC: &[u8; 4] = b"RDXZ";
 const COMPRESSED_HEADER: usize = 8;
 const SNAPSHOT_META_MAGIC: &[u8; 4] = b"RDXM";
 const SNAPSHOT_FORMAT_VERSION_JSON: u32 = 1;
 const SNAPSHOT_FORMAT_VERSION_BIN: u32 = 2;
+const PREVIOUS_DISPLAY_NAMES: u8 = 1 << 6;
+const CURRENT_DISPLAY_NAMES: u8 = 1 << 7;
+const LEGACY_BOOLEAN_NAME: &str = "boolean _rdx_";
 pub const SNAPSHOT_PACK_FILE: &str = "source_index.rdx";
 pub const SNAPSHOT_META_FILE: &str = "source_index.meta";
 
@@ -314,6 +321,10 @@ impl SharedIndex {
     pub(crate) fn load(&self, key: &SearchTarget) -> Option<CachedValue> {
         self.0.disk.lock().unwrap().load(key)
     }
+    /// Only for transient matching. Navigation always reloads the full entry.
+    pub(crate) fn load_for_matching(&self, key: &SearchTarget) -> Option<CachedValue> {
+        self.0.disk.lock().unwrap().load_inner(key, true)
+    }
     pub(crate) fn insert(&self, key: SearchTarget, value: &CachedValue) {
         // Prepare filters/compression outside the index lock.
         if let Some(prepared) = PreparedEntry::prepare(value) {
@@ -377,7 +388,7 @@ impl SharedIndex {
     pub fn load_class_code(&self, class: &str) -> Option<DecompiledCode> {
         let key = SearchTarget::Class(class.to_owned());
         let cached = self.load(&key)??;
-        let (doc, defs, note) = cached;
+        let (doc, defs, note, _) = cached;
         if !doc.metadata_complete || note.is_some() {
             return None;
         }
@@ -496,6 +507,9 @@ const FILTER_MAX_BYTES: usize = 128 * 1024;
 struct Filter {
     bits: Vec<u64>,
     ascii_fold_exception: bool,
+    // Older saved projects indexed only displayed text and definitions.
+    #[serde(default)]
+    display_names: bool,
 }
 fn ascii_fold_exception(text: &str) -> bool {
     if text.is_ascii() {
@@ -511,6 +525,30 @@ fn ascii_fold_exception(text: &str) -> bool {
     })
 }
 impl Filter {
+    fn document(
+        source: &str,
+        definitions: &[CodeDefinition],
+        links: &[CodeLink],
+    ) -> (Self, Option<Arc<[u8]>>) {
+        let numeric_aliases: Vec<_> = links
+            .iter()
+            .filter_map(crate::resource_search::link_id)
+            .flat_map(|id| [id.to_string(), format!("0x{id:08x}"), format!("0x{id:x}")])
+            .collect();
+        // Include trigrams crossing shortened identifiers, e.g. "class 0001".
+        // Raw Java remains searchable by source tools sharing this filter.
+        let mut patches = Patches::default();
+        let projected = ClassNames::project_recording(source, links, Some(&mut patches));
+        let filter = Self::new(
+            std::iter::once(source)
+                .chain(projected.iter().map(|(shown, _)| shown.as_str()))
+                .chain(definitions.iter().map(|d| d.name.as_str()))
+                .chain(links.iter().filter_map(crate::search::linked_class))
+                .chain(numeric_aliases.iter().map(String::as_str)),
+        );
+        (filter, patches.finish().map(Arc::from))
+    }
+
     fn new(texts: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
         let mut unique = HashSet::new();
         let mut exception = false;
@@ -523,6 +561,7 @@ impl Filter {
                     return Self {
                         bits: Vec::new(),
                         ascii_fold_exception: exception,
+                        display_names: true,
                     };
                 }
             }
@@ -531,6 +570,7 @@ impl Filter {
         let mut value = Self {
             bits: vec![0; bit_count.div_ceil(64)],
             ascii_fold_exception: exception,
+            display_names: true,
         };
         let bit_count = value.bits.len() * 64;
         for packed in unique {
@@ -738,15 +778,25 @@ fn decode_binary_snapshot_meta(data: &[u8]) -> Result<SnapshotMeta> {
         for &chunk in raw_bits.as_chunks::<8>().0 {
             bits.push(u64::from_le_bytes(chunk));
         }
+        let mut filter = Filter {
+            bits,
+            ascii_fold_exception,
+            display_names: flags & CURRENT_DISPLAY_NAMES != 0,
+        };
+        // Previous snapshots differ only for boolean locals named after an
+        // encoded method. Preserve unaffected filters without loading sources.
+        if !filter.display_names
+            && flags & PREVIOUS_DISPLAY_NAMES != 0
+            && !filter.may_match(LEGACY_BOOLEAN_NAME, true, false)
+        {
+            filter.display_names = true;
+        }
         entries.push(SnapshotEntry {
             key,
             offset,
             bytes,
             digest,
-            filter: Filter {
-                bits,
-                ascii_fold_exception,
-            },
+            filter,
             complete,
             partial,
         });
@@ -759,8 +809,10 @@ fn decode_binary_snapshot_meta(data: &[u8]) -> Result<SnapshotMeta> {
         entries,
     })
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Stored {
+    #[serde(skip)]
+    display: Option<Arc<[u8]>>,
     name: String,
     syntax: String,
     source_hash: Option<String>,
@@ -769,17 +821,57 @@ struct Stored {
     definitions: Vec<(usize, usize, String, String)>,
     note: Option<String>,
 }
-fn encode_record(stored: &Stored, source: &str) -> Option<Vec<u8>> {
+// Each packed link stores its original character start, end and UTF-8
+// byte length. Tag declaration labels so ordinary matching can skip the
+// remaining strings without allocating or parsing every navigation link.
+const DECLARATION: u32 = 1 << 31;
+fn encode_record(mut stored: Stored, source: &str) -> Option<Vec<u8>> {
     if source.len() > DOC_LIMIT {
         return None;
     }
     let mut bytes = vec![0; RECORD_HEADER];
-    serde_json::to_writer(&mut bytes, stored).ok()?;
-    let metadata_len = bytes.len() - RECORD_HEADER;
+    let mut magic = RECORD_MAGIC;
+    if stored.display.is_some() || !stored.links.is_empty() {
+        let plan = stored.display.as_deref().unwrap_or_default();
+        let links = std::mem::take(&mut stored.links);
+        let starts: HashSet<_> = stored.definitions.iter().map(|d| d.0).collect();
+        bytes.extend_from_slice(&(plan.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(links.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(plan);
+        let mut complete = true;
+        for (start, end, label) in &links {
+            if bytes.len() + 12 + label.len() > DOC_LIMIT {
+                complete = false;
+                break;
+            }
+            let len = label.len() as u32
+                | if starts.contains(start) {
+                    DECLARATION
+                } else {
+                    0
+                };
+            bytes.extend_from_slice(&u32::try_from(*start).ok()?.to_le_bytes());
+            bytes.extend_from_slice(&u32::try_from(*end).ok()?.to_le_bytes());
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.extend_from_slice(label.as_bytes());
+        }
+        serde_json::to_writer(&mut bytes, &stored).ok()?;
+        if complete && bytes.len().checked_add(source.len())? <= DOC_LIMIT {
+            magic = DISPLAY_MAGIC;
+        } else {
+            // The optional display stream must never displace a usable record.
+            stored.links = links;
+            bytes.truncate(RECORD_HEADER);
+        }
+    }
+    if magic == RECORD_MAGIC {
+        serde_json::to_writer(&mut bytes, &stored).ok()?;
+    }
     if bytes.len().checked_add(source.len())? > DOC_LIMIT {
         return None;
     }
-    bytes[..4].copy_from_slice(RECORD_MAGIC);
+    let metadata_len = bytes.len() - RECORD_HEADER;
+    bytes[..4].copy_from_slice(magic);
     bytes[4..8].copy_from_slice(&u32::try_from(metadata_len).ok()?.to_le_bytes());
     bytes[8..12].copy_from_slice(&u32::try_from(source.len()).ok()?.to_le_bytes());
     bytes.extend_from_slice(source.as_bytes());
@@ -787,7 +879,7 @@ fn encode_record(stored: &Stored, source: &str) -> Option<Vec<u8>> {
 }
 // Keep the raw record as the compatibility format and compress only when the
 // complete container shrinks. Level 1 bounds first-scan CPU overhead.
-fn encode_storage_record(stored: &Stored, source: &str) -> Option<Vec<u8>> {
+fn encode_storage_record(stored: Stored, source: &str) -> Option<Vec<u8>> {
     let raw = encode_record(stored, source)?;
     if raw.len() < 1024 {
         return Some(raw);
@@ -808,7 +900,11 @@ fn encode_storage_record(stored: &Stored, source: &str) -> Option<Vec<u8>> {
     compressed.extend_from_slice(&body);
     Some(compressed)
 }
-fn decode_record(mut bytes: Vec<u8>) -> Option<(Stored, String)> {
+#[cfg(test)]
+fn decode_record(bytes: Vec<u8>) -> Option<(Stored, String)> {
+    decode_for_use(bytes, false)
+}
+fn decode_for_use(mut bytes: Vec<u8>, matching: bool) -> Option<(Stored, String)> {
     if bytes.len() > DOC_LIMIT {
         return None;
     }
@@ -831,7 +927,11 @@ fn decode_record(mut bytes: Vec<u8>) -> Option<(Stored, String)> {
         }
         bytes = raw;
     }
-    if bytes.len() < RECORD_HEADER || bytes.len() > DOC_LIMIT || &bytes[..4] != RECORD_MAGIC {
+    if bytes.len() < RECORD_HEADER || bytes.len() > DOC_LIMIT {
+        return None;
+    }
+    let has_display = &bytes[..4] == DISPLAY_MAGIC;
+    if !has_display && &bytes[..4] != RECORD_MAGIC {
         return None;
     }
     let metadata_len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
@@ -840,7 +940,44 @@ fn decode_record(mut bytes: Vec<u8>) -> Option<(Stored, String)> {
     if source_start.checked_add(source_len)? != bytes.len() {
         return None;
     }
-    let stored = serde_json::from_slice(bytes.get(RECORD_HEADER..source_start)?).ok()?;
+    let metadata = bytes.get(RECORD_HEADER..source_start)?;
+    let stored: Stored = if has_display {
+        let (header, rest) = metadata.split_at_checked(8)?;
+        let size = u32::from_le_bytes(header[..4].try_into().ok()?) as usize;
+        let count = u32::from_le_bytes(header[4..].try_into().ok()?) as usize;
+        let (plan, mut data) = rest.split_at_checked(size)?;
+        if count > data.len() / 12 {
+            return None;
+        }
+        let mut links = Vec::new();
+        // When an old/oversized entry has no patches it may need all links
+        // to reconstruct display names. Never cache the transient subset.
+        let skip = matching
+            && (!plan.is_empty()
+                || !std::str::from_utf8(&bytes[source_start..])
+                    .ok()?
+                    .contains("_rdx_"));
+        for _ in 0..count {
+            let (span, next) = data.split_at_checked(12)?;
+            let len = u32::from_le_bytes(span[8..].try_into().ok()?);
+            let (label, next) = next.split_at_checked((len & !DECLARATION) as usize)?;
+            data = next;
+            if skip && len & DECLARATION == 0 {
+                continue;
+            }
+            let start = u32::from_le_bytes(span[..4].try_into().ok()?) as usize;
+            let end = u32::from_le_bytes(span[4..8].try_into().ok()?) as usize;
+            links.push((start, end, std::str::from_utf8(label).ok()?.to_owned()));
+        }
+        let mut stored: Stored = serde_json::from_slice(data).ok()?;
+        stored.links = links;
+        if !plan.is_empty() {
+            stored.display = Some(Arc::from(plan));
+        }
+        stored
+    } else {
+        serde_json::from_slice(metadata).ok()?
+    };
     // Reuse the record allocation for the returned source rather than allocating
     // another full source buffer during JSON deserialization.
     bytes.drain(..source_start);
@@ -872,20 +1009,12 @@ impl PreparedEntry {
         if cancelled() {
             return None;
         }
-        let numeric_aliases: Vec<_> = links
-            .iter()
-            .filter_map(crate::resource_search::link_id)
-            .flat_map(|id| [id.to_string(), format!("0x{id:08x}"), format!("0x{id:x}")])
-            .collect();
-        let filter = Filter::new(
-            std::iter::once(source)
-                .chain(definitions.iter().map(|d| d.name.as_str()))
-                .chain(numeric_aliases.iter().map(String::as_str)),
-        );
+        let (filter, display) = Filter::document(source, definitions, links);
         if cancelled() {
             return None;
         }
         let stored = Stored {
+            display,
             name: name.to_owned(),
             syntax: "java".into(),
             source_hash: Some(source_hash.to_owned()),
@@ -903,7 +1032,7 @@ impl PreparedEntry {
         if cancelled() {
             return None;
         }
-        let bytes = encode_storage_record(&stored, source);
+        let bytes = encode_storage_record(stored, source);
         if cancelled() {
             return None;
         }
@@ -924,25 +1053,19 @@ impl PreparedEntry {
         value: &CachedValue,
         cancelled: impl Fn() -> bool,
     ) -> Option<Self> {
-        let (doc, defs, note) = value.as_ref()?;
+        let (doc, defs, note, cache) = value.as_ref()?;
         if cancelled() {
             return None;
         }
-        let numeric_aliases: Vec<_> = doc
-            .links
-            .iter()
-            .filter_map(crate::resource_search::link_id)
-            .flat_map(|id| [id.to_string(), format!("0x{id:08x}"), format!("0x{id:x}")])
-            .collect();
-        let filter = Filter::new(
-            std::iter::once(doc.source.as_str())
-                .chain(defs.iter().map(|d| d.name.as_str()))
-                .chain(numeric_aliases.iter().map(String::as_str)),
-        );
+        let (filter, display) = Filter::document(&doc.source, defs, &doc.links);
+        if let Some(plan) = &display {
+            let _ = cache.set(plan.clone());
+        }
         if cancelled() {
             return None;
         }
         let stored = Stored {
+            display,
             name: doc.name.clone(),
             syntax: doc.syntax.clone(),
             source_hash: doc.source_hash.clone(),
@@ -961,7 +1084,7 @@ impl PreparedEntry {
         if cancelled() {
             return None;
         }
-        let bytes = encode_storage_record(&stored, &doc.source);
+        let bytes = encode_storage_record(stored, &doc.source);
         if cancelled() {
             return None;
         }
@@ -1275,7 +1398,12 @@ impl DiskIndex {
                 out.write_all(&entry.digest.to_le_bytes())?;
                 let flags = u8::from(entry.complete)
                     | (u8::from(entry.partial) << 1)
-                    | (u8::from(entry.filter.ascii_fold_exception) << 2);
+                    | (u8::from(entry.filter.ascii_fold_exception) << 2)
+                    | if entry.filter.display_names {
+                        CURRENT_DISPLAY_NAMES
+                    } else {
+                        0
+                    };
                 out.write_all(&[flags])?;
                 out.write_all(&u32::try_from(entry.filter.bits.len())?.to_le_bytes())?;
                 for &word in &entry.filter.bits {
@@ -1511,6 +1639,10 @@ impl DiskIndex {
         self.entries.get(key).is_some_and(|entry| {
             !entry.partial
                 && (!definitions || entry.complete)
+                && (entry.filter.display_names
+                    || !matches!(key, SearchTarget::Class(_))
+                    || (!crate::search::class_alias_query(text)
+                        && !entry.filter.may_match("_rdx_", true, false)))
                 && !entry.filter.may_match(text, sensitive, regex)
                 && (regex
                     || crate::resource_search::query_id(text)
@@ -1626,6 +1758,9 @@ impl DiskIndex {
         }
     }
     pub fn load(&mut self, key: &SearchTarget) -> Option<CachedValue> {
+        self.load_inner(key, false)
+    }
+    fn load_inner(&mut self, key: &SearchTarget, matching: bool) -> Option<CachedValue> {
         // A valid filter-only entry survives a source miss. Corrupt payloads
         // below invalidate the whole entry and force fresh source evidence.
         if !self.contains(key) {
@@ -1645,7 +1780,15 @@ impl DiskIndex {
             if digest(&bytes) != entry.digest {
                 return None;
             }
-            let (stored, source) = decode_record(bytes)?;
+            let (stored, source) = decode_for_use(bytes, matching)?;
+            // An old display patch and its offsets refer to the old Java.
+            // Re-render this entry on demand, leaving other classes intact.
+            if !entry.filter.display_names
+                && matches!(key, SearchTarget::Class(_))
+                && source.contains(LEGACY_BOOLEAN_NAME)
+            {
+                return None;
+            }
             Some(Some((
                 Arc::new(SearchDocument {
                     target: key.clone(),
@@ -1673,6 +1816,7 @@ impl DiskIndex {
                         .collect(),
                 ),
                 stored.note,
+                stored.display.map(OnceLock::from).unwrap_or_default(),
             )))
         })();
         if result.is_none() {
@@ -1723,13 +1867,215 @@ mod tests {
             }),
             Arc::new(vec![]),
             None,
+            Default::default(),
         ))
     }
+    #[test]
+    fn old_boolean_local_cache_is_refreshed_without_losing_other_classes() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = SearchTarget::Class("Example".into());
+        let ordinary = SearchTarget::Class("Other".into());
+        let mut disk = DiskIndex::default();
+        let mut old = value(&stale);
+        Arc::get_mut(&mut old.as_mut().unwrap().0).unwrap().source =
+            "boolean _rdx_612d62 = T._rdx_612d62();".into();
+        disk.insert(stale.clone(), &old);
+        disk.insert(ordinary.clone(), &value(&ordinary));
+        disk.save_snapshot(dir.path()).unwrap();
+        let path = dir.path().join(SNAPSHOT_META_FILE);
+        let mut meta = fs::read(&path).unwrap();
+        // Recreate the flags emitted by the build that cached encoded locals.
+        for key in ["Example", "Other"] {
+            let at = meta
+                .windows(key.len())
+                .position(|s| s == key.as_bytes())
+                .unwrap()
+                + key.len()
+                + 8
+                + 4
+                + 8;
+            assert_ne!(meta[at] & CURRENT_DISPLAY_NAMES, 0);
+            meta[at] = (meta[at] & !CURRENT_DISPLAY_NAMES) | PREVIOUS_DISPLAY_NAMES;
+        }
+        fs::write(path, meta).unwrap();
+        let mut restored = DiskIndex::default();
+        restored.load_snapshot(dir.path()).unwrap();
+        assert!(!restored.rejects(&stale, "flag", true, false, false));
+        assert!(restored.load(&stale).is_none());
+        assert!(!restored.contains(&stale));
+        assert!(restored.load(&ordinary).is_some());
+        assert!(restored.entries[&ordinary].filter.display_names);
+        assert!(disk.load(&stale).is_some());
+    }
+
+    #[test]
+    fn original_class_links_survive_warm_filters_and_legacy_snapshots() {
+        let key = SearchTarget::Class("Example".into());
+        let mut value = value(&key);
+        let (doc, _, _, _) = value.as_mut().unwrap();
+        let doc = Arc::get_mut(doc).unwrap();
+        doc.source = "_rdx_30527453 v;".into();
+        doc.metadata_complete = true;
+        doc.links.push(CodeLink {
+            start: 0,
+            end: 13,
+            label: "X.0RtS".into(),
+        });
+        let background = PreparedEntry::prepare_complete_class(
+            "Example",
+            &doc.source,
+            "hash",
+            &doc.links,
+            &[],
+            || false,
+        )
+        .unwrap();
+        for entry in [background, PreparedEntry::prepare(&value).unwrap()] {
+            let mut disk = DiskIndex::default();
+            disk.insert_prepared(key.clone(), entry);
+            assert!(!disk.rejects(&key, "X.0RtS", true, false, false));
+            assert!(!disk.rejects(&key, "x.0rts", false, false, false));
+            assert!(disk.rejects(&key, "Other.NotHere", true, false, false));
+            assert!(!disk.rejects(&key, "0RtS v", true, false, false));
+            assert!(!disk.rejects(&key, "_rdx_30527453", true, false, false));
+            let filter = &mut disk.entries.get_mut(&key).unwrap().filter;
+            *filter = Filter::new(["_rdx_30527453 v;"]);
+            filter.display_names = false;
+            assert!(!disk.rejects(&key, "X.0RtS", true, false, false));
+            // Older snapshots can only rule out displayed matches if the
+            // original could not contain an encoded name.
+            assert!(!disk.rejects(&key, "RtS", true, false, false));
+            assert!(!disk.rejects(&key, "0RtS v", true, false, false));
+        }
+    }
+
+    #[test]
+    fn matching_only_reads_do_not_drop_navigation_or_change_node_labels() {
+        let index = SharedIndex::for_project(1);
+        let source = "class _rdx_30303031 { void run() { T.go(); } }";
+        let method = source.find("run").unwrap();
+        let link = |text: &str, label: &str| {
+            let start = source.find(text).unwrap();
+            CodeLink {
+                start,
+                end: start + text.len(),
+                label: label.into(),
+            }
+        };
+        let code = SharedCode::from(DecompiledCode {
+            source: source.into(),
+            source_hash: "raw".into(),
+            links: vec![
+                link("_rdx_30303031", "X.0001"),
+                link("run", "X.0001.run()V"),
+                link("go", "T.go()V"),
+            ],
+            definitions: vec![CodeDefinition {
+                start: method,
+                end: method + 3,
+                kind: "method".into(),
+                name: "run".into(),
+            }],
+        });
+        index.cache_class_code("X.0001", &code);
+        let key = SearchTarget::Class("X.0001".into());
+        let (light, defs, _, plan) = index.load_for_matching(&key).unwrap().unwrap();
+        assert_eq!(light.links.len(), 1);
+        let (text, map) = ClassNames::replay(&light.source, plan.get().unwrap()).unwrap();
+        assert_eq!(text, "class 0001 { void run() { T.go(); } }");
+        assert_eq!(
+            map.original(text.find("go").unwrap()),
+            source.find("go").unwrap()
+        );
+        let (full, _, _, _) = index.load(&key).unwrap().unwrap();
+        assert_eq!(full.links.len(), 3);
+        assert_eq!(
+            crate::search::member_nodes(&light, &defs),
+            crate::search::member_nodes(&full, &defs)
+        );
+        let nav = index.load_class_code("X.0001").unwrap();
+        assert_eq!(nav.links[2].label, "T.go()V");
+        assert_eq!(nav.source, source);
+        assert_eq!(nav.source_hash, "raw");
+    }
+
+    #[test]
+    fn packed_link_lengths_are_bounded_and_legacy_links_still_load() {
+        let stored = Stored {
+            display: None,
+            name: "C".into(),
+            syntax: "java".into(),
+            source_hash: None,
+            metadata_complete: true,
+            links: vec![(0, 1, "C".into())],
+            definitions: vec![],
+            note: None,
+        };
+        let packed = encode_record(stored.clone(), "C").unwrap();
+        for offset in [RECORD_HEADER, RECORD_HEADER + 4, RECORD_HEADER + 16] {
+            let mut bad = packed.clone();
+            bad[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(decode_for_use(bad, true).is_none());
+        }
+        let json = serde_json::to_vec(&stored).unwrap();
+        let mut legacy = RECORD_MAGIC.to_vec();
+        legacy.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        legacy.extend_from_slice(&1u32.to_le_bytes());
+        legacy.extend(json);
+        legacy.push(b'C');
+        let (old, source) = decode_for_use(legacy, true).unwrap();
+        assert_eq!(old.links, stored.links);
+        assert!(old.display.is_none());
+        assert_eq!(source, "C");
+    }
+
+    #[test]
+    fn display_patches_survive_both_indexers_and_saved_projects() {
+        let key = SearchTarget::Class("Example".into());
+        let mut value = value(&key);
+        let doc = Arc::get_mut(&mut value.as_mut().unwrap().0).unwrap();
+        doc.source = format!("class _rdx_30303031 {{}}\n{}", "// café\n".repeat(500));
+        doc.source_hash = Some("raw-hash".into());
+        doc.metadata_complete = true;
+        doc.links.push(CodeLink {
+            start: 6,
+            end: 19,
+            label: "X.0001".into(),
+        });
+        let background = PreparedEntry::prepare_complete_class(
+            "Example",
+            &doc.source,
+            "raw-hash",
+            &doc.links,
+            &[],
+            || false,
+        )
+        .unwrap();
+        let foreground = PreparedEntry::prepare(&value).unwrap();
+        let memory = value.as_ref().unwrap().3.get().expect("prepared in memory");
+        for entry in [foreground, background] {
+            let dir = tempfile::tempdir().unwrap();
+            let index = SharedIndex::for_project(1);
+            index.insert_prepared(key.clone(), entry);
+            index.save_snapshot(dir.path()).unwrap();
+            let restored = SharedIndex::for_project(1);
+            restored.load_snapshot(dir.path()).unwrap();
+            let (doc, _, _, cache) = restored.load(&key).unwrap().unwrap();
+            let data = cache.get().expect("loaded from disk");
+            assert_eq!(memory, data);
+            let (shown, map) = ClassNames::replay(&doc.source, data).unwrap();
+            assert!(shown.starts_with("class 0001 {}"));
+            assert_eq!(map.original(10), 19);
+            assert!(doc.source.starts_with("class _rdx_30303031"));
+            assert_eq!(doc.source_hash.as_deref(), Some("raw-hash"));
+        }
+    }
+
     #[test]
     fn prepared_insert_matches_direct_insert_and_preserves_metadata() {
         let key = SearchTarget::Class("Prepared".into());
         let mut value = value(&key);
-        let (doc, definitions, note) = value.as_mut().unwrap();
+        let (doc, definitions, note, _) = value.as_mut().unwrap();
         let doc = Arc::get_mut(doc).unwrap();
         doc.source = "R.anim.fade\n".repeat(512);
         doc.metadata_complete = true;
@@ -2042,6 +2388,7 @@ mod tests {
             }),
             Arc::new(vec![]),
             None,
+            Default::default(),
         ));
         disk.insert(key.clone(), &value);
         let entry = &disk.entries[&key];
@@ -2075,6 +2422,7 @@ mod tests {
             }),
             Arc::new(vec![]),
             None,
+            Default::default(),
         ));
         disk.insert(key.clone(), &value);
         let directory = disk.directory.clone().unwrap();
@@ -2117,11 +2465,12 @@ mod tests {
                 name: "Δοκιμή".into(),
             }]),
             Some("partial αβ".into()),
+            Default::default(),
         ));
         disk.insert(key.clone(), &value);
         let packed = fs::read(disk.directory.as_ref().unwrap().join("sources.pack")).unwrap();
         assert!(packed.ends_with(source.as_bytes()));
-        let (doc, definitions, note) = disk.load(&key).unwrap().unwrap();
+        let (doc, definitions, note, _) = disk.load(&key).unwrap().unwrap();
         assert_eq!(doc.source, source);
         assert_eq!(doc.name, "Δοκιμή");
         assert_eq!(doc.source_hash.as_deref(), Some("original-source-hash"));
@@ -2134,6 +2483,7 @@ mod tests {
     #[test]
     fn compressed_records_roundtrip_and_bound_inflation() {
         let stored = Stored {
+            display: None,
             name: "Δοκιμή".into(),
             syntax: "java".into(),
             source_hash: Some("source-hash".into()),
@@ -2143,8 +2493,8 @@ mod tests {
             note: None,
         };
         let source = "class Δοκιμή { String s = \"😀 café\"; }\n".repeat(4096);
-        let raw = encode_record(&stored, &source).unwrap();
-        let compressed = encode_storage_record(&stored, &source).unwrap();
+        let raw = encode_record(stored.clone(), &source).unwrap();
+        let compressed = encode_storage_record(stored.clone(), &source).unwrap();
         assert!(compressed.starts_with(COMPRESSED_MAGIC));
         assert!(compressed.len() < raw.len());
         for encoded in [raw, compressed.clone()] {
@@ -2221,6 +2571,7 @@ mod tests {
             }),
             Arc::new(vec![]),
             Some("Truncated".into()),
+            Default::default(),
         ));
         let mut disk = DiskIndex::default();
         disk.bytes = disk.disk_limit;

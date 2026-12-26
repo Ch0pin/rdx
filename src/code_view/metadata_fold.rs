@@ -201,10 +201,16 @@ impl MetadataFolds {
         self.collapsed() || self.folds.iter().any(|fold| fold.original.is_some())
     }
     pub fn display(&self, source: &str) -> String {
-        let mut text = source.to_owned();
-        for fold in self.folds.iter().rev().filter(|fold| fold.projected()) {
-            text.replace_range(fold.bytes.clone(), &fold.projected_text(source));
+        // Append each visible span once. Replacing from the end repeatedly
+        // moves megabytes of already assembled text for large fallback classes.
+        let mut text = String::new();
+        let mut copied = 0;
+        for fold in self.folds.iter().filter(|fold| fold.projected()) {
+            text.push_str(&source[copied..fold.bytes.start]);
+            text.push_str(&fold.projected_text(source));
+            copied = fold.bytes.end;
         }
+        text.push_str(&source[copied..]);
         text
     }
     pub fn source_to_display(&self, source: usize) -> usize {
@@ -362,6 +368,7 @@ fn original_dex_folds(source: &str, syntax: &str) -> Vec<MetadataFold> {
     }
     let mut folds = Vec::new();
     let mut cursor = 0;
+    let (mut counted, mut scalars) = (0, 0);
     while let Some(relative) = source[cursor..].find(ORIGINAL_DEX_BEGIN) {
         let start = cursor + relative;
         cursor = start + ORIGINAL_DEX_BEGIN.len();
@@ -395,14 +402,19 @@ fn original_dex_folds(source: &str, syntax: &str) -> Vec<MetadataFold> {
         {
             continue;
         }
+        let start_char = scalars + source[counted..start].chars().count();
+        let body_start_char = start_char + source[start..body_start].chars().count();
+        let body_end_char = body_start_char + original.chars().count();
+        scalars = body_end_char + ORIGINAL_DEX_END.len();
+        counted = end;
         folds.push(MetadataFold {
             bytes: start..end,
-            chars: source[..start].chars().count()..source[..end].chars().count(),
+            chars: start_char..scalars,
             expanded: false,
             kind: FoldKind::OriginalDex,
             original: Some(OriginalPayload {
                 bytes: body_start..body_end,
-                chars: source[..body_start].chars().count()..source[..body_end].chars().count(),
+                chars: body_start_char..body_end_char,
             }),
         });
         cursor = end;

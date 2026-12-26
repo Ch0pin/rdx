@@ -810,6 +810,7 @@ mod tests {
                 &class,
                 &class.methods[0],
                 &authorization,
+                &|| false,
             )
             .is_err()
         );

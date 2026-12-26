@@ -355,6 +355,7 @@ fn hits(mut result: ClassUsages) -> Result<Vec<SearchHit>, String> {
     // Usage sources never reach the session index, so the hits keep them.
     let origin = HitOrigin::retaining(doc.clone());
     result.occurrences.sort_by_key(|reference| reference.start);
+    let mut previews = crate::search::ResultPreviews::new(&doc, true);
     let source = &doc.source;
     let total_chars = source.chars().count();
     let (mut byte_cursor, mut char_cursor, mut line, mut row_start) = (0, 0, 1, 0);
@@ -374,26 +375,8 @@ fn hits(mut result: ClassUsages) -> Result<Vec<SearchHit>, String> {
         }
         byte_cursor = byte;
         char_cursor = reference.start;
-        let before: Vec<_> = source[row_start..byte].chars().rev().take(61).collect();
-        let mut preview = if before.len() > 60 {
-            "…".to_owned()
-        } else {
-            String::new()
-        };
-        preview.extend(before.iter().take(60).rev());
-        let mut preview = preview.trim_start().to_owned();
-        let start = preview.len();
-        let tail: String = source[byte..]
-            .chars()
-            .take_while(|c| *c != '\n')
-            .take(180)
-            .collect();
-        let end = start
-            + tail
-                .char_indices()
-                .nth(reference.end - reference.start)
-                .map_or(tail.len(), |(i, _)| i);
-        preview.push_str(&tail);
+        let (preview, preview_match) =
+            previews.at(source, row_start, byte, reference.start..reference.end);
         output.push(SearchHit {
             origin: origin.clone(),
             start: reference.start,
@@ -407,7 +390,7 @@ fn hits(mut result: ClassUsages) -> Result<Vec<SearchHit>, String> {
                 &doc.name,
             ),
             preview,
-            preview_match: start..end,
+            preview_match,
         });
     }
     Ok(output)

@@ -4651,7 +4651,8 @@ type RegionLiveness = (
     Option<std::rc::Rc<super::liveness::LiveRegisters>>,
 );
 
-struct Graph {
+struct Graph<'cancel> {
+    cancelled: &'cancel dyn Fn() -> bool,
     branch_analysis: condition_chain::BranchAnalysis,
     local_sequence_floor: usize,
     reserved_names: std::sync::Arc<std::collections::HashSet<String>>,
@@ -4833,7 +4834,7 @@ fn immediate_caught_throw_type<'a>(
         .get(*words.get(start + 2)? as usize)
         .map(|ty| ty.as_ref())
 }
-impl Graph {
+impl Graph<'_> {
     fn switch_continuation(&self, region: Loop) -> Option<&switch_continuation_tail::Plan> {
         self.switch_continuation_tail
             .iter()
@@ -5703,6 +5704,7 @@ impl Graph {
     }
     fn empty(len: usize) -> Self {
         Self {
+            cancelled: &|| false,
             local_sequence_floor: 0,
             reserved_names: Default::default(),
             branch_analysis: Default::default(),
@@ -7362,6 +7364,9 @@ impl Graph {
     }
     fn tick(&self) -> Result<()> {
         let n = self.work.get() + 1;
+        if n.is_multiple_of(64) {
+            ensure!(!(self.cancelled)(), "decompilation cancelled");
+        }
         ensure!(n <= 1_000_000, "control flow analysis exceeds work budget");
         self.work.set(n);
         Ok(())
@@ -9539,7 +9544,17 @@ pub(super) fn reconstruct(
     class: &DexClass,
     method: &DexMethod,
 ) -> Result<MethodBody> {
-    reconstruct_inner(class_name, class, method, None, None, None).map(|(body, _, _, _)| body)
+    reconstruct_until(class_name, class, method, &|| false)
+}
+
+pub(super) fn reconstruct_until(
+    class_name: &str,
+    class: &DexClass,
+    method: &DexMethod,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<MethodBody> {
+    reconstruct_inner(class_name, class, method, None, None, None, cancelled)
+        .map(|(body, _, _, _)| body)
 }
 
 pub(super) fn reconstruct_caught_source(
@@ -9547,9 +9562,18 @@ pub(super) fn reconstruct_caught_source(
     class: &DexClass,
     method: &DexMethod,
     throw_pc: usize,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<MethodBody> {
-    reconstruct_inner(class_name, class, method, None, None, Some(throw_pc))
-        .map(|(body, _, _, _)| body)
+    reconstruct_inner(
+        class_name,
+        class,
+        method,
+        None,
+        None,
+        Some(throw_pc),
+        cancelled,
+    )
+    .map(|(body, _, _, _)| body)
 }
 
 pub(super) fn reconstruct_same_object_rethrow(
@@ -9557,6 +9581,7 @@ pub(super) fn reconstruct_same_object_rethrow(
     class: &DexClass,
     method: &DexMethod,
     authorization: &SameObjectRethrowAuthorization,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<MethodBody> {
     let (body, uses, _, effects) = reconstruct_inner(
         class_name,
@@ -9565,6 +9590,7 @@ pub(super) fn reconstruct_same_object_rethrow(
         Some(authorization.clone()),
         None,
         None,
+        cancelled,
     )?;
     ensure!(
         exact_same_object_rethrow_evidence(&uses, &effects, authorization),
@@ -9587,6 +9613,7 @@ pub(super) fn reconstruct_same_object_rethrow_effects_for_test(
         Some(authorization.clone()),
         None,
         None,
+        &|| false,
     )?;
     ensure!(
         exact_same_object_rethrow_evidence(&uses, &effects, authorization),
@@ -9600,6 +9627,7 @@ pub(super) fn reconstruct_static_sneaky_rethrow(
     class: &DexClass,
     method: &DexMethod,
     authorization: &StaticSneakyRethrowAuthorization,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<MethodBody> {
     let (body, _, uses, effects) = reconstruct_inner(
         class_name,
@@ -9608,6 +9636,7 @@ pub(super) fn reconstruct_static_sneaky_rethrow(
         None,
         Some(authorization.clone()),
         None,
+        cancelled,
     )?;
     ensure!(
         uses.len() == 1
@@ -9634,6 +9663,7 @@ pub(super) fn reconstruct_static_sneaky_rethrow_effects_for_test(
         None,
         Some(authorization.clone()),
         None,
+        &|| false,
     )?;
     ensure!(
         uses.len() == 1
@@ -9689,7 +9719,9 @@ fn reconstruct_inner(
     authorization: Option<SameObjectRethrowAuthorization>,
     static_sneaky_authorization: Option<StaticSneakyRethrowAuthorization>,
     caught_source_site: Option<usize>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<ReconstructedMethod> {
+    ensure!(!cancelled(), "decompilation cancelled");
     let dead_final_adjustment = constructor_dead_final_prefix::adjust(class, method);
     let dead_prefix_adjusted = dead_final_adjustment.is_some();
     let method = dead_final_adjustment.as_ref().unwrap_or(method);
@@ -9896,6 +9928,7 @@ fn reconstruct_inner(
             None,
         )?
     };
+    graph.cancelled = cancelled;
     graph.caught_source_site = caught_source_site;
     graph.caught_source_certificate =
         caught_source_site.and_then(|_| super::caught_checked_throw::certificate(class, method));
@@ -15579,6 +15612,8 @@ fn render(
     suppressed_loop: Option<LoopContext<'_>>,
     exception_slots: Option<&[Option<Value>]>,
 ) -> Result<(Vec<Option<Value>>, bool)> {
+    // Nested try/loop reconstruction can spend a long time in one method.
+    ensure!(!(graph.cancelled)(), "decompilation cancelled");
     let render_entry = pc;
     let render_steps = out
         .render_work
@@ -27626,7 +27661,7 @@ mod copied_reference_source_tests {
         };
         (class, method)
     }
-    fn graph(method: &DexMethod) -> Graph {
+    fn graph(method: &DexMethod) -> Graph<'static> {
         let c = method.code.as_ref().unwrap();
         let p = loop_entry_copy::select(c).unwrap();
         Graph::with_selected_terminal_child(&c.instructions, &[], None, Some(p)).unwrap()

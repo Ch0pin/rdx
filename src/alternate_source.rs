@@ -95,6 +95,20 @@ const CACHE_LIMIT: u64 = 64 * 1024 * 1024;
 static WORKER: Mutex<()> = Mutex::new(());
 
 struct WorkerChild(Child);
+impl WorkerChild {
+    fn finish_without_rss(&mut self) -> Result<std::process::ExitStatus> {
+        // macOS can drop task info before waitpid publishes the exit status.
+        // Kill an unmonitorable worker immediately, but honor a clean exit
+        // if it had already finished. Its output still needs full validation.
+        let _ = self.0.kill();
+        let status = self.0.wait()?;
+        ensure!(
+            status.success(),
+            "cannot read worker resident memory; worker terminated"
+        );
+        Ok(status)
+    }
+}
 impl std::ops::Deref for WorkerChild {
     type Target = Child;
     fn deref(&self) -> &Child {
@@ -520,9 +534,7 @@ impl Session {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     if rss.is_none() {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        anyhow::bail!("cannot read worker resident memory; worker terminated");
+                        break child.finish_without_rss()?;
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -1381,6 +1393,24 @@ mod tests {
             assert_eq!(resident_bytes_from_statm(statm, 4096), None, "{statm}");
         }
         assert_eq!(resident_bytes_from_statm("1 1", 0), None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn missing_rss_preserves_a_completed_worker_and_stops_a_live_one() {
+        for (command, success) in [("exit 0", true), ("exit 1", false)] {
+            let mut child = WorkerChild(
+                Command::new("/bin/sh")
+                    .args(["-c", command])
+                    .spawn()
+                    .unwrap(),
+            );
+            child.wait().unwrap();
+            assert_eq!(child.finish_without_rss().is_ok(), success);
+        }
+        let mut live = WorkerChild(Command::new("/bin/sleep").arg("3").spawn().unwrap());
+        assert!(live.finish_without_rss().is_err());
+        assert!(!live.wait().unwrap().success());
     }
 
     #[test]

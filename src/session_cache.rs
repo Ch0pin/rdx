@@ -159,10 +159,21 @@ impl CleanupReport {
     }
 }
 
+// A concurrent fork can briefly hold a copy of the descriptor until exec.
+// Closing only our copy can leave flock held past the end of this scope.
+// Wrap successfully acquired locks only, and release at the same boundaries.
+struct HeldLock(File);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 struct ActiveSession {
     id: String,
     dir: PathBuf,
-    lock_file: File,
+    lock_file: HeldLock,
 }
 
 enum SessionState {
@@ -240,6 +251,7 @@ impl SessionManager {
         let cleanup_lock_path = self.root.join(CLEANUP_LOCK_NAME);
         let cleanup_lock = open_lock_file_create(&cleanup_lock_path)?;
         cleanup_lock.lock_shared()?;
+        let cleanup_lock = HeldLock(cleanup_lock);
 
         let result = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -624,7 +636,7 @@ impl SessionManager {
                     return TriageOutcome::Uncertain;
                 };
                 match file.try_lock() {
-                    Ok(()) => Some(file),
+                    Ok(()) => Some(HeldLock(file)),
                     Err(TryLockError::WouldBlock) => return TriageOutcome::Active,
                     Err(TryLockError::Error(_)) => return TriageOutcome::Uncertain,
                 }
@@ -703,7 +715,7 @@ impl SessionManager {
         TriageOutcome::Staged(StagedDeletion {
             dir: staged_dir,
             guard_lock_path,
-            guard_lock,
+            guard_lock: HeldLock(guard_lock),
             from_abandoned_session: true,
         })
     }
@@ -756,7 +768,7 @@ impl SessionManager {
                 Ok(ActiveSession {
                     id,
                     dir: dir.clone(),
-                    lock_file,
+                    lock_file: HeldLock(lock_file),
                 })
             })();
 
@@ -830,7 +842,7 @@ impl SessionManager {
 struct StagedDeletion {
     dir: PathBuf,
     guard_lock_path: PathBuf,
-    guard_lock: File,
+    guard_lock: HeldLock,
     from_abandoned_session: bool,
 }
 
@@ -842,7 +854,7 @@ enum TriageOutcome {
 }
 
 enum CleanupLockAttempt {
-    Acquired(File),
+    Acquired(HeldLock),
     Busy,
     Cancelled,
     Error,
@@ -863,7 +875,7 @@ fn try_acquire_cleanup_lock(
             return CleanupLockAttempt::Cancelled;
         }
         match file.try_lock() {
-            Ok(()) => return CleanupLockAttempt::Acquired(file),
+            Ok(()) => return CleanupLockAttempt::Acquired(HeldLock(file)),
             Err(TryLockError::WouldBlock) => {
                 if attempt + 1 < tries {
                     thread::sleep(STARTUP_LOCK_BACKOFF);
@@ -931,7 +943,7 @@ fn collect_interrupted_trash(
                     staged.push(StagedDeletion {
                         dir: path,
                         guard_lock_path,
-                        guard_lock,
+                        guard_lock: HeldLock(guard_lock),
                         from_abandoned_session: false,
                     });
                 } else {
@@ -1636,6 +1648,31 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn cleanup_respects_owner_lifetime_even_with_a_pre_exec_descriptor_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("rdx-sessions");
+        let owner = SessionManager::new_in(root.clone(), SessionMode::Gui);
+        let dir = owner.ensure_initialized().unwrap();
+        // A dup shares the original lock just like a fork before CLOEXEC.
+        let inherited = {
+            let state = owner.state.lock().unwrap();
+            let SessionState::Active(session) = &*state else {
+                panic!("expected active session");
+            };
+            session.lock_file.0.try_clone().unwrap()
+        };
+        let cleaner = SessionManager::new_in(root, SessionMode::Mcp);
+        let cancel = AtomicBool::new(false);
+        assert_eq!(cleaner.recover_abandoned(&cancel).active_skipped, 1);
+        assert!(dir.is_dir());
+        drop(owner);
+        assert_eq!(cleaner.recover_abandoned(&cancel).removed_sessions, 1);
+        assert!(!dir.exists());
+        drop(inherited);
+    }
+
+    #[test]
     fn normal_lifecycle_populates_all_categories_and_cleans_deterministically() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("rdx-sessions");
@@ -1865,6 +1902,7 @@ mod tests {
         //    and BEFORE creating `session.lock`. Cleanup MUST skip busy and preserve it.
         let shared_lock = open_lock_file_create(&root.join(CLEANUP_LOCK_NAME)).unwrap();
         shared_lock.lock_shared().unwrap();
+        let shared_lock = HeldLock(shared_lock);
         let mid_init_id = generate_session_id().unwrap();
         let mid_init_dir = root.join(&mid_init_id);
         create_private_dir_new(&mid_init_dir).unwrap();
@@ -1971,6 +2009,7 @@ mod tests {
             open_private_file_new(&trash.join(format!("{busy_name}.lock"))).unwrap();
         busy_lock.try_lock().unwrap();
         write_staging_marker(&mut busy_lock, &busy_id, &busy_nonce).unwrap();
+        let busy_lock = HeldLock(busy_lock);
 
         // 3. Legitimate orphaned staging `.lock` marker whose staged directory is already gone.
         let orphan_id = generate_session_id().unwrap();

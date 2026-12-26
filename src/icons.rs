@@ -1,6 +1,11 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 
-#[derive(Clone, Copy, Debug)]
+mod pixel;
+mod themes;
+mod vector;
+pub use themes::IconTheme;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Search,
     Open,
@@ -29,6 +34,35 @@ pub enum Icon {
     ThemeLight,
     ThemeDark,
 }
+
+const ALL_ICONS: [Icon; 26] = [
+    Icon::Search,
+    Icon::Open,
+    Icon::Reload,
+    Icon::Back,
+    Icon::Forward,
+    Icon::Pin,
+    Icon::Bookmark,
+    Icon::Settings,
+    Icon::Classes,
+    Icon::Package,
+    Icon::Assets,
+    Icon::Resources,
+    Icon::Manifest,
+    Icon::Libraries,
+    Icon::Dex,
+    Icon::Signature,
+    Icon::Folder,
+    Icon::File,
+    Icon::Image,
+    Icon::Code,
+    Icon::Plugin,
+    Icon::Copy,
+    Icon::Tip,
+    Icon::Memory,
+    Icon::ThemeLight,
+    Icon::ThemeDark,
+];
 
 fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     (f32::from(a) + (f32::from(b) - f32::from(a)) * t.clamp(0.0, 1.0)).round() as u8
@@ -99,9 +133,13 @@ fn base_palette(icon: Icon, dark: bool) -> Color32 {
     if dark { raw } else { darken(raw, 0.14) }
 }
 
+pub fn paint(ui: &egui::Ui, rect: Rect, icon: Icon) {
+    IconTheme::current(ui.ctx()).paint(ui, rect, icon);
+}
+
 /// A compact, font-independent 3D vector icon drawn in a shared 24-unit coordinate space
 /// with extruded thickness, two-stage cast shadows, bevel lighting, and specular highlights.
-pub fn paint(ui: &egui::Ui, rect: Rect, icon: Icon) {
+fn paint_classic(ui: &egui::Ui, rect: Rect, icon: Icon) {
     let painter = ui.painter();
     let dark = ui.visuals().dark_mode;
     let enabled = ui.is_enabled();
@@ -1143,35 +1181,6 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, enabled: bool) -> eg
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const ALL_ICONS: [Icon; 26] = [
-        Icon::Search,
-        Icon::Open,
-        Icon::Reload,
-        Icon::Back,
-        Icon::Forward,
-        Icon::Pin,
-        Icon::Bookmark,
-        Icon::Settings,
-        Icon::Classes,
-        Icon::Package,
-        Icon::Assets,
-        Icon::Resources,
-        Icon::Manifest,
-        Icon::Libraries,
-        Icon::Dex,
-        Icon::Signature,
-        Icon::Folder,
-        Icon::File,
-        Icon::Image,
-        Icon::Code,
-        Icon::Plugin,
-        Icon::Copy,
-        Icon::Tip,
-        Icon::Memory,
-        Icon::ThemeLight,
-        Icon::ThemeDark,
-    ];
 
     #[test]
     fn all_3d_icons_paint_in_dark_light_and_disabled_modes() {

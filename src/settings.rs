@@ -63,6 +63,7 @@ pub struct Settings {
     )]
     pub alternate_fallback: rdx::alternate_source::FallbackEngine,
     pub interface_theme: String,
+    pub icon_theme: crate::icons::IconTheme,
     pub code_theme: String,
     pub font_size: f32,
     pub code_font: String,
@@ -84,6 +85,7 @@ impl Default for Settings {
         Self {
             alternate_fallback: rdx::alternate_source::FallbackEngine::None,
             interface_theme: "system".into(),
+            icon_theme: Default::default(),
             code_theme: "ocean".into(),
             font_size: 15.0,
             code_font: "default".into(),
@@ -326,6 +328,7 @@ mod tests {
         let settings = Settings {
             alternate_fallback: rdx::alternate_source::FallbackEngine::None,
             interface_theme: "light".into(),
+            icon_theme: crate::icons::IconTheme::Pixel,
             code_theme: "solarized_light".into(),
             font_size: 22.0,
             code_font: "jetbrains-mono".into(),
@@ -542,7 +545,7 @@ mod tests {
         let path = store.0.path.as_ref().unwrap();
         fs::write(
             path,
-            br#"{"interface_theme":"unknown","code_theme":"unknown","font_size":200,"heap_mib":1}"#,
+            br#"{"interface_theme":"unknown","icon_theme":"unknown","code_theme":"unknown","font_size":200,"heap_mib":1}"#,
         )
         .unwrap();
         assert_eq!(store.0.load().unwrap(), Settings::default());

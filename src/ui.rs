@@ -785,6 +785,7 @@ impl App {
         crate::code_fonts::install(&cc.egui_ctx);
         let word_wrap = preferences.word_wrap;
         cc.egui_ctx.set_theme(appearance);
+        preferences.icon_theme.install(&cc.egui_ctx);
         let mut search = SearchWindow::default();
         search.restore_preferences(&preferences.search);
         let mut usages = UsagesWindow::default();
@@ -6718,6 +6719,7 @@ fn snapshot_preferences(
             egui::ThemePreference::Dark => "dark",
         }
         .into(),
+        icon_theme: icons::IconTheme::current(ctx),
         code_theme: theme.preference_key().into(),
         font_size,
         code_font: code_font.preference_key().into(),
@@ -9796,7 +9798,8 @@ mod settings_tests {
         ] {
             context.set_theme(appearance);
             for theme in CodeTheme::ALL {
-                {
+                for icon_theme in icons::IconTheme::ALL {
+                    icon_theme.install(&context);
                     let settings = snapshot_preferences(
                         &context,
                         theme,
@@ -9833,6 +9836,7 @@ mod settings_tests {
                     );
                     assert_eq!(restored_interface_theme(&settings), appearance);
                     assert_eq!(restored_code_theme(&settings), theme);
+                    assert_eq!(restored.icon_theme, icon_theme);
                     assert_eq!(settings.font_size, 19.5);
                 }
             }

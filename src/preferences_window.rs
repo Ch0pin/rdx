@@ -1,9 +1,103 @@
 //! Persistent preferences in an independent native window.
-use crate::{code_fonts::CodeFont, code_view::CodeTheme};
+use crate::{
+    code_fonts::CodeFont,
+    code_view::CodeTheme,
+    icons::{Icon, IconTheme},
+};
 use eframe::egui;
 
 pub fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("rdx_preferences")
+}
+
+fn icon_theme_choice(ui: &mut egui::Ui, theme: IconTheme, width: f32) -> egui::Response {
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(width, 64.), egui::Sense::click());
+    if response.clicked() && IconTheme::current(ui.ctx()) != theme {
+        theme.install(ui.ctx());
+        response.mark_changed();
+        let windows = ui.input(|i| i.raw.viewports.keys().copied().collect::<Vec<_>>());
+        for id in windows {
+            ui.ctx().request_repaint_of(id);
+        }
+    }
+    let selected = IconTheme::current(ui.ctx()) == theme;
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::RadioButton,
+            ui.is_enabled(),
+            selected,
+            theme.label(),
+        )
+    });
+    let visuals = ui.visuals();
+    let accent = visuals.selection.stroke.color;
+    let border = if response.has_focus() || selected {
+        egui::Stroke::new(1.5, accent)
+    } else {
+        ui.style().interact(&response).bg_stroke
+    };
+    let fill = if selected {
+        visuals.selection.bg_fill
+    } else if response.hovered() {
+        visuals.faint_bg_color
+    } else {
+        visuals.window_fill
+    };
+    let painter = ui.painter();
+    painter.rect(rect, 7., fill, border, egui::StrokeKind::Inside);
+    let radio = rect.min + egui::vec2(15., 16.);
+    let color = if selected {
+        accent
+    } else {
+        visuals.text_color()
+    };
+    painter.circle_stroke(radio, 5., egui::Stroke::new(1.3, color));
+    if selected {
+        painter.circle_filled(radio, 2.7, accent);
+    }
+    painter.text(
+        radio + egui::vec2(13., 0.),
+        egui::Align2::LEFT_CENTER,
+        theme.label(),
+        egui::TextStyle::Button.resolve(ui.style()),
+        color,
+    );
+    let icons = [
+        Icon::Folder,
+        Icon::Search,
+        Icon::Classes,
+        Icon::Plugin,
+        Icon::Bookmark,
+    ];
+    let step = ((width - 12.) / icons.len() as f32).min(26.);
+    for (i, icon) in icons.into_iter().enumerate() {
+        let center = egui::pos2(rect.center().x + (i as f32 - 2.) * step, rect.top() + 43.);
+        theme.paint(
+            ui,
+            egui::Rect::from_center_size(center, egui::Vec2::splat(18.)),
+            icon,
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn icon_themes(ui: &mut egui::Ui) {
+    ui.label("Icon theme");
+    let gap = ui.spacing().item_spacing.x;
+    let available = ui.available_width();
+    let columns = if available >= 4. * 112. + 3. * gap {
+        4
+    } else {
+        2
+    };
+    let width = ((available + gap) / columns as f32 - gap).floor();
+    for row in IconTheme::ALL.chunks(columns) {
+        ui.horizontal(|ui| {
+            for &theme in row {
+                icon_theme_choice(ui, theme, width);
+            }
+        });
+    }
 }
 
 pub(crate) const FALLBACK_EXPLANATION: &str = "Used when RDX cannot decompile a method. The selected decompiler tries to reconstruct that method instead. None keeps the original DEX output. Alternate output is unverified.";
@@ -109,7 +203,7 @@ impl PreferencesWindow {
             viewport_id(),
             egui::ViewportBuilder::default()
                 .with_title("RDX — Preferences")
-                .with_inner_size([640.0, 410.0])
+                .with_inner_size([640.0, 460.0])
                 .with_min_inner_size([520.0, 320.0]),
             |ctx, _| self.contents(ctx, &mut controls),
         );
@@ -170,7 +264,7 @@ impl PreferencesWindow {
                         ui.weak("Changes apply immediately to open views.");
                         ui.add_space(12.0);
                         egui::Grid::new("appearance_preferences")
-                            .spacing([24.0, 14.0])
+                            .spacing([24.0, 10.0])
                             .show(ui, |ui| {
                                 ui.label("Interface theme");
                                 let mut appearance = ctx.options(|o| o.theme_preference);
@@ -217,6 +311,8 @@ impl PreferencesWindow {
                                 ui.add(egui::DragValue::new(controls.font_size).range(10.0..=28.0).speed(0.5).suffix(" px"));
                                 ui.end_row();
                             });
+                        ui.add_space(8.);
+                        icon_themes(ui);
                     }
                     Tab::Decompilation => {
                         ui.heading("Decompilation");
@@ -276,6 +372,89 @@ impl PreferencesWindow {
         );
         if before != after || was_adjusting != self.adjusting {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appearance_icon_previews_fit_and_switch_on_click() {
+        for width in [520., 640.] {
+            let ctx = egui::Context::default();
+            crate::ui_style::install(&ctx);
+            let mut prefs = PreferencesWindow::default();
+            let mut s = crate::settings::Settings::default();
+            let mut font = CodeFont::default();
+            let mut theme = CodeTheme::QuietLight;
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 460.));
+            let mut frame = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(bounds),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        prefs.contents(
+                            ctx,
+                            &mut Controls {
+                                dex_memory: &mut s.dex_memory,
+                                active_dex_bytes: None,
+                                theme: &mut theme,
+                                font: &mut font,
+                                font_size: &mut s.font_size,
+                                fallback: &mut s.alternate_fallback,
+                                workers: &mut s.search_workers,
+                                background_indexing: &mut s.background_indexing,
+                                tabs_auto_hide: &mut s.tabs_auto_hide,
+                                menu_auto_hide: &mut s.menu_auto_hide,
+                                busy: false,
+                            },
+                        );
+                    },
+                )
+            };
+            frame(vec![]);
+            for target in [
+                IconTheme::Pixel,
+                IconTheme::Duotone,
+                IconTheme::Outline,
+                IconTheme::Classic,
+            ] {
+                let output = frame(vec![]);
+                let pos = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == target.label() => {
+                            let center = t.pos + t.galley.size() * 0.5;
+                            assert!(
+                                s.clip_rect.contains(center + egui::vec2(0., 38.)),
+                                "{width} {target:?} {center:?} {:?}",
+                                s.clip_rect
+                            );
+                            Some(center + egui::vec2(0., 26.))
+                        }
+                        _ => None,
+                    })
+                    .expect("visible icon preview");
+                for pressed in [true, false] {
+                    frame(vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ]);
+                }
+                assert_eq!(IconTheme::current(&ctx), target);
+            }
+            assert_eq!(theme, CodeTheme::QuietLight);
         }
     }
 }

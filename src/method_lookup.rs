@@ -206,6 +206,76 @@ fn bounded<'a>(candidates: impl IntoIterator<Item = &'a String>) -> Vec<String> 
 
 pub(crate) const SELECTION_SCOPE: &str = "same-name declarations in the requested class and known superclass chain (up to 256 types); constructors use their own class only";
 
+pub(crate) const GRAPH_SCOPE: &str = "loaded classes, superclasses and inherited interface declarations (up to 256 types); constructors use their own class only";
+
+/// Name-only selectors must account for default methods and overloads that
+/// have no entry in the receiver class's own method table. Resolve each
+/// descriptor independently using exactly the editor's precedence rules.
+pub(crate) fn graph_choices<'a>(
+    receiver: &str,
+    name: &str,
+    descriptor: Option<&str>,
+    lookup: impl Fn(&str) -> Option<&'a DexClass>,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    let mut pending = vec![receiver.to_owned()];
+    let mut seen = HashSet::new();
+    let mut signatures = BTreeSet::new();
+    let mut declared = BTreeMap::new();
+    while let Some(owner) = pending.pop() {
+        if !seen.insert(owner.clone()) {
+            continue;
+        }
+        ensure!(seen.len() <= 256, "Hierarchy exceeds lookup budget");
+        let Some(class) = lookup(&owner) else {
+            continue;
+        };
+        let mut flags = BTreeMap::new();
+        for method in class.methods.iter().filter(|m| m.name.as_ref() == name) {
+            let signature = format!("({}){}", method.parameters.join(""), method.return_type);
+            flags.insert(signature.clone(), method.access_flags);
+            signatures.insert(signature);
+        }
+        declared.insert(owner, flags);
+        if name.starts_with('<') {
+            break;
+        }
+        pending.extend(
+            class
+                .interfaces
+                .iter()
+                .chain(class.superclass.iter())
+                .map(|s| crate::native_engine::disassembly::type_name(s)),
+        );
+    }
+    // Avoid walking unrelated overloads when the exact signature is known.
+    if let Some(sig) = descriptor
+        && signatures.contains(sig)
+    {
+        signatures.retain(|candidate| candidate == sig);
+    }
+    let mut choices = BTreeMap::new();
+    for sig in signatures {
+        let member = format!("{name}{sig}");
+        let target = if name.starts_with('<') {
+            receiver.to_owned()
+        } else {
+            match crate::engine::resolve_member_owner(receiver, &lookup, |owner, _| {
+                declared.get(owner)?.get(&sig).copied()
+            }) {
+                Ok(Some(owner)) => owner,
+                Ok(None) => continue,
+                Err(_) if descriptor.is_some_and(|d| d != sig) => continue,
+                Err(err) => {
+                    return Err(err.context("AMBIGUOUS_METHOD: unresolved graph declaration"));
+                }
+            }
+        };
+        choices.insert(sig, format!("{target}.{member}"));
+    }
+    Ok(choices)
+}
+
 /// Normalize graph syntax while keeping exact external/inherited identity.
 /// The graph catalog validates complete roots against declarations/references.
 /// Incomplete selectors receive declaration-backed choices without guessing an overload.
@@ -339,12 +409,37 @@ pub(crate) fn select_with_mode<'a>(
         anyhow::bail!("SYMBOL_NOT_FOUND: method_id={id}; {detail}");
     }
     let (candidates, owner_loaded) = same_name_declarations(&id, &class_for)?;
+    select_incomplete(&id, candidates, owner_loaded, SELECTION_SCOPE)
+}
+
+pub(crate) fn select_graph_short<'a>(
+    id: &str,
+    lookup: impl Fn(&str) -> Option<&'a DexClass>,
+) -> Result<Selection> {
+    let receiver = owner(id)?;
+    let member = &id[receiver.len() + 1..];
+    let name = member.split_once('(').map_or(member, |(name, _)| name);
+    let choices = graph_choices(receiver, name, None, &lookup)?;
+    select_incomplete(
+        id,
+        choices.into_values().collect(),
+        lookup(receiver).is_some(),
+        GRAPH_SCOPE,
+    )
+}
+
+fn select_incomplete(
+    id: &str,
+    candidates: std::collections::BTreeSet<String>,
+    owner_loaded: bool,
+    scope: &str,
+) -> Result<Selection> {
     ensure!(
         owner_loaded,
         "SYMBOL_NOT_FOUND: class_id={}; an incomplete method selector requires a loaded declaring class; supply the complete signature with a return descriptor, e.g. {EXAMPLE}",
-        owner(&id)?
+        owner(id)?
     );
-    let requested_parameters = parameters(&id);
+    let requested_parameters = parameters(id);
     let matching: Vec<_> = candidates
         .iter()
         .filter(|candidate| requested_parameters.is_none_or(|p| parameters(candidate) == Some(p)))
@@ -379,7 +474,7 @@ pub(crate) fn select_with_mode<'a>(
         matching.len()
     };
     let detail = serde_json::json!({"candidates": shown, "candidate_count": total,
-        "candidates_truncated": shown.len() < total, "scope": SELECTION_SCOPE, "hint": hint});
+        "candidates_truncated": shown.len() < total, "scope": scope, "hint": hint});
     anyhow::bail!("{code}: method_id={id}; {detail}")
 }
 

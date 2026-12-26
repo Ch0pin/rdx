@@ -1499,7 +1499,11 @@ pub(super) fn resolve_method_target(
         owner,
         method_name,
         descriptor,
-        review::MemberLookup::Method,
+        if external_allowed {
+            review::MemberLookup::Graph
+        } else {
+            review::MemberLookup::Method
+        },
     ) {
         Ok(found) => {
             let method_id = crate::method_lookup::normalize(&found)?;
@@ -1669,6 +1673,9 @@ fn dispatch(
         let include_member_res = method_text
             || (name == "get_call_graph" && target.requested_selector.get("class_name").is_some());
         target.attach(&mut result, !compact_graph, include_member_res)?;
+        if name == "get_call_graph" && !compact_graph {
+            result["method_selection"]["scope"] = json!(crate::method_lookup::GRAPH_SCOPE);
+        }
     }
     if name == "get_call_graph" {
         budget::call_graph(&mut result, args)?;
@@ -1779,12 +1786,16 @@ fn select_method_with_mode(
             ),
         }
     };
-    let selection = crate::method_lookup::select_with_mode(
-        &qualified,
-        unique_fallback,
-        |cand| external_allowed && engine.call_graph_root_resolves(cand, cancel),
-        |name| engine.dex_class(name),
-    )?;
+    let selection = if external_allowed && !crate::method_lookup::complete(&qualified) {
+        crate::method_lookup::select_graph_short(&qualified, |name| engine.dex_class(name))?
+    } else {
+        crate::method_lookup::select_with_mode(
+            &qualified,
+            unique_fallback,
+            |cand| external_allowed && engine.call_graph_root_resolves(cand, cancel),
+            |name| engine.dex_class(name),
+        )?
+    };
     Ok(MethodSelection {
         owner_qualified: qualified != id,
         method_id: selection.method_id,
@@ -2767,7 +2778,8 @@ fn tools_list() -> Value {
         if ["get_call_graph","get_call_graph_batch"].contains(&name) {
             properties.insert("dispatch_through_superclasses".into(),json!({"type":"boolean","default":false,"description":"Direct callers with call_sites or compact: include virtual invokes to overridden superclass declarations as possible dispatch with separate counts; call_sites shows the raw target"}));
             properties.insert("dispatch_through_interfaces".into(),json!({"type":"boolean","default":false,"description":"Direct callers with call_sites or compact: include interface-typed invokes as possible dispatch with separate counts; call_sites shows the raw target"}));
-            properties.insert("semantic_edges".into(),json!({"type":"boolean","default":false,"description":"Caller queries only, any depth or projection: add labelled inferred edges for every traversed method (lambda_creation from new-instance of callback classes; possible_interface_dispatch and possible_virtual_dispatch from supertype-typed invokes) with separate counts, a 2048-method budget and a completeness report; subsumes and conflicts with dispatch_through_* options"}));
+            properties.insert("semantic_edges".into(),json!({"type":"boolean","default":false,"description":"Caller queries only. Add labelled inferred callback entry points and possible virtual or interface dispatch. Includes interfaces introduced by subclasses inheriting this implementation. Check semantic_edges.complete. Omit dispatch_through_* options."}));
+            properties.insert("semantic_method_limit".into(),json!({"type":"integer","minimum":1,"maximum":5000,"default":2048,"description":"With semantic_edges=true, maximum methods to expand per root. If budget_skips is positive, rerun from offset 0 with retry_with_semantic_method_limit."}));
             for key in ["include_source_locations","include_forwarders"] {properties.insert(key.into(),json!({"type":"boolean","default":false,"description":"call_sites only: optional bounded source mapping or verified static-forwarder metadata"}));}
             properties.insert("include_const_args".into(),json!({"type":"boolean","default":false,"description":"call_sites only: conservative CFG constant argument analysis for the returned page; unresolved values are explicit"}));
             if name=="get_call_graph" {
@@ -3729,6 +3741,13 @@ fn validate_arguments(name: &str, args: &Value) -> Result<()> {
                 name,
                 "direct_only requires depth=1 when depth is supplied",
                 json!({"parameter": "depth", "hint": "Omit depth or set depth=1 when direct_only=true."}),
+            ));
+        }
+        if args.get("semantic_method_limit").is_some() && args["semantic_edges"] != true {
+            return Err(arg_error(
+                name,
+                "semantic_method_limit requires semantic_edges=true",
+                json!({"parameter":"semantic_method_limit","hint":"Set semantic_edges=true and direction=\"callers\"."}),
             ));
         }
         if args["semantic_edges"] == true {
@@ -5998,6 +6017,22 @@ mod tests {
         );
         assert_eq!(data["depth"], 20);
         assert_eq!(data["truncated"], false);
+        let mut semantic = args.clone();
+        semantic["semantic_method_limit"] = json!(1);
+        assert!(validate("get_call_graph", &semantic).is_err());
+        semantic["semantic_edges"] = json!(true);
+        validate("get_call_graph", &semantic).unwrap();
+        let report = remote(&record, "get_call_graph", &semantic).unwrap();
+        assert_eq!(report["data"]["semantic_edges"]["complete"], false);
+        assert_eq!(
+            report["data"]["semantic_edges"]["retry_with_semantic_method_limit"],
+            5000
+        );
+        semantic["semantic_method_limit"] = json!(5000);
+        let report = remote(&record, "get_call_graph", &semantic).unwrap();
+        assert_eq!(report["data"]["semantic_edges"]["complete"], true);
+        semantic["semantic_method_limit"] = json!(5001);
+        assert!(validate("get_call_graph", &semantic).is_err());
         args["direction"] = json!("both");
         assert!(remote(&record, "get_call_graph", &args).is_ok());
         args["direction"] = json!("wrong");

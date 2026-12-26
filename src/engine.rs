@@ -676,90 +676,7 @@ impl NativeEngine {
         method: &str,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> bool {
-        let Ok(original) = crate::method_lookup::owner(method) else {
-            return false;
-        };
-        if self.native.class(original).is_none() {
-            return true;
-        }
-        let Some(member) = method.get(original.len() + 1..) else {
-            return false;
-        };
-        let Some((name, signature)) = member.split_once('(') else {
-            return false;
-        };
-        let Some((parameters, returned)) = signature.split_once(')') else {
-            return false;
-        };
-        let mut aliases = std::collections::HashSet::from([original.to_owned()]);
-        let mut current = original.to_owned();
-        let mut external_ancestry = false;
-        loop {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return false;
-            }
-            if let Some(cls) = self.native.class(&current) {
-                let candidate_id = format!("{current}.{member}");
-                if cls
-                    .methods
-                    .iter()
-                    .any(|m| crate::native_engine::disassembly::method_id(m) == candidate_id)
-                {
-                    return true;
-                }
-                if matches!(name, "<init>" | "<clinit>") || aliases.len() >= 256 {
-                    break;
-                }
-                match cls.superclass.as_deref() {
-                    Some(parent_desc) => {
-                        let parent = crate::native_engine::disassembly::type_name(parent_desc);
-                        if !aliases.insert(parent.clone()) {
-                            break;
-                        }
-                        current = parent;
-                    }
-                    None => break,
-                }
-            } else {
-                external_ancestry = true;
-                break;
-            }
-        }
-        if !external_ancestry {
-            return false;
-        }
-        let mut seen = std::collections::HashSet::new();
-        for cls in self.native.shared_classes().values() {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return false;
-            }
-            if !seen.insert(std::sync::Arc::as_ptr(&cls.symbols) as usize) {
-                continue;
-            }
-            let symbols = &cls.symbols;
-            for &(owner_idx, proto_idx, name_idx) in &symbols.methods {
-                if symbols.strings.get(name_idx as usize).map(String::as_str) != Some(name) {
-                    continue;
-                }
-                let Some((ret, params)) = symbols.protos.get(proto_idx as usize) else {
-                    continue;
-                };
-                if ret.as_ref() != returned
-                    || params.iter().map(|s| s.len()).sum::<usize>() != parameters.len()
-                    || !parameters.bytes().eq(params.iter().flat_map(|s| s.bytes()))
-                {
-                    continue;
-                }
-                let Some(desc) = symbols.types.get(owner_idx as usize) else {
-                    continue;
-                };
-                let referenced_owner = crate::native_engine::disassembly::type_name(desc);
-                if aliases.contains(&referenced_owner) {
-                    return true;
-                }
-            }
-        }
-        false
+        crate::call_graph::root_resolves(&self.native, method, cancel)
     }
 
     pub(crate) fn hook_targets(
@@ -1810,8 +1727,9 @@ impl NativeEngine {
         direction: &str,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<crate::call_graph::CallGraph> {
-        let method = crate::method_lookup::graph_selector(method, |name| self.dex_class(name))?;
-        crate::call_graph::build_direction(&self.native, &method, depth, direction, cancel)
+        let direction =
+            crate::call_graph::Direction::parse(direction).context("Invalid direction")?;
+        self.call_graph_for_method(method, depth, direction, false, cancel)
     }
 
     /// Query DEX call sites and filtered graphs without Java reconstruction.
@@ -1824,9 +1742,7 @@ impl NativeEngine {
         crate::call_graph::query_cached(&self.native, method, args, cancel, &self.invoke_index)
     }
 
-    /// Graph for the GUI window starting at a source offset. `lambda_creators` adds
-    /// inferred edges from the methods that allocate a callback class to its instance
-    /// methods; it applies to Callers graphs alone.
+    /// Build a GUI graph from a verified location in the editor.
     #[allow(clippy::too_many_arguments)]
     pub fn call_graph_at(
         &mut self,
@@ -1835,53 +1751,37 @@ impl NativeEngine {
         hash: &str,
         depth: usize,
         direction: crate::call_graph::Direction,
-        lambda_creators: bool,
+        expansion: impl Into<crate::call_graph::Expansion>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<crate::call_graph::CallGraph> {
+        let expansion = expansion.into();
         anyhow::ensure!(
-            !lambda_creators || direction == crate::call_graph::Direction::Callers,
-            "Lambda creators apply to Callers graphs"
+            !expansion.enabled() || direction == crate::call_graph::Direction::Callers,
+            "Inferred relationships apply to Callers graphs"
         );
         let target = self.resolve_method_xref_target(class, offset, hash, false)?;
-        self.call_graph_for_method(&target.id, depth, direction, lambda_creators, cancel)
+        self.call_graph_for_method(&target.id, depth, direction, expansion, cancel)
     }
 
-    /// Graph for the GUI window starting directly from a canonical method ID.
+    /// The GUI and MCP share declaration resolution and traversal. Only
+    /// incoming and bidirectional walks require the project invoke index.
     pub fn call_graph_for_method(
         &self,
         method_id: &str,
         depth: usize,
         direction: crate::call_graph::Direction,
-        lambda_creators: bool,
+        expansion: impl Into<crate::call_graph::Expansion>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<crate::call_graph::CallGraph> {
-        anyhow::ensure!(
-            !lambda_creators || direction == crate::call_graph::Direction::Callers,
-            "Lambda creators apply to Callers graphs"
-        );
-        match direction {
-            // Callee graphs scan only the bodies they reach, which is cheap.
-            crate::call_graph::Direction::Callees => crate::call_graph::build_direction(
-                &self.native,
-                method_id,
-                depth,
-                direction.as_str(),
-                cancel,
-            ),
-            // Reverse edges come from the project-wide invoke index shared with
-            // MCP queries, so only the first build pays for scanning every class.
-            crate::call_graph::Direction::Callers | crate::call_graph::Direction::Both => {
-                crate::call_graph::graph_cached(
-                    &self.native,
-                    method_id,
-                    depth,
-                    direction,
-                    lambda_creators,
-                    cancel,
-                    &self.invoke_index,
-                )
-            }
-        }
+        crate::call_graph::graph_cached(
+            &self.native,
+            method_id,
+            depth,
+            direction,
+            expansion,
+            cancel,
+            &self.invoke_index,
+        )
     }
 
     /// Manifest exported state per component class, including loaded superclasses of declared
@@ -2180,7 +2080,6 @@ fn inherited_method_owner<'a>(
     member: &str,
     lookup: impl Fn(&str) -> Option<&'a crate::native_dex::DexClass>,
 ) -> Result<Option<String>> {
-    use std::collections::{HashMap, HashSet, VecDeque};
     let Some((name, descriptor)) = member.split_once('(') else {
         return Ok(None);
     };
@@ -2190,16 +2089,33 @@ fn inherited_method_owner<'a>(
     let Some((parameters, result)) = descriptor.split_once(')') else {
         return Ok(None);
     };
+    let matches = |method: &crate::native_dex::DexMethod| {
+        method.name.as_ref() == name
+            && method.return_type.as_ref() == result
+            && method.parameters.join("") == parameters
+    };
+    resolve_member_owner(owner, lookup, |_, class| {
+        class
+            .methods
+            .iter()
+            .find(|m| matches(m))
+            .map(|m| m.access_flags)
+    })
+}
+
+/// Navigation and call graphs share inheritance rules. Callers with an index
+/// supply constant-time declaration checks for each class in the walk.
+pub(crate) fn resolve_member_owner<'a>(
+    owner: &str,
+    lookup: impl Fn(&str) -> Option<&'a crate::native_dex::DexClass>,
+    flags: impl Fn(&str, &crate::native_dex::DexClass) -> Option<u32>,
+) -> Result<Option<String>> {
+    use std::collections::{HashMap, HashSet, VecDeque};
     let class_name = |descriptor: &str| {
         descriptor
             .strip_prefix('L')
             .and_then(|s| s.strip_suffix(';'))
             .map(|s| s.replace('/', "."))
-    };
-    let matches = |method: &crate::native_dex::DexMethod| {
-        method.name.as_ref() == name
-            && method.return_type.as_ref() == result
-            && method.parameters.join("") == parameters
     };
     let mut seen = HashSet::new();
     let mut interfaces = VecDeque::new();
@@ -2218,11 +2134,7 @@ fn inherited_method_owner<'a>(
             work <= 4_000_000,
             "Inherited declaration lookup exceeds work limit"
         );
-        if class
-            .methods
-            .iter()
-            .any(|method| matches(method) && (current == owner || method.access_flags & 2 == 0))
-        {
+        if flags(&current, class).is_some_and(|access| current == owner || access & 2 == 0) {
             return Ok(Some(current));
         }
         interfaces.extend(class.interfaces.iter().filter_map(|s| class_name(s)));
@@ -2253,11 +2165,7 @@ fn inherited_method_owner<'a>(
             work <= 4_000_000,
             "Inherited declaration lookup exceeds work limit"
         );
-        if class
-            .methods
-            .iter()
-            .any(|method| matches(method) && method.access_flags & (2 | 8) == 0)
-        {
+        if flags(&current, class).is_some_and(|access| access & (2 | 8) == 0) {
             candidates.push(current.clone());
             ensure!(
                 candidates.len() <= 256,

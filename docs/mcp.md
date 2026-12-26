@@ -340,8 +340,9 @@ Use `direction: "callers"` to trace into a method, `"callees"` (default) to
 follow outgoing calls, or `"both"`. Edges always point from caller to callee.
 
 To select a root by name, pass `class_name` and `method_name`, with an optional
-DEX `descriptor` such as `(I)I`. The resolver uses the loaded class and its
-known superclasses. Ambiguous names return candidate IDs. In this form,
+DEX `descriptor` such as `(I)I`. The resolver uses the loaded class, its
+superclasses and inherited interface declarations. Ambiguous overloads
+return candidate IDs. In this form,
 `neighbor_class_name` filters neighboring declarations after traversal. With
 `method_id`, `class_name` retains its existing neighbor-filter meaning and
 `neighbor_class_name` is an alias. Named roots report the requested selector,
@@ -350,8 +351,8 @@ declaring class and inheritance metadata described for `get_method_source`.
 Method selectors may be short. A missing return descriptor, as in
 `sample.Target.doubleValue(I)`, selects the one declaration with that name and
 those parameters; a bare name such as `sample.Caller.compute` selects the one
-declaration with that name. Candidates come from the requested class and its
-known superclass chain (up to 256 types); constructors use only their own
+declaration with that name. Candidates come from the requested class, its
+superclasses and interfaces (up to 256 types). Constructors use only their own
 class. The response then carries `requested_method_id`, the selected
 `method_id`, and `method_selection` with `status` (`exact` or
 `unique_candidate`), `owner_qualified`, and the selection `scope`. A short or
@@ -382,7 +383,7 @@ declaring ancestor, `root_resolution_note` says so, and callers include invokes
 naming any class that resolves to that declaration. `root_body` is `code`,
 `no_code` (abstract or native declaration) or `not_loaded` (class outside the
 DEX set). Graph node IDs for non-root methods are declaring methods resolved
-through known superclasses (`node_id_semantics`).
+through known superclasses or a unique most-specific interface (`node_id_semantics`).
 
 Method bodies whose instructions cannot be decoded (reserved opcodes, truncated
 instructions or invalid symbol indexes) do not pass DEX verification and
@@ -432,7 +433,7 @@ and `direct_matching_total` counts only depth-1 matches. Method selectors accept
 `call_site_offset` in DEX code units. Multiple calls in the same caller remain
 separate. Evidence fields include `raw_callee_method_id` (the operand exactly as
 encoded), `resolved_callee_method_id` (the declaring method reached through
-known superclasses, or the raw operand when nothing resolves), `dex_entry`,
+loaded classes or interfaces, or the raw operand when nothing resolves), `dex_entry`,
 `method_index` (local to that DEX), `invoke_instruction` (readable raw invoke), `invoke_opcode`, `invoke_words` (numeric
 16-bit instruction words), and `caller_code_offset_bytes`, the `code_off` of the
 caller's `code_item` header inside `dex_entry`. The instruction array starts 16
@@ -468,16 +469,18 @@ For direct caller queries, filters apply to callers. Compact records preserve
 the callee operand declared at the DEX instruction even when hierarchy lookup
 resolves it to an inherited implementation.
 
-This is a static graph. It resolves inherited aliases through known superclass
-metadata, but not through interface default methods: an invoke naming an
-interface member keeps that interface as its resolved callee. It does not infer
-runtime virtual targets, reflection or Intent routing. `invoke-polymorphic`
-sites appear with their declared `MethodHandle` target and no argument
-analysis; `invoke-custom` (lambda bootstrap) instructions are not call sites, so
-lambda bodies are reached only through their synthetic methods. External method
-bodies cannot be expanded. The GUI graph follows the same rules and a test keeps
-its nodes, edges and dispatch suggestions identical to the `graph` projection;
-direction selection is currently an MCP feature.
+The editor and graph resolve inherited calls to a class declaration first,
+then a unique most-specific interface declaration. A conflicting interface
+diamond keeps the raw target. The GUI and MCP follow the same component paths.
+For `callers`, highlights flow from a component to the selected method. For
+`callees`, they lead to components. `both` combines these paths. The original
+DEX operand remains available in the call-site projection.
+
+By default the graph follows declared calls. Optional dispatch and callback
+relationships are described below. Reflection, Intent routing and
+`invoke-custom` bootstrap targets remain outside the analysis. The graph
+lists the declared `MethodHandle` target for `invoke-polymorphic`.
+Traversal stops at external bodies.
 
 `find_direct_subclasses` follows immediate superclass edges. Use `find_implementations` with `class_id` to list concrete direct and indirect implementations of an interface or class; it supports the same instance/project scope and offset/limit pagination.
 
@@ -1188,10 +1191,11 @@ Literal previews contain at most 4,096 Unicode characters; `value_chars` and
 ## Dispatch guidance
 
 Call graphs expose `dispatch_targets`: matching virtual method declarations in
-known superclass/interface ancestors of the root. `dispatch_targets_truncated`
+known superclasses and interfaces, including interfaces introduced by subclasses that inherit the root implementation. `dispatch_targets_truncated`
 indicates a bounded ancestor traversal. These are navigation/query suggestions,
 not additional call edges or proven runtime targets. Query their callers
-separately. The GUI offers the same declarations in a collapsed section.
+separately. The GUI offers the same declarations in a collapsed section. Enable
+**Possible dispatch** in Callers mode to follow compatible calls.
 
 Component highlights describe ancestry. An accepted service start does not
 prove an app callback executed. Constructor/provider callers do not prove a
@@ -1702,7 +1706,7 @@ A credential can be reported absent only after every proved header slot was
 read successfully. Unresolved capture roles are omitted. Generating the template
 leaves the target untouched.
 
-Use `get_call_graph(method_id, direction="callers", projection="call_sites", depth=1, dispatch_through_interfaces=true)` to include `invoke-interface` and `invoke-virtual` sites whose raw target names the root member on any interface the root class implements, directly or through superinterfaces and superclasses, whether or not that interface redeclares the member and whether or not it is loaded. The original `callee_method_id`, `raw_callee_method_id`, opcode and offset remain unchanged. Rows have `relationship="exact_declared_call"` or `"possible_interface_dispatch"`; inferred rows add `possible_implementation_method_id`. `exact_matching_total` and `possible_dispatch_total` keep the counts separate. A runtime receiver may select another implementation. Direct caller queries support this option in `call_sites` and `compact`, including batch queries. Transitive expansion of the same inference, for every traversed method, is the `semantic_edges` option below.
+Use `get_call_graph(method_id, direction="callers", projection="call_sites", depth=1, dispatch_through_interfaces=true)` to include `invoke-interface` and `invoke-virtual` sites whose raw target names the root member on any interface the root class implements, directly or through superinterfaces and superclasses, including interfaces introduced by a subclass that inherits the implementation. A subclass override stops that branch. The original `callee_method_id`, `raw_callee_method_id`, opcode and offset remain unchanged. Rows have `relationship="exact_declared_call"` or `"possible_interface_dispatch"`; inferred rows add `possible_implementation_method_id`. `exact_matching_total` and `possible_dispatch_total` keep the counts separate. A runtime receiver may select another implementation. Direct caller queries support this option in `call_sites` and `compact`, including batch queries. Transitive expansion of the same inference, for every traversed method, is the `semantic_edges` option below.
 
 Superclass dispatch uses `dispatch_through_superclasses=true` with the same
 direct caller projection. It includes `invoke-virtual` sites whose raw target
@@ -1721,12 +1725,10 @@ carries a cross-package subclass through. Unloaded superclasses and interfaces
 anywhere in the ancestry remain possible targets. `invoke-super`, static and
 direct calls, and sites on sibling or unrelated receiver types are never
 inferred. Both options can be
-combined. `dispatch_expansion` reports what happened: `applied`,
-`not_requested`, or a `skipped_*` reason when the root is not a concrete
-instance method declared by its own loaded class (constructors, static and
-private methods, abstract or interface declarations, inherited-only members and
-unloaded classes get no inference). Inherited-only roots instead resolve to the
-declaring ancestor, and every invoke that resolves there is reported as exact.
+combined. `dispatch_expansion` reports `applied`, `not_requested` or a
+`skipped_*` reason. An inherited root expands through its declaring method.
+Calls resolving directly to that declaration stay exact. Constructors, static
+or private methods, abstract declarations and interface roots skip expansion.
 
 ### Semantic edges
 
@@ -1736,10 +1738,11 @@ object is created and later run. `get_call_graph(method_id, direction="callers",
 semantic_edges=true)`, and the same option on `get_call_graph_batch`, adds
 labelled inferred edges for every traversed method, in all projections and at
 any depth, and traverses their sources too. Three producers exist.
-`lambda_creation` links a `new-instance` of a callback class to each concrete
-instance method of that class; a class qualifies when it is synthetic,
-anonymous (`Outer$1`), named with `Lambda`, or extends a Kotlin lambda or
-continuation base, and `callback_class_marker` names the rule that matched.
+`lambda_creation` links an allocation to a recognized callback entry
+signature. RDX checks Runnable, Callable, Kotlin functions, continuations,
+Flow collectors and matching abstract contracts on generated or anonymous
+classes. A class name by itself is insufficient. `callback_class_marker`
+identifies the carrier. Execution remains an inference.
 `possible_interface_dispatch` and `possible_virtual_dispatch` are the dispatch
 expansion above applied to each traversed method. In `call_sites`, declared calls keep
 `relationship="exact_declared_call"`; inferred rows have
@@ -1752,14 +1755,18 @@ the `new-instance` offset. `semantic_edge_total` and `semantic_edge_kinds` are
 counted apart from `exact_matching_total`; graph edges add `semantic_edges`
 beside `call_sites`, so an edge supported only by inference shows
 `call_sites=0`. The `semantic_edges` object in every response states `enabled`,
-`complete`, `methods_expanded`, the per-query `method_budget` (2048 traversed
-methods) and `skipped_samples`. Not covered, and left absent rather than
+`complete`, `methods_expanded`, `budget_skips`, `method_budget` and
+`skipped_samples`. With `semantic_edges=true`, both graph tools accept
+`semantic_method_limit` (1–5,000, default 2,048 per root). If
+`retry_with_semantic_method_limit` is present and non-null, rerun with
+that value and start pagination from zero because new edges can change
+the result order. Check `scan_complete` separately for decoding failures. Not covered, and left absent rather than
 guessed: invoke-custom lambdas, named listener classes without those markers,
 reflection, LiveData, Flow or RxJava value delivery, dependency-injection
 factories, and Intent, Handler or executor delivery. `semantic_edges` requires
 `direction="callers"` and conflicts with `dispatch_through_*`, which it
-subsumes. The GUI call graph window offers the `lambda_creation` producer alone
-as its **Lambda creators** checkbox and draws those edges dashed. Source locations, forwarders and constant arguments mark allocation
+subsumes. The GUI offers **Lambda creators** and **Possible dispatch** independently.
+It draws callback links dashed and possible dispatch links dotted. Source locations, forwarders and constant arguments mark allocation
 rows `not_applicable`.
 
 ### Asset contents

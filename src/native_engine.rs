@@ -96,6 +96,9 @@ impl NativeDexEngine {
     pub(crate) fn graph_classes(&self) -> impl Iterator<Item = &DexClass> {
         self.classes.values()
     }
+    pub(crate) fn graph_entries(&self) -> impl ExactSizeIterator<Item = (&String, &DexClass)> {
+        self.classes.iter()
+    }
     pub(crate) fn shared_classes(&self) -> Arc<BTreeMap<String, DexClass>> {
         Arc::clone(&self.classes)
     }

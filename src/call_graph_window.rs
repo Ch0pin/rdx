@@ -1,5 +1,5 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
-use rdx::call_graph::{CallGraph, Component, Direction, Edge, Exposure, Node, owner};
+use rdx::call_graph::{CallGraph, Component, Direction, Edge, Expansion, Exposure, Node, owner};
 use std::{
     collections::HashMap,
     sync::{
@@ -26,7 +26,8 @@ const ARC_RISE: f32 = 80.0;
 const SIDE_BOW: f32 = 56.0;
 /// Dash length of an inferred edge in unscaled units; the gap is six tenths of it.
 const DASH: f32 = 9.0;
-const LAMBDA_CREATORS_HINT: &str = "Callers graphs only. A method of a synthetic, anonymous or Lambda-named callback class, or of a class extending a Kotlin lambda/continuation base or implementing FlowCollector/Kotlin Function*/SuspendFunction/Continuation (including R8-minified classes), gains an edge from every method that allocates that class, and the walk continues from those creators. A Runnable or Flow collector handed to a thread, executor, handler or SharedFlow shows the method that built it this way. Dashed edges mark these links: the allocation is exact, the callback relationship is inferred. Invoke-custom lambdas, reflection and framework delivery stay out.";
+const LAMBDA_CREATORS_HINT: &str = "Follow allocations back from recognized callback entry methods. A dashed arrow means the caller created the object. Execution is inferred.";
+const DISPATCH_HINT: &str = "Include interface and superclass calls that could select this implementation. Dotted arrows show possible dispatch. The receiver is unknown.";
 
 /// Where the current call graph was started from, so Rebuild / Direction / Lambda creators
 /// can rerun from either a source offset or a direct method ID (e.g. node context menu).
@@ -45,6 +46,7 @@ pub enum Origin {
 pub struct Actions {
     pub open_method: Option<String>,
     pub rebuild: bool,
+    pub extend_inference: bool,
     pub reroot_method: Option<String>,
 }
 
@@ -61,6 +63,7 @@ pub struct CallGraphWindow {
     /// Follow callback methods back to the methods allocating their class in the next
     /// Callers build; a change rebuilds the graph at once.
     pub lambda_creators: bool,
+    pub possible_dispatch: bool,
     zoom: f32,
     /// Displacement of each node from its column/row slot, in unscaled units.
     offsets: Vec<Vec2>,
@@ -80,6 +83,7 @@ impl Default for CallGraphWindow {
             depth: 20,
             direction: Direction::Callers,
             lambda_creators: false,
+            possible_dispatch: false,
             zoom: 0.8,
             offsets: Vec::new(),
             center_target: false,
@@ -263,16 +267,23 @@ fn draw_edge(
     [start, end]: [Pos2; 2],
     radius: f32,
     highlighted: bool,
-    dashed: bool,
+    edge: &Edge,
     tint: Color32,
     zoom: f32,
 ) {
     let width = if highlighted { 2.5_f32 } else { 0.9 };
     let stroke = Stroke::new(width, tint);
     let head = (16.0 * zoom).clamp(7.0, 18.0) * if highlighted { 1.15 } else { 1.0 };
-    let dash = (DASH * zoom).clamp(4.0, 10.0);
+    let dashed = edge.inferred_only();
+    let dotted = edge.dispatch > 0;
+    let dash = if dotted {
+        width
+    } else {
+        (DASH * zoom).clamp(4.0, 10.0)
+    };
+    let gap = if dotted { 3.5 } else { dash * 0.6 };
     let dashes = |points: &[Pos2]| {
-        painter.extend(egui::Shape::dashed_line(points, stroke, dash, dash * 0.6));
+        painter.extend(egui::Shape::dashed_line(points, stroke, dash, gap));
     };
     let curve = |points: [Pos2; 4]| {
         let shape = egui::epaint::CubicBezierShape::from_points_stroke(
@@ -332,6 +343,14 @@ impl CallGraphWindow {
     pub fn lambda_creators_requested(&self) -> bool {
         self.lambda_creators && self.direction == Direction::Callers
     }
+    pub fn expansion(&self, extended: bool) -> Expansion {
+        Expansion {
+            lambda_creators: self.lambda_creators_requested(),
+            possible_dispatch: self.possible_dispatch && self.direction == Direction::Callers,
+            extended,
+        }
+    }
+
     /// Replaces the graph and its manifest context, dropping any manual node placement.
     pub fn set_graph(&mut self, graph: Option<CallGraph>, exposure: Option<ExposureMap>) {
         self.offsets = vec![Vec2::ZERO; graph.as_ref().map_or(0, |g| g.nodes.len())];
@@ -374,6 +393,7 @@ impl CallGraphWindow {
             depth,
             direction,
             lambda_creators,
+            possible_dispatch,
             cancel,
             status,
             center_target,
@@ -385,7 +405,7 @@ impl CallGraphWindow {
             *offsets = vec![Vec2::ZERO; graph.nodes.len()];
         }
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(egui::DragValue::new(depth).range(1..=100).prefix("Depth: "));
                 ui.separator();
                 ui.add_enabled_ui(cancel.is_none(), |ui| {
@@ -407,6 +427,10 @@ impl CallGraphWindow {
                             .on_hover_text(LAMBDA_CREATORS_HINT)
                             .changed()
                         {
+                            actions.rebuild = true;
+                        }
+                        if ui.checkbox(possible_dispatch, "Possible dispatch")
+                            .on_hover_text(DISPATCH_HINT).changed() {
                             actions.rebuild = true;
                         }
                     },
@@ -454,7 +478,7 @@ impl CallGraphWindow {
                 Direction::Callees => "Outgoing",
                 Direction::Both => "Incoming and outgoing",
             };
-            ui.label(format!("{flow} static calls · virtual/interface calls use declared targets · Intent destinations are not inferred."))
+            ui.label(format!("{flow} static calls · solid arrows show declared calls · runtime delivery is unknown"))
                 .on_hover_text("Component colors follow the manifest exported state of the class or of a declared subclass: red components accept intents from other apps, blue ones are declared without external access. Exported state is a manifest property; it does not prove that this method runs for an external intent. Starting a service does not establish execution of an app callback; framework and lifecycle dispatch are not inferred. Constructor/provider callers do not establish active route registration or runtime intent delivery.");
             ui.horizontal(|ui| {
                 ui.label("Components:");
@@ -468,15 +492,37 @@ impl CallGraphWindow {
             });
             ui.label(status.as_str());
             let Some(graph) = graph else { return };
-            if graph.edges.iter().any(Edge::inferred_only) {
-                ui.label("Dashed edges: the caller allocates the callback class declaring the callee · the allocation is exact, the callback relationship is inferred")
-                    .on_hover_text(LAMBDA_CREATORS_HINT);
+            if graph.edges.iter().any(|e| e.inferred_only() && e.inferred > e.dispatch) {
+                ui.label("Dashed edges show callback creators").on_hover_text(LAMBDA_CREATORS_HINT);
             }
-            if graph.truncated {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    "Partial graph: reached 5,000 methods / 20,000 edges. All collected calls are displayed.",
-                );
+            if graph.edges.iter().any(|e| e.inferred_only() && e.dispatch > 0) {
+                ui.label("Dotted edges show possible dispatch").on_hover_text(DISPATCH_HINT);
+            }
+            let coverage = &graph.coverage;
+            let warn = ui.visuals().warn_fg_color;
+            if coverage.unresolved_root {
+                ui.colored_label(warn, "The selected declaration could not be resolved. Counts cover known references only.");
+            }
+            if coverage.undecodable_methods > 0 {
+                ui.colored_label(warn, format!("Partial graph · {} method bodies could not be decoded.", coverage.undecodable_methods));
+            }
+            if coverage.limit_reached {
+                ui.colored_label(warn, "Partial graph · reached the method or edge limit. Right-click a boundary method to continue from it.");
+            }
+            if coverage.skipped_methods > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(warn,format!("Partial graph · {} inference checks skipped",coverage.skipped_methods));
+                    if coverage.budget_skips > 0 && !coverage.expansion.extended && !coverage.limit_reached
+                        && ui.add_enabled(cancel.is_none(), egui::Button::new("Continue to 5,000 methods"))
+                            .on_hover_text("Rebuild this graph with a larger inference budget using the existing index.").clicked()
+                    {
+                        actions.extend_inference = true;
+                        actions.rebuild = true;
+                    }
+                });
+            }
+            if coverage.depth_boundary {
+                ui.weak("Depth limit reached · increase depth and rebuild to follow more calls.");
             }
             if !graph.dispatch_targets.is_empty() || graph.dispatch_targets_truncated {
                 ui.collapsing("Related interface / superclass declarations", |ui| {
@@ -496,29 +542,14 @@ impl CallGraphWindow {
             // Callee graphs highlight the paths into components, caller graphs the paths out
             // of them towards the selected method; a bidirectional graph shows both.
             let seed = |n: &Node| reach(exposure, n).map_or(0, |(r, _)| r.bit());
-            let zeros = || vec![0u8; graph.nodes.len()];
-            let leads_to = if graph.direction == Direction::Callers {
-                zeros()
-            } else {
-                graph.reachability(seed)
-            };
-            let comes_from = if graph.direction == Direction::Callees {
-                zeros()
-            } else {
-                graph.reachable_from(seed)
-            };
-            let edge_mask = |edge: &Edge| leads_to[edge.to] | comes_from[edge.from];
-            let node_mask: Vec<u8> = leads_to
-                .iter()
-                .zip(&comes_from)
-                .map(|(to, from)| to | from)
-                .collect();
+            let masks = graph.path_masks(seed);
+            let edge_mask = |edge: &Edge| masks.edge(edge);
             let highlight = match graph.direction {
                 Direction::Callers => "highlighted edges come from components",
                 Direction::Callees => "highlighted edges lead to components",
                 Direction::Both => "highlighted edges connect components",
             };
-            ui.label(format!("All discovered calls shown · {highlight} · drag a node to move it · right-click a node for actions"));
+            ui.label(format!("{highlight} · drag a node to move it · right-click a node for actions"));
             // Callers sit left of the root and callees right of it, so every arrow reads
             // left to right.
             let columns = graph.columns();
@@ -580,7 +611,7 @@ impl CallGraphWindow {
                         [centers[edge.from], centers[edge.to]],
                         RADIUS * z,
                         mask != 0,
-                        edge.inferred_only(),
+                        edge,
                         tint,
                         z,
                     );
@@ -598,7 +629,7 @@ impl CallGraphWindow {
                         .map_or(ui.visuals().text_color(), |(r, _)| r.color(ui.visuals()));
                     let rim = if node.component.is_some() {
                         tint
-                    } else if let Some(reach) = Reach::from_mask(node_mask[i]) {
+                    } else if let Some(reach) = Reach::from_mask(masks.node(i)) {
                         reach.color(ui.visuals())
                     } else if is_target {
                         target_accent
@@ -656,10 +687,10 @@ impl CallGraphWindow {
                     if let Some((reach, detail)) = &reaches[i] {
                         hover.push_str(&format!("\n{}\nManifest: {detail}", reach.label()));
                     } else {
-                        if let Some(reach) = Reach::from_mask(leads_to[i]) {
+                        if let Some(reach) = Reach::from_mask(masks.leads_to(i)) {
                             hover.push_str(&format!("\nLeads to a component: {}", reach.label()));
                         }
-                        if let Some(reach) = Reach::from_mask(comes_from[i]) {
+                        if let Some(reach) = Reach::from_mask(masks.comes_from(i)) {
                             hover.push_str(&format!(
                                 "\nReached from a component: {}",
                                 reach.label()
@@ -745,17 +776,20 @@ mod tests {
                     to: 1,
                     sites: 2,
                     inferred: 0,
+                    dispatch: 0,
                 },
                 Edge {
                     from: 1,
                     to: 1,
                     sites: 1,
                     inferred: 0,
+                    dispatch: 0,
                 },
             ],
             truncated: false,
             dispatch_targets: vec![],
             dispatch_targets_truncated: false,
+            coverage: Default::default(),
             direction: Direction::Callees,
         }
     }
@@ -821,6 +855,47 @@ mod tests {
         });
         result
     }
+    #[test]
+    fn coverage_warns_and_continuation_requests_a_larger_budget() {
+        let ctx = egui::Context::default();
+        let mut graph = sample_graph();
+        graph.direction = Direction::Callers;
+        graph.truncated = true;
+        graph.coverage.skipped_methods = 13;
+        graph.coverage.budget_skips = 13;
+        graph.coverage.undecodable_methods = 2;
+        let mut window = CallGraphWindow {
+            visible: true,
+            lambda_creators: true,
+            ..Default::default()
+        };
+        window.set_graph(Some(graph), None);
+        let output = ctx.run(Default::default(), |ctx| {
+            window.show_contents(ctx);
+        });
+        text_rect(&output, "Partial graph · 13 inference checks skipped");
+        text_rect(
+            &output,
+            "Partial graph · 2 method bodies could not be decoded.",
+        );
+        let actions = click(
+            &ctx,
+            &mut window,
+            text_rect(&output, "Continue to 5,000 methods").center(),
+        );
+        assert!(actions.rebuild && actions.extend_inference);
+        assert!(window.expansion(actions.extend_inference).extended);
+        let actions = click(
+            &ctx,
+            &mut window,
+            text_rect(&output, "Possible dispatch").center(),
+        );
+        assert!(actions.rebuild && !actions.extend_inference);
+        assert!(window.expansion(false).possible_dispatch);
+        window.direction = Direction::Both;
+        assert!(!window.expansion(false).enabled());
+    }
+
     fn arrowheads(output: &egui::FullOutput) -> usize {
         output
             .shapes
@@ -963,6 +1038,7 @@ mod tests {
             to: 0,
             sites: 3,
             inferred: 0,
+            dispatch: 0,
         }];
         window.set_graph(Some(graph), Some(exported_main()));
         let output = ctx.run(egui::RawInput::default(), |ctx| {
@@ -1027,6 +1103,7 @@ mod tests {
             to,
             sites: 1,
             inferred: 0,
+            dispatch: 0,
         };
         // Root in column 0; Up, Peer and Third call it from rows 0..2 of column -1; Down
         // is its callee in column +1 and also calls it back and itself.
@@ -1051,6 +1128,7 @@ mod tests {
             truncated: false,
             dispatch_targets: vec![],
             dispatch_targets_truncated: false,
+            coverage: Default::default(),
             direction: Direction::Both,
         };
         let ctx = egui::Context::default();
@@ -1142,17 +1220,20 @@ mod tests {
                     to: 0,
                     sites: 0,
                     inferred: 1,
+                    dispatch: 0,
                 },
                 Edge {
                     from: 2,
                     to: 0,
                     sites: 1,
                     inferred: 0,
+                    dispatch: 0,
                 },
             ],
             truncated: false,
             dispatch_targets: vec![],
             dispatch_targets_truncated: false,
+            coverage: Default::default(),
             direction: Direction::Callers,
         };
         let ctx = egui::Context::default();
@@ -1368,10 +1449,12 @@ mod tests {
                     to: 0,
                     sites: 1,
                     inferred: 0,
+                    dispatch: 0,
                 }],
                 truncated: false,
                 dispatch_targets: vec![],
                 dispatch_targets_truncated: false,
+                coverage: Default::default(),
                 direction: Direction::Callers,
             };
             let mut window = CallGraphWindow {
@@ -1448,6 +1531,7 @@ mod tests {
                     to: depth - 1,
                     sites: 1,
                     inferred: 0,
+                    dispatch: 0,
                 });
             }
         }
@@ -1457,6 +1541,7 @@ mod tests {
             truncated: false,
             dispatch_targets: vec![],
             dispatch_targets_truncated: false,
+            coverage: Default::default(),
             direction: Direction::Callers,
         };
         let ctx = egui::Context::default();

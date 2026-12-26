@@ -1,15 +1,16 @@
 //! Bounded static call graph. Component classification follows DEX ancestry.
 #[path = "call_graph_query.rs"]
 mod query;
-use crate::{native_engine::NativeDexEngine, native_xrefs};
-use anyhow::{Context, Result, ensure};
+use crate::native_engine::NativeDexEngine;
+use anyhow::{Context, Result};
 pub use query::query;
 pub(crate) use query::{
-    COMPACT_EDGE_SEMANTICS, COMPACT_HASH_SEMANTICS, Cache as QueryCache, graph_cached, query_cached,
+    COMPACT_EDGE_SEMANTICS, COMPACT_HASH_SEMANTICS, Cache as QueryCache, graph_cached,
+    query_cached, root_resolves,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::AtomicBool,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +46,8 @@ pub struct Edge {
     /// Inferred links folded into this edge, such as the allocation of a callback
     /// class by the caller; they never stand in for a declared call.
     pub inferred: usize,
+    /// Subset of inferred links supported by a supertype invoke.
+    pub dispatch: usize,
 }
 impl Edge {
     /// No declared invoke supports this edge; it exists through inference alone.
@@ -94,8 +97,44 @@ impl Direction {
         }
     }
 }
+/// Optional caller relationships. The bool conversion keeps the original
+/// lambda-only API for callers that do not request virtual dispatch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Expansion {
+    pub lambda_creators: bool,
+    pub possible_dispatch: bool,
+    pub extended: bool,
+}
+
+impl From<bool> for Expansion {
+    fn from(lambda_creators: bool) -> Self {
+        Self {
+            lambda_creators,
+            ..Self::default()
+        }
+    }
+}
+
+impl Expansion {
+    pub fn enabled(self) -> bool {
+        self.lambda_creators || self.possible_dispatch
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Coverage {
+    pub undecodable_methods: usize,
+    pub skipped_methods: usize,
+    pub budget_skips: usize,
+    pub limit_reached: bool,
+    pub depth_boundary: bool,
+    pub unresolved_root: bool,
+    pub expansion: Expansion,
+}
+
 #[derive(Debug, Default)]
 pub struct CallGraph {
+    pub coverage: Coverage,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub truncated: bool,
@@ -203,94 +242,6 @@ pub fn exposure_map(
     }
     map
 }
-fn body(engine: &NativeDexEngine, target: &str) -> Option<(String, String)> {
-    let original = owner(target)?;
-    let member = target.strip_prefix(&format!("{original}."))?;
-    let mut name = original.to_string();
-    let mut seen = HashSet::new();
-    for _ in 0..256 {
-        if !seen.insert(name.clone()) {
-            return None;
-        }
-        let class = engine.class(&name)?;
-        let id = format!("{name}.{member}");
-        if class
-            .methods
-            .iter()
-            .any(|m| crate::native_engine::disassembly::method_id(m) == id)
-        {
-            return Some((name, id));
-        }
-        // Constructors are not inherited.
-        if member.starts_with('<') {
-            return None;
-        }
-        name = parent(engine, &name)?;
-    }
-    None
-}
-/// Resolve inherited aliases using available superclass metadata. External bodies
-/// remain unavailable; this does not infer runtime virtual dispatch.
-fn canonical(engine: &NativeDexEngine, target: &str) -> String {
-    body(engine, target).map_or_else(|| target.into(), |(_, id)| id)
-}
-
-/// Ancestor declarations are possible dispatch entry points, not proven callers.
-fn dispatch_targets_with<'a>(
-    lookup: impl Fn(&str) -> Option<&'a crate::native_dex::DexClass>,
-    root: &str,
-    cancel: &AtomicBool,
-) -> Result<(Vec<String>, bool)> {
-    let Some(owner) = owner(root) else {
-        return Ok((vec![], false));
-    };
-    let Some(class) = lookup(owner) else {
-        return Ok((vec![], false));
-    };
-    let member = &root[owner.len() + 1..];
-    if member.starts_with('<')
-        || class
-            .methods
-            .iter()
-            .find(|m| crate::native_engine::disassembly::method_id(m) == root)
-            .is_some_and(|m| m.access_flags & 0xa != 0)
-    {
-        return Ok((vec![], false));
-    }
-    let mut queue = VecDeque::new();
-    queue.extend(class.interfaces.iter().cloned());
-    queue.extend(class.superclass.iter().cloned());
-    let mut truncated = queue.len() > 256;
-    queue.truncate(256);
-    let mut seen = HashSet::from([class.descriptor.clone()]);
-    let mut targets = Vec::new();
-    while let Some(descriptor) = queue.pop_front() {
-        ensure!(!cancel.load(Ordering::Relaxed), "Call graph cancelled");
-        if !seen.insert(descriptor.clone()) {
-            continue;
-        }
-        if seen.len() > 256 {
-            return Ok((targets, true));
-        }
-        let name = crate::native_engine::disassembly::type_name(&descriptor);
-        let Some(ancestor) = lookup(&name) else {
-            continue;
-        };
-        let id = format!("{name}.{member}");
-        if ancestor.methods.iter().any(|m| {
-            m.access_flags & 0xa == 0 && crate::native_engine::disassembly::method_id(m) == id
-        }) {
-            targets.push(id);
-        }
-        queue.extend(ancestor.interfaces.iter().cloned());
-        queue.extend(ancestor.superclass.iter().cloned());
-        truncated |= queue.len() > 256;
-        queue.truncate(256);
-    }
-    targets.sort();
-    targets.dedup();
-    Ok((targets, truncated))
-}
 pub fn build(
     engine: &NativeDexEngine,
     root: &str,
@@ -307,125 +258,72 @@ pub fn build_direction(
     direction: &str,
     cancel: &AtomicBool,
 ) -> Result<CallGraph> {
-    ensure!((1..=100).contains(&depth), "Call graph depth must be 1–100");
     let direction = Direction::parse(direction).context("Invalid direction")?;
-    let root_owner = owner(root).context("Select a method")?;
-    let mut incoming: HashMap<String, Vec<native_xrefs::CallSite>> = HashMap::new();
-    if direction != Direction::Callees {
-        for class in engine.graph_classes() {
-            ensure!(!cancel.load(Ordering::Relaxed), "Call graph cancelled");
-            for site in native_xrefs::call_sites(class, None, cancel)? {
-                incoming
-                    .entry(canonical(engine, &site.callee))
-                    .or_default()
-                    .push(site);
-            }
-        }
-    }
-    let (dispatch_targets, dispatch_targets_truncated) =
-        dispatch_targets_with(|name| engine.class(name), root, cancel)?;
-    let mut graph = CallGraph {
-        dispatch_targets,
-        dispatch_targets_truncated,
+    graph_cached(
+        engine,
+        root,
+        depth,
         direction,
-        ..Default::default()
-    };
-    graph.nodes.push(Node {
-        method: root.into(),
-        depth: 0,
-        component: component(root_owner.into(), |n| parent(engine, n)),
-        available: body(engine, root).is_some(),
-    });
-    let mut indices = HashMap::from([(canonical(engine, root), 0)]);
-    let mut queue = VecDeque::from([0]);
-    let mut edge_indices: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut seen_sites = HashSet::new();
-    while let Some(current) = queue.pop_front() {
-        ensure!(!cancel.load(Ordering::Relaxed), "Call graph cancelled");
-        if graph.nodes[current].depth >= depth {
-            continue;
-        }
-        let method = &graph.nodes[current].method;
-        let outgoing = if direction != Direction::Callers {
-            if let Some((class, method)) = body(engine, method) {
-                native_xrefs::call_sites(
-                    engine.class(&class).context("Missing call owner")?,
-                    Some(&method),
-                    cancel,
-                )?
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-        let key = canonical(engine, method);
-        let reverse = incoming.get(&key).into_iter().flatten().map(|s| (s, true));
-        for (site, backwards) in outgoing.iter().map(|s| (s, false)).chain(reverse) {
-            ensure!(!cancel.load(Ordering::Relaxed), "Call graph cancelled");
-            if !seen_sites.insert((site.caller.clone(), site.pc)) {
-                continue;
-            }
-            let next_method = if backwards {
-                &site.caller
-            } else {
-                &site.callee
-            };
-            let next_key = canonical(engine, next_method);
-            let next = if let Some(&index) = indices.get(&next_key) {
-                index
-            } else {
-                if graph.nodes.len() >= 5000 {
-                    graph.truncated = true;
-                    continue;
-                }
-                let index = graph.nodes.len();
-                graph.nodes.push(Node {
-                    depth: graph.nodes[current].depth + 1,
-                    component: owner(next_method)
-                        .and_then(|n| component(n.into(), |n| parent(engine, n))),
-                    available: body(engine, next_method).is_some(),
-                    method: next_method.clone(),
-                });
-                indices.insert(next_key, index);
-                queue.push_back(index);
-                index
-            };
-            let (from, to) = if backwards {
-                (next, current)
-            } else {
-                (current, next)
-            };
-            if let Some(&index) = edge_indices.get(&(from, to)) {
-                graph.edges[index].sites += 1;
-            } else {
-                if graph.edges.len() >= 20000 {
-                    graph.truncated = true;
-                    return Ok(graph);
-                }
-                edge_indices.insert((from, to), graph.edges.len());
-                graph.edges.push(Edge {
-                    from,
-                    to,
-                    sites: 1,
-                    inferred: 0,
-                });
-            }
-        }
+        false,
+        cancel,
+        &QueryCache::default(),
+    )
+}
+
+/// Include an edge only when the component path crosses it in the chosen
+/// direction. Combining node masks first would also color unrelated siblings.
+pub struct PathMasks {
+    leads_to: Vec<u8>,
+    comes_from: Vec<u8>,
+}
+
+impl PathMasks {
+    pub fn leads_to(&self, index: usize) -> u8 {
+        self.leads_to[index]
     }
-    Ok(graph)
+    pub fn comes_from(&self, index: usize) -> u8 {
+        self.comes_from[index]
+    }
+
+    pub fn node(&self, index: usize) -> u8 {
+        self.leads_to[index] | self.comes_from[index]
+    }
+
+    pub fn edge(&self, edge: &Edge) -> u8 {
+        self.leads_to[edge.to] | self.comes_from[edge.from]
+    }
 }
 
 impl CallGraph {
-    /// All helper nodes that can reach each component kind, including cycles.
-    pub fn component_reachability(&self) -> Vec<u8> {
-        self.reachability(|n| match n.component {
+    pub fn path_masks(&self, seed: impl Fn(&Node) -> u8) -> PathMasks {
+        let zeros = || vec![0; self.nodes.len()];
+        PathMasks {
+            leads_to: if self.direction == Direction::Callers {
+                zeros()
+            } else {
+                self.reachability(&seed)
+            },
+            comes_from: if self.direction == Direction::Callees {
+                zeros()
+            } else {
+                self.reachable_from(seed)
+            },
+        }
+    }
+
+    fn component_masks(&self) -> PathMasks {
+        self.path_masks(|n| match n.component {
             Some(Component::Activity) => 1,
             Some(Component::Service) => 2,
             Some(Component::Receiver) => 4,
             Some(Component::Provider) => 8,
             None => 0,
         })
+    }
+
+    pub fn component_reachability(&self) -> Vec<u8> {
+        let masks = self.component_masks();
+        (0..self.nodes.len()).map(|i| masks.node(i)).collect()
     }
     /// Propagates each node's seed bits to every node that can reach it, including cycles.
     pub fn reachability(&self, seed: impl Fn(&Node) -> u8) -> Vec<u8> {
@@ -537,27 +435,22 @@ mod tests {
             ("Parent", make("Parent", vec!["LChild;"])),
         ]);
         let cancel = AtomicBool::new(false);
-        let (targets, truncated) =
-            dispatch_targets_with(|name| classes.get(name), "Concrete.run()V", &cancel).unwrap();
-        assert_eq!(targets, ["Child.run()V", "Parent.run()V"]);
+        let targets = |classes: &HashMap<&str, DexClass>, id, cancel: &AtomicBool| {
+            query::fixture_targets(classes.values(), id, cancel)
+        };
+        let (hints, truncated) = targets(&classes, "Concrete.run()V", &cancel).unwrap();
+        assert_eq!(hints, ["Child.run()V", "Parent.run()V"]);
         assert!(!truncated);
-        assert!(
-            dispatch_targets_with(
-                |name| classes.get(name),
-                "Concrete.run()V",
-                &AtomicBool::new(true)
-            )
-            .is_err()
-        );
+        assert!(targets(&classes, "Concrete.run()V", &AtomicBool::new(true)).is_err());
         classes.get_mut("Concrete").unwrap().methods[0].access_flags = 9;
         assert!(
-            dispatch_targets_with(|name| classes.get(name), "Concrete.run()V", &cancel)
+            targets(&classes, "Concrete.run()V", &cancel)
                 .unwrap()
                 .0
                 .is_empty()
         );
         assert!(
-            dispatch_targets_with(|name| classes.get(name), "Concrete.<init>()V", &cancel)
+            targets(&classes, "Concrete.<init>()V", &cancel)
                 .unwrap()
                 .0
                 .is_empty()
@@ -698,35 +591,41 @@ mod tests {
                     to: 1,
                     sites: 1,
                     inferred: 0,
+                    dispatch: 0,
                 },
                 Edge {
                     from: 1,
                     to: 2,
                     sites: 1,
                     inferred: 0,
+                    dispatch: 0,
                 },
                 Edge {
                     from: 2,
                     to: 3,
                     sites: 1,
                     inferred: 0,
+                    dispatch: 0,
                 },
                 Edge {
                     from: 1,
                     to: 4,
                     sites: 1,
                     inferred: 0,
+                    dispatch: 0,
                 },
                 Edge {
                     from: 2,
                     to: 1,
                     sites: 1,
                     inferred: 0,
+                    dispatch: 0,
                 },
             ],
             truncated: false,
             dispatch_targets: vec![],
             dispatch_targets_truncated: false,
+            coverage: Default::default(),
             direction: Direction::Callees,
         };
         assert_eq!(graph.component_reachability(), vec![2, 2, 2, 2, 0]);
@@ -747,6 +646,7 @@ mod tests {
             to,
             sites: 1,
             inferred: 0,
+            dispatch: 0,
         };
         // Discovery order of a bidirectional build: node 1 calls the root, the root calls
         // node 2, node 3 also calls node 2, node 4 calls node 1, node 5 was cut off before

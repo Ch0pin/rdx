@@ -2,7 +2,7 @@
 mod index;
 pub(crate) use index::Cache;
 // Exact DEX call-site queries. Filters select results after depth-bounded traversal.
-use super::{CallGraph, Component, Direction, Edge, Node, component, dispatch_targets_with, owner};
+use super::{CallGraph, Component, Coverage, Direction, Edge, Expansion, Node, component, owner};
 use crate::{native_dex::DexClass, native_engine::NativeDexEngine, native_xrefs};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -35,10 +35,9 @@ struct Options<'a> {
     /// Expand at most this many methods; later discoveries stay leaves. Never set
     /// from request arguments: MCP queries traverse fully and report totals.
     visit_limit: Option<usize>,
-    /// Run only the `lambda_creation` producer when `semantic_edges` is on, so a
-    /// Callers graph reaches callback creators without dispatch guesses. Never set
-    /// from request arguments: MCP queries report every producer.
-    lambda_creators_only: bool,
+    include_creators: bool,
+    include_dispatch: bool,
+    semantic_limit: usize,
 }
 
 fn string_option<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
@@ -141,6 +140,16 @@ impl<'a> Options<'a> {
             !semantic_edges || !(interface_dispatch || superclass_dispatch),
             "semantic_edges already includes transitive interface and virtual dispatch; omit dispatch_through_interfaces and dispatch_through_superclasses"
         );
+        let semantic_limit =
+            integer_option(args, "semantic_method_limit", SemanticReport::METHOD_LIMIT)?;
+        ensure!(
+            (1..=NODE_LIMIT).contains(&semantic_limit),
+            "semantic_method_limit must be 1–5000"
+        );
+        ensure!(
+            semantic_edges || args.get("semantic_method_limit").is_none(),
+            "semantic_method_limit requires semantic_edges=true"
+        );
         Ok(Self {
             interface_dispatch,
             superclass_dispatch,
@@ -158,19 +167,37 @@ impl<'a> Options<'a> {
             offset,
             limit,
             visit_limit: None,
-            lambda_creators_only: false,
+            include_creators: semantic_edges,
+            include_dispatch: semantic_edges,
+            semantic_limit,
         })
     }
 }
 
+enum Classes<'a> {
+    Loaded(&'a NativeDexEngine),
+    #[cfg(test)]
+    Fixture(BTreeMap<String, &'a DexClass>),
+}
+
 struct Catalog<'a> {
-    classes: BTreeMap<String, &'a DexClass>,
+    classes: Classes<'a>,
     method_positions: RefCell<HashMap<String, HashMap<String, usize>>>,
     root_resolutions: RefCell<HashMap<String, &'static str>>,
     cancel: &'a AtomicBool,
 }
 
 impl<'a> Catalog<'a> {
+    fn from_classes(classes: Classes<'a>, cancel: &'a AtomicBool) -> Self {
+        Self {
+            classes,
+            method_positions: RefCell::new(HashMap::new()),
+            root_resolutions: RefCell::new(HashMap::new()),
+            cancel,
+        }
+    }
+
+    #[cfg(test)]
     fn new(
         classes: impl IntoIterator<Item = &'a DexClass>,
         cancel: &'a AtomicBool,
@@ -183,16 +210,35 @@ impl<'a> Catalog<'a> {
                 class,
             );
         }
-        Ok(Self {
-            classes: indexed,
-            method_positions: RefCell::new(HashMap::new()),
-            root_resolutions: RefCell::new(HashMap::new()),
-            cancel,
-        })
+        Ok(Self::from_classes(Classes::Fixture(indexed), cancel))
     }
 
     fn class(&self, name: &str) -> Option<&'a DexClass> {
-        self.classes.get(name).copied()
+        match &self.classes {
+            Classes::Loaded(engine) => engine.class(name),
+            #[cfg(test)]
+            Classes::Fixture(classes) => classes.get(name).copied(),
+        }
+    }
+
+    fn entries(&self) -> Box<dyn ExactSizeIterator<Item = (&String, &DexClass)> + '_> {
+        match &self.classes {
+            Classes::Loaded(engine) => Box::new(engine.graph_entries()),
+            #[cfg(test)]
+            Classes::Fixture(classes) => Box::new(classes.iter().map(|(name, &c)| (name, c))),
+        }
+    }
+
+    fn subclasses(&self, name: &str) -> Vec<String> {
+        match &self.classes {
+            Classes::Loaded(engine) => engine.direct_subclasses(name),
+            #[cfg(test)]
+            Classes::Fixture(classes) => classes
+                .keys()
+                .filter(|child| self.parent(child).as_deref() == Some(name))
+                .cloned()
+                .collect(),
+        }
     }
 
     fn parent(&self, name: &str) -> Option<String> {
@@ -222,34 +268,37 @@ impl<'a> Catalog<'a> {
         cache.get(name)?.get(method).copied()
     }
 
+    fn flags(&self, method: &str) -> Option<u32> {
+        let class = self.class(owner(method)?)?;
+        Some(class.methods[self.method_position(method)?].access_flags)
+    }
+
     /// Resolve aliases only when a matching declaration is present in a known ancestor.
     fn canonical(&self, method: &str) -> String {
         let Some(original) = owner(method) else {
             return method.into();
         };
         let member = &method[original.len() + 1..];
-        let mut name = original.to_string();
-        let mut seen = HashSet::new();
-        while seen.insert(name.clone()) {
-            if self.cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            if self.class(&name).is_none() {
-                break;
-            }
-            let id = format!("{name}.{member}");
-            if self.method_position(&id).is_some() {
-                return id;
-            }
-            if member.starts_with('<') {
-                return method.into();
-            }
-            match self.parent(&name) {
-                Some(next) => name = next,
-                None => break,
-            }
+        if member.starts_with('<') || self.class(original).is_none() || self.available(method) {
+            return method.into();
         }
-        method.into()
+        // Keep the symbolic reference if an interface diamond is ambiguous.
+        let resolved = crate::engine::resolve_member_owner(
+            original,
+            |name| {
+                (!self.cancel.load(Ordering::Relaxed))
+                    .then(|| self.class(name))
+                    .flatten()
+            },
+            |name, class| {
+                let position = self.method_position(&format!("{name}.{member}"))?;
+                Some(class.methods[position].access_flags)
+            },
+        );
+        match resolved {
+            Ok(Some(declaration)) => format!("{declaration}.{member}"),
+            _ => method.into(),
+        }
     }
 
     /// Declaration availability and DEX reference evidence are separate from bodies.
@@ -301,7 +350,7 @@ impl<'a> Catalog<'a> {
         let mut seen = HashSet::new();
         let mut unresolved_alias_reference = false;
         if !loaded_owner || external_ancestry {
-            for class in self.classes.values() {
+            for (_, class) in self.entries() {
                 check_cancel(self.cancel)?;
                 if !seen.insert(std::sync::Arc::as_ptr(&class.symbols)) {
                     continue;
@@ -496,7 +545,21 @@ pub(super) fn scan_method(
     }
 }
 
-/// Query static DEX metadata only; never decompiles Java or infers runtime dispatch.
+/// Keep opt-in descriptor correction from replacing a valid inherited target.
+pub(crate) fn root_resolves(engine: &NativeDexEngine, method: &str, cancel: &AtomicBool) -> bool {
+    if cancel.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Ok(owner) = crate::method_lookup::owner(method) else {
+        return false;
+    };
+    engine.class(owner).is_none()
+        || Catalog::from_classes(Classes::Loaded(engine), cancel)
+            .resolve_root(method)
+            .is_ok()
+}
+
+/// Query DEX metadata directly. Optional dispatch candidates remain explicitly inferred.
 pub fn query(
     engine: &NativeDexEngine,
     root: &str,
@@ -513,7 +576,7 @@ pub(crate) fn query_cached(
     cache: &Cache,
 ) -> Result<Value> {
     check_cancel(cancel)?;
-    let catalog = Catalog::new(engine.graph_classes(), cancel)?;
+    let catalog = Catalog::from_classes(Classes::Loaded(engine), cancel);
     query_cached_catalog(catalog, root, args, cancel, cache)
 }
 fn query_cached_catalog(
@@ -542,56 +605,45 @@ fn query_cached_catalog(
     Ok(result)
 }
 
-/// Build the graph the GUI window draws, sharing the project's invoke index with
-/// MCP queries so reverse traversals stop rescanning every class. Callers and
-/// bidirectional graphs read the index; callee graphs scan reachable bodies only.
-/// Expansion stops after `NODE_LIMIT` methods, like the legacy builder, so a
-/// popular root or a deep bidirectional walk cannot visit the whole app before
-/// the projection discards everything past the limit anyway. With
-/// `lambda_creators`, a Callers graph also follows `lambda_creation` edges from
-/// the methods allocating a callback class to its instance methods; each edge
-/// reports them in `inferred`, apart from its declared `sites`.
+/// Borrow the loaded class table so a forward walk still touches only reachable bodies.
 pub(crate) fn graph_cached(
     engine: &NativeDexEngine,
     root: &str,
     depth: usize,
     direction: Direction,
-    lambda_creators: bool,
+    expansion: impl Into<Expansion>,
     cancel: &AtomicBool,
     cache: &Cache,
 ) -> Result<CallGraph> {
     check_cancel(cancel)?;
-    let catalog = Catalog::new(engine.graph_classes(), cancel)?;
-    graph_cached_catalog(
-        catalog,
-        root,
-        depth,
-        direction,
-        lambda_creators,
-        cancel,
-        cache,
-    )
+    let catalog = Catalog::from_classes(Classes::Loaded(engine), cancel);
+    graph_cached_catalog(catalog, root, depth, direction, expansion, cancel, cache)
 }
 fn graph_cached_catalog(
     catalog: Catalog<'_>,
     root: &str,
     depth: usize,
     direction: Direction,
-    lambda_creators: bool,
+    expansion: impl Into<Expansion>,
     cancel: &AtomicBool,
     cache: &Cache,
 ) -> Result<CallGraph> {
+    let expansion = expansion.into();
     ensure!(
-        !lambda_creators || direction == Direction::Callers,
-        "Lambda creators apply to Callers graphs"
+        !expansion.enabled() || direction == Direction::Callers,
+        "Inferred relationships apply to Callers graphs"
     );
     let args = json!({"direction":direction.as_str(),"depth":depth,"projection":"graph"});
     let mut options = Options::parse(&args)?;
     options.visit_limit = Some(NODE_LIMIT);
-    options.semantic_edges = lambda_creators;
-    options.lambda_creators_only = lambda_creators;
+    options.semantic_edges = expansion.enabled();
+    options.include_creators = expansion.lambda_creators;
+    options.include_dispatch = expansion.possible_dispatch;
+    if expansion.extended {
+        options.semantic_limit = NODE_LIMIT;
+    }
     let normalized = crate::method_lookup::graph_selector(root, |name| catalog.class(name))?;
-    catalog.root_resolution(&normalized)?;
+    let status = catalog.root_resolution(&normalized)?;
     let provided = match direction {
         Direction::Callees => None,
         Direction::Callers | Direction::Both => {
@@ -599,8 +651,19 @@ fn graph_cached_catalog(
         }
     };
     let traversal = traverse(&catalog, &normalized, &options, cancel, provided)?;
-    let mut graph = project_graph(&catalog, &traversal, &normalized, &options, cancel)?.graph;
-    graph.direction = direction;
+    let mut graph =
+        project_graph(&catalog, &traversal, &traversal.root_key, &options, cancel)?.graph;
+    graph.coverage = Coverage {
+        undecodable_methods: traversal.failures.count(),
+        skipped_methods: traversal.report.skipped,
+        budget_skips: traversal.report.budget_skips,
+        limit_reached: graph.truncated,
+        depth_boundary: traversal.depths.values().any(|&d| d == depth),
+        unresolved_root: status.starts_with("unresolved_"),
+        expansion,
+    };
+    graph.truncated |=
+        graph.coverage.undecodable_methods != 0 || graph.coverage.skipped_methods != 0;
     Ok(graph)
 }
 
@@ -658,16 +721,17 @@ fn indexed_sites(
 fn callee_sites(
     catalog: &Catalog<'_>,
     root: &str,
-    depth: usize,
+    options: &Options<'_>,
     cancel: &AtomicBool,
     failures: &mut ScanFailures,
+    grouped: &mut HashMap<(String, String), usize>,
 ) -> Result<Vec<native_xrefs::CallSite>> {
     let mut sites = Vec::new();
     let mut seen = HashSet::from([root.to_string()]);
     let mut queue = VecDeque::from([(root.to_string(), 0usize)]);
     while let Some((method, current_depth)) = queue.pop_front() {
         check_cancel(cancel)?;
-        if current_depth >= depth {
+        if current_depth >= options.depth {
             continue;
         }
         let Some(class) = owner(&method).and_then(|name| catalog.class(name)) else {
@@ -680,7 +744,24 @@ fn callee_sites(
         for site in scan_method(class, &class.methods[position], cancel, failures)?.0 {
             check_cancel(cancel)?;
             let callee = catalog.canonical(&site.callee);
-            if seen.insert(callee.clone()) {
+            // A GUI graph needs one representative per edge, even if a large
+            // generated body calls the same method thousands of times. Leave
+            // every individual invoke intact for the paged MCP projections.
+            if options.visit_limit.is_some() {
+                let count = grouped.entry((method.clone(), callee.clone())).or_default();
+                *count += 1;
+                if *count > 1 {
+                    continue;
+                }
+                if grouped.len() > EDGE_LIMIT {
+                    // Retain one overflow edge so projection reports the limit.
+                    sites.push(site);
+                    return Ok(sites);
+                }
+            }
+            if seen.insert(callee.clone())
+                && options.visit_limit.is_none_or(|limit| seen.len() <= limit)
+            {
                 queue.push_back((callee, current_depth + 1))
             }
             sites.push(site);
@@ -719,11 +800,48 @@ fn dispatch_aliases(
     }
     dispatch_aliases_for(
         catalog,
-        root,
+        &catalog.canonical(root),
         options.interface_dispatch,
         options.superclass_dispatch,
         cancel,
     )
+}
+
+// Use the very same override and visibility rules for hints and edges.
+// Only show real loaded declarations as navigation targets.
+fn dispatch_hints(
+    catalog: &Catalog<'_>,
+    root: &str,
+    cancel: &AtomicBool,
+) -> Result<(Vec<String>, bool)> {
+    let dispatch = match dispatch_aliases_for(catalog, root, true, true, cancel) {
+        Ok(d) => d,
+        Err(_) => {
+            check_cancel(cancel)?;
+            return Ok((vec![], true));
+        }
+    };
+    let mut hints = BTreeSet::new();
+    for alias in dispatch.aliases {
+        check_cancel(cancel)?;
+        let target = catalog.canonical(&alias);
+        if target != root
+            && let Some(flags) = catalog.flags(&target)
+            && flags & 0xa == 0
+        {
+            hints.insert(target);
+        }
+    }
+    Ok((hints.into_iter().collect(), false))
+}
+
+#[cfg(test)]
+pub(super) fn fixture_targets<'a>(
+    classes: impl IntoIterator<Item = &'a DexClass>,
+    root: &str,
+    cancel: &'a AtomicBool,
+) -> Result<(Vec<String>, bool)> {
+    dispatch_hints(&Catalog::new(classes, cancel)?, root, cancel)
 }
 
 /// Package of a dotted class name; the empty string for the default package.
@@ -836,6 +954,31 @@ fn dispatch_aliases_for(
     // still pending: an interface may declare the member they inherit.
     if superclasses {
         aliases.extend(pending);
+    }
+    // A subclass can introduce an interface while inheriting its public
+    // implementation from this class. Stop at overrides, including abstract
+    // ones, since those branches can no longer select this implementation.
+    if interfaces && method.access_flags & 1 != 0 && class.access_flags & 0x10 == 0 {
+        let mut pending = VecDeque::from([owner_name.to_owned()]);
+        let mut visited = HashSet::new();
+        while let Some(receiver) = pending.pop_front() {
+            check_cancel(cancel)?;
+            if !visited.insert(receiver.clone()) {
+                continue;
+            }
+            ensure!(visited.len() <= 16_384, BUDGET);
+            for child in catalog.subclasses(&receiver) {
+                check_cancel(cancel)?;
+                if catalog.flags(&format!("{child}.{member}")).is_some() {
+                    continue;
+                }
+                if let Some(subclass) = catalog.class(&child) {
+                    interface_queue.extend(subclass.interfaces.iter().cloned());
+                    ensure!(interface_queue.len() <= 4096, BUDGET);
+                    pending.push_back(child);
+                }
+            }
+        }
     }
     while let Some(descriptor) = interface_queue.pop_front() {
         check_cancel(cancel)?;
@@ -985,6 +1128,7 @@ impl SemanticEdge {
 struct SemanticReport {
     expanded: usize,
     skipped: usize,
+    budget_skips: usize,
     samples: Vec<Value>,
 }
 impl SemanticReport {
@@ -1001,97 +1145,131 @@ impl SemanticReport {
                 .push(json!({"method_id":method,"reason":reason}));
         }
     }
-    fn json(&self, enabled: bool) -> Value {
+    fn json(&self, enabled: bool, limit: usize) -> Value {
         if !enabled {
             return json!({"enabled":false});
         }
         json!({"enabled":true,"kinds":Self::KINDS,"complete":self.skipped == 0,"methods_expanded":self.expanded,
-            "methods_skipped":self.skipped,"skipped_samples":self.samples,"sample_limit":ScanFailures::SAMPLE_LIMIT,"method_budget":Self::METHOD_LIMIT,
-            "semantics":"Opt-in labelled edges that no DEX invoke states directly, produced for every traversed method of a caller query and never replacing declared calls. lambda_creation: a new-instance of a callback class (synthetic, anonymous $N, Lambda-named, extending a Kotlin lambda/continuation base, or implementing FlowCollector/Kotlin Function*/SuspendFunction/Continuation) links the allocating method to each concrete instance method of that class; the allocation is exact, the callback relationship is inferred. possible_interface_dispatch and possible_virtual_dispatch: invoke-interface or invoke-virtual sites whose raw target names the traversed member on an interface or unloaded supertype of its class, or on a loaded superclass whose declaration the traversed method overrides under runtime access rules (a final or foreign-package package-private declaration ends the superclass walk; a private or static one excludes only the classes resolving to it). Not covered: invoke-custom (indy) lambdas, named listener classes without those markers, reflection, LiveData/RxJava value delivery, dependency-injection factories, Intent, Handler or executor delivery. complete=false when the method budget or an ancestry budget skipped a method; skipped_samples lists them."})
+            "methods_skipped":self.skipped,"skipped_samples":self.samples,"sample_limit":ScanFailures::SAMPLE_LIMIT,"method_budget":limit,"budget_skips": self.budget_skips,
+            "retry_with_semantic_method_limit":(self.budget_skips > 0 && limit < NODE_LIMIT).then_some(NODE_LIMIT),
+            "semantics":"Opt-in labelled edges that no DEX invoke states directly, produced for every traversed method of a caller query and never replacing declared calls. lambda_creation: an allocation links to a recognized callback entry signature, including Runnable, Callable, Kotlin functions, continuations, Flow collectors and matching abstract contracts on generated carriers. The allocation is exact and execution is inferred. possible_interface_dispatch and possible_virtual_dispatch: invoke-interface or invoke-virtual sites whose raw target names the traversed member on an interface of its class or of a subclass inheriting this implementation, on an unloaded supertype, or on a loaded superclass whose declaration the traversed method overrides under runtime access rules (a final or foreign-package package-private declaration ends the superclass walk; a private or static one excludes only the classes resolving to it). Not covered: invoke-custom (indy) lambdas, named listener classes without those markers, reflection, LiveData/RxJava value delivery, dependency-injection factories, Intent, Handler or executor delivery. complete=false when the method budget or an ancestry budget skipped a method; skipped_samples lists them."})
     }
 }
 
-const LAMBDA_BASES: [&str; 5] = [
-    "kotlin.jvm.internal.Lambda",
+const SUSPEND_BASES: [&str; 4] = [
     "kotlin.coroutines.jvm.internal.SuspendLambda",
     "kotlin.coroutines.jvm.internal.RestrictedSuspendLambda",
     "kotlin.coroutines.jvm.internal.ContinuationImpl",
     "kotlin.coroutines.jvm.internal.BaseContinuationImpl",
 ];
 
-fn callback_interface_marker(interface_name: &str) -> Option<&'static str> {
-    if interface_name == "kotlinx.coroutines.flow.FlowCollector" {
-        return Some("kotlin_flow_collector");
-    }
-    if interface_name == "kotlin.jvm.internal.FunctionBase"
-        || interface_name
-            .strip_prefix("kotlin.jvm.functions.Function")
-            .is_some_and(|suffix| {
-                suffix == "N" || (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
-            })
-    {
-        return Some("kotlin_function_interface");
-    }
-    if matches!(
-        interface_name,
-        "kotlin.coroutines.jvm.internal.SuspendFunction" | "kotlin.coroutines.Continuation"
-    ) {
-        return Some("kotlin_continuation_interface");
-    }
-    None
-}
-
-/// Classes whose instance methods run as callbacks after construction rather
-/// than through a direct invoke from application code, with the marker matched.
-fn callback_class(catalog: &Catalog<'_>, class: &DexClass) -> Option<&'static str> {
-    if class.access_flags & 0x1000 != 0 {
-        return Some("synthetic_class");
-    }
+// A generated class name is only a carrier hint. Require an actual
+// callback entry point, including its overload, before following allocations.
+fn callback_entry(
+    catalog: &Catalog<'_>,
+    class: &DexClass,
+    member: &str,
+) -> Result<Option<&'static str>> {
     let name = crate::native_engine::disassembly::type_name(&class.descriptor);
-    let simple = name.rsplit('.').next().unwrap_or(&name);
-    if let Some((_, tail)) = simple.rsplit_once('$')
-        && !tail.is_empty()
-        && tail.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Some("anonymous_class");
-    }
-    if simple.contains("Lambda") {
-        return Some("lambda_named_class");
-    }
-    // Never classify an Android manifest component as a callback carrier.
     if component(name.clone(), |n| catalog.parent(n)).is_some() {
-        return None;
+        return Ok(None);
     }
-    // Walk loaded superclasses (bounded) so R8-minified intermediate bases like
-    // `f0b extends iq9 (SuspendLambda)` still match Kotlin lambda/Flow/coroutine markers.
-    let mut current = Some(class);
-    let mut seen = HashSet::from([name]);
-    for _ in 0..8 {
-        let Some(cls) = current else { break };
-        for iface in &cls.interfaces {
-            let iface_name = crate::native_engine::disassembly::type_name(iface);
-            if let Some(marker) = callback_interface_marker(&iface_name) {
-                return Some(marker);
+    let simple = name.rsplit('.').next().unwrap_or(&name);
+    let marker = if class.access_flags & 0x1000 != 0 {
+        Some("synthetic_class")
+    } else if simple
+        .rsplit_once('$')
+        .is_some_and(|(_, tail)| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()))
+    {
+        Some("anonymous_class")
+    } else if simple.contains("Lambda") {
+        Some("lambda_named_class")
+    } else {
+        None
+    };
+    let mut pending = VecDeque::new();
+    let enqueue = |pending: &mut VecDeque<_>, c: &DexClass| {
+        pending.extend(c.interfaces.iter().cloned());
+        pending.extend(
+            c.superclass
+                .iter()
+                .filter(|s| s.as_ref() != "Ljava/lang/Object;")
+                .cloned(),
+        );
+    };
+    enqueue(&mut pending, class);
+    let mut seen = HashSet::new();
+    let mut function_marker = None;
+    let mut suspend = false;
+    while let Some(descriptor) = pending.pop_front() {
+        check_cancel(catalog.cancel)?;
+        if !seen.insert(descriptor.clone()) {
+            continue;
+        }
+        ensure!(
+            seen.len() <= 256 && pending.len() <= 4096,
+            "Callback ancestry exceeds budget"
+        );
+        let parent = crate::native_engine::disassembly::type_name(&descriptor);
+        let known = match parent.as_str() {
+            "java.lang.Runnable" if member == "run()V" => Some("runnable"),
+            "java.util.concurrent.Callable" if member == "call()Ljava/lang/Object;" => {
+                Some("callable")
+            }
+            "kotlinx.coroutines.flow.FlowCollector"
+                if member
+                    == "emit(Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;" =>
+            {
+                Some("kotlin_flow_collector")
+            }
+            "kotlin.coroutines.Continuation" if member == "resumeWith(Ljava/lang/Object;)V" => {
+                Some("kotlin_continuation_interface")
+            }
+            _ => None,
+        };
+        if known.is_some() {
+            return Ok(marker.or(known));
+        }
+        if let Some(arity) = parent.strip_prefix("kotlin.jvm.functions.Function") {
+            function_marker = Some("kotlin_function_interface");
+            if let Some(n) = arity.parse::<usize>().ok().filter(|&n| n <= 22)
+                && member
+                    == format!(
+                        "invoke({})Ljava/lang/Object;",
+                        "Ljava/lang/Object;".repeat(n)
+                    )
+            {
+                return Ok(marker.or(function_marker));
+            }
+            if arity == "N" && member == "invoke([Ljava/lang/Object;)Ljava/lang/Object;" {
+                return Ok(marker.or(function_marker));
             }
         }
-        let Some(parent_desc) = cls.superclass.as_deref() else {
-            break;
-        };
-        let parent_name = crate::native_engine::disassembly::type_name(parent_desc);
-        if LAMBDA_BASES.contains(&parent_name.as_str()) {
-            return Some("kotlin_lambda_base");
+        if SUSPEND_BASES.contains(&parent.as_str())
+            || parent == "kotlin.coroutines.jvm.internal.SuspendFunction"
+        {
+            suspend = true;
         }
-        if parent_name == "java.lang.Object" || !seen.insert(parent_name.clone()) {
-            break;
+        if let Some(base) = catalog.class(&parent) {
+            if marker.is_some()
+                && catalog
+                    .flags(&format!("{parent}.{member}"))
+                    .is_some_and(|flags| flags & 0x40a == 0x400)
+            {
+                return Ok(marker);
+            }
+            enqueue(&mut pending, base);
         }
-        current = catalog.class(&parent_name);
     }
-    None
+    if suspend && member == "invokeSuspend(Ljava/lang/Object;)Ljava/lang/Object;" {
+        return Ok(marker.or(function_marker).or(Some("kotlin_lambda_base")));
+    }
+    Ok(None)
 }
 
 /// Semantic producers for one traversed method: ancestor-typed invokes that may
 /// run it as an override, and allocations of its class when that class is a
-/// callback carrier. `lambda_creators_only` keeps the allocation producer alone.
+/// callback carrier. The GUI can request either producer independently.
 fn semantic_into(
     catalog: &Catalog<'_>,
     method: &str,
@@ -1101,12 +1279,13 @@ fn semantic_into(
     report: &mut SemanticReport,
 ) -> Result<Vec<SemanticEdge>> {
     let mut edges = Vec::new();
-    if report.expanded >= SemanticReport::METHOD_LIMIT {
+    if report.expanded >= options.semantic_limit {
+        report.budget_skips += 1;
         report.skip(method, "semantic method budget reached");
         return Ok(edges);
     }
     report.expanded += 1;
-    let dispatch = if options.lambda_creators_only {
+    let dispatch = if !options.include_dispatch {
         Ok(None)
     } else {
         dispatch_aliases_for(catalog, method, true, true, cancel).map(Some)
@@ -1145,14 +1324,23 @@ fn semantic_into(
             report.skip(method, &format!("{error:#}"));
         }
     }
-    if let Some((owner_name, class)) =
-        owner(method).and_then(|name| Some((name, catalog.class(name)?)))
+    if options.include_creators
+        && let Some((owner_name, class)) =
+            owner(method).and_then(|name| Some((name, catalog.class(name)?)))
         && let Some(position) = catalog.method_position(method)
-        && let Some(marker) = callback_class(catalog, class)
     {
         let member = &method[owner_name.len() + 1..];
         let declared = &class.methods[position];
         if !member.starts_with('<') && declared.access_flags & 0x40a == 0 {
+            let marker = match callback_entry(catalog, class, member) {
+                Ok(Some(marker)) => marker,
+                Ok(None) => return Ok(edges),
+                Err(error) => {
+                    check_cancel(cancel)?;
+                    report.skip(method, &error.to_string());
+                    return Ok(edges);
+                }
+            };
             for allocation in lookup.allocators(catalog, owner_name)? {
                 edges.push(SemanticEdge {
                     from: allocation.method.clone(),
@@ -1285,6 +1473,7 @@ struct Traversal {
     semantic: Vec<SemanticEdge>,
     report: SemanticReport,
     failures: ScanFailures,
+    grouped: HashMap<(String, String), usize>,
     /// Number of declared sites; higher indexes into `keys` are semantic edges.
     declared: usize,
     /// Canonical (caller, callee) pair per declared site or semantic edge.
@@ -1312,6 +1501,7 @@ fn traverse(
     // Outgoing queries scan only reachable bodies. Reverse traversal needs the
     // project-wide call index, independently of graph projection limits.
     let mut scan = ScanFailures::default();
+    let mut grouped = HashMap::new();
     let mut report = SemanticReport::default();
     let mut semantic = Vec::new();
     let (mut sites, failures) = if let Some(provided) = provided {
@@ -1319,12 +1509,12 @@ fn traverse(
         report = provided.report;
         (provided.sites, provided.failures)
     } else if options.direction == "callees" {
-        let sites = callee_sites(catalog, &root_key, options.depth, cancel, &mut scan)?;
+        let sites = callee_sites(catalog, &root_key, options, cancel, &mut scan, &mut grouped)?;
         (sites, scan)
     } else {
         let mut sites = Vec::new();
         let mut allocations = Vec::new();
-        for class in catalog.classes.values() {
+        for (_, class) in catalog.entries() {
             check_cancel(cancel)?;
             for method in &class.methods {
                 let (calls, allocated) = scan_method(class, method, cancel, &mut scan)?;
@@ -1444,6 +1634,7 @@ fn traverse(
         semantic,
         report,
         failures,
+        grouped,
         declared,
         keys,
         canonical_cache,
@@ -1471,7 +1662,7 @@ fn project_graph(
     cancel: &AtomicBool,
 ) -> Result<GraphProjection> {
     let (dispatch_targets, dispatch_targets_truncated) =
-        dispatch_targets_with(|name| catalog.class(name), root, cancel)?;
+        dispatch_hints(catalog, &traversal.root_key, cancel)?;
     let mut methods: Vec<_> = traversal
         .depths
         .iter()
@@ -1482,18 +1673,26 @@ fn project_graph(
     methods.insert(0, (traversal.root_key.clone(), 0));
     let matching_nodes = methods.len();
     let matching_keys: HashSet<_> = methods.iter().map(|(method, _)| method.as_str()).collect();
-    let mut counts: BTreeMap<(String, String), (usize, usize)> = BTreeMap::new();
+    let mut counts: BTreeMap<(String, String), (usize, usize, usize)> = BTreeMap::new();
     for &i in &traversal.traversed_sites {
         check_cancel(cancel)?;
         let (from, to) = &traversal.keys[i];
         if matching_keys.contains(from.as_str()) && matching_keys.contains(to.as_str()) {
-            let entry = counts
-                .entry((from.clone(), to.clone()))
-                .or_insert((0usize, 0usize));
+            let entry = counts.entry((from.clone(), to.clone())).or_default();
             if i < traversal.declared {
-                entry.0 += 1;
+                entry.0 += traversal
+                    .grouped
+                    .get(&traversal.keys[i])
+                    .copied()
+                    .unwrap_or(1);
             } else {
                 entry.1 += 1;
+                if matches!(
+                    traversal.semantic[i - traversal.declared].evidence,
+                    Evidence::Invoke(_)
+                ) {
+                    entry.2 += 1;
+                }
             }
         }
     }
@@ -1505,6 +1704,7 @@ fn project_graph(
         .map(|(i, (method, _))| (method.clone(), i))
         .collect();
     let mut graph = CallGraph {
+        direction: Direction::parse(options.direction).context("Invalid direction")?,
         dispatch_targets,
         dispatch_targets_truncated,
         ..Default::default()
@@ -1518,7 +1718,7 @@ fn project_graph(
             depth,
         });
     }
-    for ((from, to), (sites, inferred)) in counts {
+    for ((from, to), (sites, inferred, dispatch)) in counts {
         if let (Some(&from), Some(&to)) = (indices.get(&from), indices.get(&to)) {
             if graph.edges.len() == EDGE_LIMIT {
                 break;
@@ -1528,6 +1728,7 @@ fn project_graph(
                 to,
                 sites,
                 inferred,
+                dispatch,
             });
         }
     }
@@ -1567,11 +1768,11 @@ fn query_catalog_with_sites(
         "filter_semantics":"Filters select canonical neighbor declarations after traversal; they do not prune traversal. Compact records match the neighbor in the requested traversal direction. Graph nodes retain matching declarations plus the root; edges connect retained nodes. package_prefix and class_name accept dotted, slash or descriptor forms; a trailing dot is ignored.",
         "annotation_semantics":"Exact DEX descriptor or fully qualified type name on the class or method declaration; combined filters use AND.",
         "component_semantics":"Static superclass ancestry classification.",
-        "semantic_edges":t.report.json(options.semantic_edges),
+        "semantic_edges":t.report.json(options.semantic_edges, options.semantic_limit),
         "analysis":if options.semantic_edges {
-            "static DEX declared calls plus labelled semantic edges (lambda_creation from new-instance allocations of callback classes; possible_interface_dispatch and possible_virtual_dispatch from supertype-typed invokes) for every traversed method; inherited aliases resolved through known superclasses; no reflection, Intent target, invoke-custom (lambda) target or data-flow inference"
+            "static DEX declared calls plus labelled semantic edges (lambda_creation from new-instance allocations of callback classes; possible_interface_dispatch and possible_virtual_dispatch from supertype-typed invokes) for every traversed method; inherited aliases resolved through loaded classes and unique most-specific interfaces; no reflection, Intent target, invoke-custom (lambda) target or data-flow inference"
         } else {
-            "static DEX declared calls; inherited aliases resolved through known superclasses (not through interface default methods); no runtime dispatch, reflection, Intent target or invoke-custom (lambda) target inference"
+            "static DEX declared calls; inherited aliases resolved through loaded classes and unique most-specific interfaces; no runtime dispatch, reflection, Intent target or invoke-custom (lambda) target inference"
         }
     });
     let mut result = metadata;
@@ -1655,13 +1856,13 @@ fn query_catalog_with_sites(
             };
             if compact {
                 return json!({"caller_method_id":site.caller,
-                    "callee_method_id":if inferred { root } else { &site.callee },
+                    "callee_method_id":if inferred { root_key } else { &site.callee },
                     "depth":depth, "relationship":relationship});
             }
             let mut row = record(site, depth, &t.canonical_cache[&site.callee]);
             row["relationship"] = json!(relationship);
             if inferred {
-                row["possible_implementation_method_id"] = json!(root);
+                row["possible_implementation_method_id"] = json!(root_key);
             }
             row
         };
@@ -1687,7 +1888,7 @@ fn query_catalog_with_sites(
         result["dispatch_superclass_stop"] = json!(t.dispatch.stopped_at);
         if !compact {
             result["dispatch_expansion_semantics"] = json!(
-                "applied: invoke-virtual/invoke-interface sites whose raw target names the root member on a supertype of the root class (declaring or not) are added as possible dispatch. Superclasses count only while the root overrides their declarations under runtime rules. The first loaded superclass declaration the root does not override is named in dispatch_superclass_stop: neither it nor the non-declaring superclasses below it are inferred, because an invoke on any of them resolves to that declaration. A final or foreign-package package-private declaration also excludes every superclass above it (it holds their vtable slot); a private or static declaration is a direct method, so superclasses above it stay possible. Unloaded superclasses and interfaces anywhere in the ancestry remain possible. invoke-super, direct and static calls and sibling or unrelated receiver types are never added. skipped_*: no inference because the root is not a concrete instance method declared by its own loaded class."
+                "applied: invoke-virtual/invoke-interface sites whose raw target names the resolved member on a supertype or an interface introduced by a subclass inheriting the implementation are added as possible dispatch. Superclasses count only while the root overrides their declarations under runtime rules. The first loaded superclass declaration the root does not override is named in dispatch_superclass_stop: neither it nor the non-declaring superclasses below it are inferred, because an invoke on any of them resolves to that declaration. A final or foreign-package package-private declaration also excludes every superclass above it (it holds their vtable slot); a private or static declaration is a direct method, so superclasses above it stay possible. Unloaded superclasses and interfaces anywhere in the ancestry remain possible. invoke-super, direct and static calls and sibling or unrelated receiver types are never added. skipped_*: the resolved target has no loaded concrete instance declaration."
             );
         }
         let mut hash = Sha256::new();
@@ -1732,7 +1933,7 @@ fn query_catalog_with_sites(
         matching_nodes,
         matching_edges,
     } = project_graph(&catalog, &t, root, &options, cancel)?;
-    let masks = graph.component_reachability();
+    let masks = graph.component_masks();
     let kinds = |mask: u8| {
         ["Activity", "Service", "Receiver", "Provider"]
             .into_iter()
@@ -1740,9 +1941,9 @@ fn query_catalog_with_sites(
             .filter_map(|(i, kind)| ((mask & (1 << i)) != 0).then_some(kind))
             .collect::<Vec<_>>()
     };
-    result["nodes"] = json!(graph.nodes.iter().enumerate().map(|(i,n)| json!({"id":i,"method_id":n.method,"depth":n.depth,"component":n.component.map(|c| c.label()),"available":n.available,"reachable_components":kinds(masks[i])})).collect::<Vec<_>>());
+    result["nodes"] = json!(graph.nodes.iter().enumerate().map(|(i,n)| json!({"id":i,"method_id":n.method,"depth":n.depth,"component":n.component.map(|c| c.label()),"available":n.available,"reachable_components":kinds(masks.node(i))})).collect::<Vec<_>>());
     result["edges"] = json!(graph.edges.iter().map(|e| {
-        let mut edge = json!({"from":e.from,"to":e.to,"call_sites":e.sites,"highlighted":masks[e.to] != 0,"reachable_components":kinds(masks[e.to])});
+        let mut edge = json!({"from":e.from,"to":e.to,"call_sites":e.sites,"highlighted":masks.edge(e) != 0,"reachable_components":kinds(masks.edge(e))});
         if options.semantic_edges {
             edge["semantic_edges"] = json!(e.inferred);
         }
@@ -1760,7 +1961,7 @@ fn query_catalog_with_sites(
         "Related ancestor declarations are possible dispatch entry points; query their callers separately."
     );
     result["node_id_semantics"] = json!(
-        "Non-root method_id values are declaring methods resolved through known superclasses; the root keeps the requested id and resolves to resolved_root_method_id. call_sites counts raw DEX invokes between the two declarations."
+        "Non-root method_id values resolve to declaring classes or unique most-specific interfaces; the root keeps the requested id and resolves to resolved_root_method_id. call_sites counts raw DEX invokes between the two declarations."
     );
     check_cancel(cancel)?;
     Ok(result)
@@ -2461,6 +2662,26 @@ mod tests {
         let mut middle = class("app.Middle", None, vec![("run", vec![], vec![])]);
         middle.methods[0].code.as_mut().unwrap().instructions = vec![0x0071, u16::MAX, 0];
         let classes = vec![root, middle];
+        let cancel = AtomicBool::new(false);
+        let cache = Cache::default();
+        for (direction, expected) in [
+            (Direction::Callers, 2),
+            (Direction::Both, 2),
+            (Direction::Callees, 1),
+        ] {
+            let gui = graph_cached_catalog(
+                Catalog::new(&classes, &cancel).unwrap(),
+                "app.Root.run()V",
+                2,
+                direction,
+                false,
+                &cancel,
+                &cache,
+            )
+            .unwrap();
+            assert_eq!(gui.coverage.undecodable_methods, expected);
+            assert!(gui.truncated && !gui.coverage.limit_reached);
+        }
         // Direct callee queries decode only the root body, which is valid.
         let direct = run(
             &classes,
@@ -3113,19 +3334,16 @@ mod tests {
         );
         assert_eq!(plain["dispatch_expansion"], "not_requested");
         assert_eq!(plain["matching_total"], 1);
-        // A root its class does not declare resolves to the declaring ancestor
-        // and performs no dispatch inference; every invoke resolving there is exact.
+        // An inherited root expands through its declaring ancestor. Invokes
+        // already resolved there stay exact. The framework call is possible.
         let inherited = both(
             "p.Intermediate.run()V",
             json!({"projection":"call_sites","direction":"callers","dispatch_through_interfaces":true,"dispatch_through_superclasses":true}),
         );
-        assert_eq!(
-            inherited["dispatch_expansion"],
-            "skipped_root_not_declared_in_its_class"
-        );
+        assert_eq!(inherited["dispatch_expansion"], "applied");
         assert_eq!(inherited["resolved_root_method_id"], "p.Base.run()V");
         assert_eq!(inherited["exact_matching_total"], 4);
-        assert_eq!(inherited["possible_dispatch_total"], 0);
+        assert_eq!(inherited["possible_dispatch_total"], 1);
         let external = both(
             "unknown.Ext.run()V",
             json!({"projection":"call_sites","direction":"callers","dispatch_through_superclasses":true}),
@@ -3143,7 +3361,8 @@ mod tests {
             abstract_root["dispatch_expansion"],
             "skipped_interface_or_abstract_root"
         );
-        assert_eq!(abstract_root["matching_total"], 1);
+        // Both the explicit interface and its inheriting subinterface resolve here.
+        assert_eq!(abstract_root["matching_total"], 2);
     }
 
     /// Splice a `new-instance` of `target` before the final return of a fixture method.
@@ -3195,6 +3414,277 @@ mod tests {
             vec![("go", vec![], vec!["app.Bus.fire()V"])],
         );
         vec![outer, callback, listener, sink, bus, scheduler]
+    }
+
+    #[test]
+    fn default_interface_body_is_traversed_and_reverse_index_keeps_raw_evidence() {
+        let mut contract = class(
+            "a.Default",
+            None,
+            vec![("draw", vec![], vec!["a.Log.hit()V"])],
+        );
+        contract.access_flags = 0x601;
+        contract.methods[0].access_flags = 1;
+        let mut sub = class("a.Sub", None, vec![]);
+        sub.access_flags = 0x601;
+        sub.interfaces = vec!["La/Default;".into()];
+        let mut view = class("a.View", None, vec![]);
+        view.interfaces = vec!["La/Sub;".into()];
+        let mut call = class(
+            "a.Use",
+            None,
+            vec![("display", vec![], vec!["a.View.draw()V"])],
+        );
+        call.methods[0].code.as_mut().unwrap().instructions[1] = 0x106e;
+        let classes = [contract, sub, view, call];
+        let cancel = AtomicBool::new(false);
+        let lookup = Catalog::new(&classes, &cancel).unwrap();
+        let short =
+            crate::method_lookup::select_graph_short("a.View.draw", |name| lookup.class(name))
+                .unwrap();
+        assert_eq!(short.method_id, "a.Default.draw()V");
+        let named = crate::method_lookup::graph_choices("a.View", "draw", Some("()V"), |name| {
+            lookup.class(name)
+        })
+        .unwrap();
+        assert_eq!(named["()V"], "a.Default.draw()V");
+        let cache = Cache::default();
+        for direction in [Direction::Callees, Direction::Both] {
+            let g = graph_cached_catalog(
+                Catalog::new(&classes, &cancel).unwrap(),
+                "a.Use.display()V",
+                2,
+                direction,
+                false,
+                &cancel,
+                &cache,
+            )
+            .unwrap();
+            assert_eq!(g.nodes[1].method, "a.Default.draw()V");
+            assert!(g.nodes[1].available);
+            assert_eq!(g.nodes[2].method, "a.Log.hit()V");
+        }
+        let args = json!({"direction":"callers","projection":"call_sites"});
+        let data = query_cached_catalog(
+            Catalog::new(&classes, &cancel).unwrap(),
+            "a.Default.draw()V",
+            &args,
+            &cancel,
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(data["matching_total"], 1);
+        assert_eq!(
+            data["call_sites"][0]["raw_callee_method_id"],
+            "a.View.draw()V"
+        );
+        assert_eq!(
+            data["call_sites"][0]["resolved_callee_method_id"],
+            "a.Default.draw()V"
+        );
+        let mut ambiguous = Vec::from(classes);
+        let mut other = class("a.Other", None, vec![("draw", vec![], vec![])]);
+        other.access_flags = 0x601;
+        other.methods[0].access_flags = 1;
+        ambiguous.push(other);
+        ambiguous[2].interfaces.push("La/Other;".into());
+        let ambiguous_catalog = Catalog::new(&ambiguous, &cancel).unwrap();
+        assert_eq!(
+            ambiguous_catalog.canonical("a.View.draw()V"),
+            "a.View.draw()V"
+        );
+        assert_eq!(
+            ambiguous_catalog.canonical("a.View.<init>()V"),
+            "a.View.<init>()V"
+        );
+    }
+
+    #[test]
+    fn inherited_implementation_uses_subclass_interfaces_and_stops_at_overrides() {
+        let mut parent = class("a.Base", None, vec![("run", vec![], vec![])]);
+        parent.methods[0].access_flags = 1;
+        let mut child = class("a.Child", Some("a.Base"), vec![]);
+        child.interfaces = vec!["La/Action;".into()];
+        let mut sibling = class("a.Sibling", Some("a.Base"), vec![("run", vec![], vec![])]);
+        sibling.interfaces = vec!["La/Other;".into()];
+        sibling.methods[0].access_flags = 1;
+        let mut action = class("a.Action", None, vec![("run", vec![], vec![])]);
+        action.access_flags = 0x601;
+        action.methods[0].access_flags = 0x401;
+        action.methods[0].code = None;
+        let mut caller = class(
+            "a.Use",
+            None,
+            vec![(
+                "both",
+                vec![],
+                vec![
+                    "a.Action.run()V",
+                    "a.Other.run()V",
+                    "a.Child.run()V",
+                    "a.Base.run()V",
+                ],
+            )],
+        );
+        let code = caller.methods[0].code.as_mut().unwrap();
+        for (i, op) in [0x1072, 0x1072, 0x106e, 0x106e].into_iter().enumerate() {
+            code.instructions[4 * i + 1] = op;
+        }
+        let classes = [parent, child, sibling, action, caller];
+        let cancel = AtomicBool::new(false);
+        let cache = Cache::default();
+        for direction in [Direction::Callees, Direction::Both] {
+            let g = graph_cached_catalog(
+                Catalog::new(&classes, &cancel).unwrap(),
+                "a.Use.both()V",
+                1,
+                direction,
+                false,
+                &cancel,
+                &cache,
+            )
+            .unwrap();
+            assert!(!g.nodes.iter().any(|node| node.method == "a.Child.run()V"));
+            let base = g
+                .nodes
+                .iter()
+                .position(|node| node.method == "a.Base.run()V")
+                .unwrap();
+            assert_eq!(
+                g.edges.iter().find(|edge| edge.to == base).unwrap().sites,
+                2
+            );
+        }
+        for root in ["a.Base.run()V", "a.Child.run()V"] {
+            let args = json!({"direction":"callers","projection":"call_sites","dispatch_through_interfaces":true});
+            let data = query_cached_catalog(
+                Catalog::new(&classes, &cancel).unwrap(),
+                root,
+                &args,
+                &cancel,
+                &cache,
+            )
+            .unwrap();
+            assert_eq!(data["possible_dispatch_total"], 1);
+            assert_eq!(data["exact_matching_total"], 2);
+            assert_eq!(
+                data["call_sites"][0]["raw_callee_method_id"],
+                "a.Action.run()V"
+            );
+            assert_eq!(
+                data["call_sites"][0]["possible_implementation_method_id"],
+                "a.Base.run()V"
+            );
+            let g = graph_cached_catalog(
+                Catalog::new(&classes, &cancel).unwrap(),
+                root,
+                1,
+                Direction::Callers,
+                Expansion {
+                    possible_dispatch: true,
+                    ..Default::default()
+                },
+                &cancel,
+                &cache,
+            )
+            .unwrap();
+            assert_eq!(g.nodes[0].method, "a.Base.run()V");
+            assert_eq!(g.dispatch_targets, ["a.Action.run()V"]);
+            assert_eq!(
+                (g.edges[0].sites, g.edges[0].dispatch, g.edges[0].inferred),
+                (2, 1, 1)
+            );
+        }
+        let mut foreign = class("x.Foreign", None, vec![("run", vec![], vec![])]);
+        foreign.methods[0].access_flags = 0;
+        let mut other = class("y.Other", Some("x.Foreign"), vec![("run", vec![], vec![])]);
+        other.methods[0].access_flags = 1;
+        assert!(
+            fixture_targets([&foreign, &other], "y.Other.run()V", &cancel)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn allocations_reach_callback_entries_only_even_on_generated_classes() {
+        let mut host = class("a.Host", None, vec![("make", vec![], vec![])]);
+        allocate(&mut host, 0, "a.PassiveLambda");
+        let mut worker = class(
+            "a.PassiveLambda",
+            None,
+            vec![
+                ("run", vec![], vec![]),
+                ("run", vec!["I"], vec![]),
+                ("unrelated", vec![], vec![]),
+            ],
+        );
+        for m in &mut worker.methods {
+            m.access_flags = 1;
+        }
+        worker.interfaces = vec!["Ljava/lang/Runnable;".into()];
+        let classes = [host, worker];
+        let cancel = AtomicBool::new(false);
+        let cache = Cache::default();
+        for (member, count) in [("run()V", 1), ("run(I)V", 0), ("unrelated()V", 0)] {
+            let root = format!("a.PassiveLambda.{member}");
+            let g = graph_cached_catalog(
+                Catalog::new(&classes, &cancel).unwrap(),
+                &root,
+                1,
+                Direction::Callers,
+                true,
+                &cancel,
+                &cache,
+            )
+            .unwrap();
+            assert_eq!(g.edges.len(), count);
+            let semantic = run(
+                &classes,
+                &root,
+                json!({"direction":"callers","projection":"compact","semantic_edges":true}),
+            );
+            assert_eq!(semantic["semantic_edge_total"], count);
+        }
+    }
+
+    #[test]
+    fn caller_and_bidirectional_component_highlights_follow_the_correct_side() {
+        let classes = [
+            class(
+                "a.Screen",
+                Some("android.app.Activity"),
+                vec![("tap", vec![], vec!["a.Helper.step()V"])],
+            ),
+            class(
+                "a.Helper",
+                None,
+                vec![("step", vec![], vec!["a.Marker.clicked()V"])],
+            ),
+            class("a.Marker", None, vec![("clicked", vec![], vec![])]),
+            class(
+                "a.Unrelated",
+                None,
+                vec![("other", vec![], vec!["a.Marker.clicked()V"])],
+            ),
+        ];
+        for direction in ["callers", "both"] {
+            let v = run(
+                &classes,
+                "a.Marker.clicked()V",
+                json!({"direction":direction,"depth":2}),
+            );
+            assert_eq!(v["nodes"][0]["reachable_components"], json!(["Activity"]));
+            assert_eq!(v["edges"].as_array().unwrap().len(), 3);
+            for edge in v["edges"].as_array().unwrap() {
+                let from = edge["from"].as_u64().unwrap() as usize;
+                assert_eq!(
+                    edge["highlighted"],
+                    v["nodes"][from]["method_id"] != "a.Unrelated.other()V"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3551,6 +4041,38 @@ mod tests {
         );
         assert_eq!(result["semantic_edges"]["methods_skipped"], 3);
         assert_eq!(
+            result["semantic_edges"]["retry_with_semantic_method_limit"],
+            NODE_LIMIT
+        );
+        let extended = run(
+            &wide,
+            "c.Root.m()V",
+            json!({"direction":"callers","depth":2,"semantic_edges":true,"semantic_method_limit":NODE_LIMIT}),
+        );
+        assert_eq!(extended["semantic_edges"]["complete"], true);
+        assert_eq!(extended["edges"], result["edges"]);
+        let cancel = AtomicBool::new(false);
+        let cache = Cache::default();
+        for extended in [false, true] {
+            let g = graph_cached_catalog(
+                Catalog::new(&wide, &cancel).unwrap(),
+                "c.Root.m()V",
+                2,
+                Direction::Callers,
+                Expansion {
+                    lambda_creators: true,
+                    extended,
+                    ..Default::default()
+                },
+                &cancel,
+                &cache,
+            )
+            .unwrap();
+            assert_eq!(g.truncated, !extended);
+            assert_eq!(g.coverage.budget_skips, if extended { 0 } else { 3 });
+            assert!(!g.coverage.limit_reached);
+        }
+        assert_eq!(
             result["semantic_edges"]["skipped_samples"]
                 .as_array()
                 .unwrap()
@@ -3591,6 +4113,8 @@ mod tests {
         let mut f0b = class("f0b", Some("iq9"), vec![("invokeSuspend", vec![], vec![])]);
         f0b.interfaces = vec!["Lkotlin/jvm/functions/Function2;".into()];
         f0b.methods[0].access_flags = 1;
+        f0b.methods[0].parameters = vec!["Ljava/lang/Object;".into()];
+        f0b.methods[0].return_type = "Ljava/lang/Object;".into();
         allocate(&mut f0b, 0, "b0b");
 
         let mut b0b = class(
@@ -3600,12 +4124,19 @@ mod tests {
         );
         b0b.interfaces = vec!["Lkotlinx/coroutines/flow/FlowCollector;".into()];
         b0b.methods[0].access_flags = 1;
+        b0b.methods[0].parameters = vec![
+            "Ljava/lang/Object;".into(),
+            "Lkotlin/coroutines/Continuation;".into(),
+        ];
+        b0b.methods[0].return_type = "Ljava/lang/Object;".into();
 
         let sink = class("app.Sink", None, vec![("loadUrl", vec![], vec![])]);
 
         // Class extending minified SuspendLambda (`iq9`) with no direct interfaces still matches via superclass walk.
         let mut g0b = class("g0b", Some("iq9"), vec![("invokeSuspend", vec![], vec![])]);
         g0b.methods[0].access_flags = 1;
+        g0b.methods[0].parameters = vec!["Ljava/lang/Object;".into()];
+        g0b.methods[0].return_type = "Ljava/lang/Object;".into();
         let mut g_creator = class("app.Host", None, vec![("launch", vec![], vec![])]);
         allocate(&mut g_creator, 0, "g0b");
 
@@ -3617,6 +4148,7 @@ mod tests {
         );
         act.interfaces = vec!["Lkotlin/jvm/functions/Function0;".into()];
         act.methods[0].access_flags = 1;
+        act.methods[0].return_type = "Ljava/lang/Object;".into();
         let mut caller = class("app.Launcher", None, vec![("open", vec![], vec![])]);
         allocate(&mut caller, 0, "app.MainActivity");
 
@@ -3626,7 +4158,7 @@ mod tests {
 
         let creators = graph_cached_catalog(
             Catalog::new(&classes, &cancel).unwrap(),
-            "b0b.emit()V",
+            "b0b.emit(Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
             5,
             Direction::Callers,
             true,
@@ -3638,8 +4170,8 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "b0b.emit()V",
-                "f0b.invokeSuspend()V",
+                "b0b.emit(Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
+                "f0b.invokeSuspend(Ljava/lang/Object;)Ljava/lang/Object;",
                 "app.WebPageFragment.start()V"
             ]
         );
@@ -3648,10 +4180,14 @@ mod tests {
 
         // Both oracle and disk-indexed semantic_edges paths agree and record the exact markers.
         let args = json!({"direction":"callers","projection":"call_sites","depth":5,"semantic_edges":true});
-        let oracle = run(&classes, "b0b.emit()V", args.clone());
+        let oracle = run(
+            &classes,
+            "b0b.emit(Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
+            args.clone(),
+        );
         let mut indexed = query_cached_catalog(
             Catalog::new(&classes, &cancel).unwrap(),
-            "b0b.emit()V",
+            "b0b.emit(Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
             &args,
             &cancel,
             &cache,
@@ -3677,7 +4213,7 @@ mod tests {
         // Multi-hop superclass walk (`g0b -> iq9 -> FunctionBase/SuspendFunction`) matches without direct interfaces.
         let g_graph = graph_cached_catalog(
             Catalog::new(&classes, &cancel).unwrap(),
-            "g0b.invokeSuspend()V",
+            "g0b.invokeSuspend(Ljava/lang/Object;)Ljava/lang/Object;",
             2,
             Direction::Callers,
             true,
@@ -3686,12 +4222,18 @@ mod tests {
         )
         .unwrap();
         let g_names: Vec<_> = g_graph.nodes.iter().map(|n| n.method.as_str()).collect();
-        assert_eq!(g_names, vec!["g0b.invokeSuspend()V", "app.Host.launch()V"]);
+        assert_eq!(
+            g_names,
+            vec![
+                "g0b.invokeSuspend(Ljava/lang/Object;)Ljava/lang/Object;",
+                "app.Host.launch()V"
+            ]
+        );
 
         // Android Activity is excluded from callback_class even when implementing Function0.
         let act_graph = graph_cached_catalog(
             Catalog::new(&classes, &cancel).unwrap(),
-            "app.MainActivity.invoke()V",
+            "app.MainActivity.invoke()Ljava/lang/Object;",
             2,
             Direction::Callers,
             true,

@@ -8,6 +8,7 @@ use crate::native_engine::disassembly;
 
 #[derive(Clone, Copy)]
 pub(super) enum MemberLookup {
+    Graph,
     Method,
     DeclaredMethod,
     Field,
@@ -75,8 +76,15 @@ pub(super) fn named_member(
     let id_key = if method { "method_id" } else { "field_id" };
     let mut owner = requested_owner.to_owned();
     let mut seen = std::collections::HashSet::new();
-    let mut choices = std::collections::BTreeMap::new();
-    while seen.insert(owner.clone()) {
+    let graph = matches!(lookup, MemberLookup::Graph);
+    let mut choices = if graph {
+        crate::method_lookup::graph_choices(requested_owner, name, descriptor, |n| {
+            engine.dex_class(n)
+        })?
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    while !graph && seen.insert(owner.clone()) {
         ensure!(seen.len() <= 256, "Hierarchy exceeds lookup budget");
         let Some(c) = engine.dex_class(&owner) else {
             break;

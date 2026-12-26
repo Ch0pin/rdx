@@ -76,7 +76,7 @@ impl Cache {
         self.sites.store(0, Ordering::Relaxed);
         self.allocations.store(0, Ordering::Relaxed);
         self.undecodable.store(0, Ordering::Relaxed);
-        self.total.store(catalog.classes.len(), Ordering::Relaxed);
+        self.total.store(catalog.entries().len(), Ordering::Relaxed);
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Index::build(catalog, self)))
                 .map_err(|_| anyhow::anyhow!("Invoke index build panicked; retry request"))
@@ -189,7 +189,7 @@ impl Index {
         let mut targets = HashMap::new();
         let mut raw = HashSet::new();
         let mut failures = ScanFailures::default();
-        for (ci, (name, class)) in catalog.classes.iter().enumerate() {
+        for (ci, (name, class)) in catalog.entries().enumerate() {
             check_cancel(catalog.cancel)?;
             names.push(name.clone());
             for (mi, method) in class.methods.iter().enumerate() {

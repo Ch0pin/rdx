@@ -1751,6 +1751,14 @@ impl App {
         })
     }
     fn build_call_graph(&mut self, origin: crate::call_graph_window::Origin, ctx: &egui::Context) {
+        self.build_call_graph_with_budget(origin, false, ctx);
+    }
+    fn build_call_graph_with_budget(
+        &mut self,
+        origin: crate::call_graph_window::Origin,
+        extended: bool,
+        ctx: &egui::Context,
+    ) {
         self.call_graph.visible = true;
         if let Some(cancel) = self.call_graph.cancel.take() {
             cancel.store(true, Ordering::Relaxed);
@@ -1771,13 +1779,13 @@ impl App {
         self.call_graph.status = "Building call graph…".into();
         let cancel = Arc::new(AtomicBool::new(false));
         self.call_graph.cancel = Some(cancel.clone());
-        let (tx, generation, ctx, depth, direction, lambda_creators) = (
+        let (tx, generation, ctx, depth, direction, expansion) = (
             self.tx.clone(),
             self.generation,
             ctx.clone(),
             self.call_graph.depth,
             self.call_graph.direction,
-            self.call_graph.lambda_creators_requested(),
+            self.call_graph.expansion(extended),
         );
         thread::spawn(move || {
             let _interactive = worker_engine.search_index().begin_interactive();
@@ -1786,17 +1794,10 @@ impl App {
                     class,
                     offset,
                     hash,
-                } => worker_engine.call_graph_at(
-                    class,
-                    *offset,
-                    hash,
-                    depth,
-                    direction,
-                    lambda_creators,
-                    &cancel,
-                ),
+                } => worker_engine
+                    .call_graph_at(class, *offset, hash, depth, direction, expansion, &cancel),
                 crate::call_graph_window::Origin::Method(method_id) => worker_engine
-                    .call_graph_for_method(method_id, depth, direction, lambda_creators, &cancel),
+                    .call_graph_for_method(method_id, depth, direction, expansion, &cancel),
             };
             let result = graph
                 .map_err(|e| format!("{e:#}"))
@@ -3742,9 +3743,7 @@ impl App {
                                 graph.nodes.len(),
                                 graph.edges.len(),
                                 if inferred > 0 {
-                                    format!(
-                                        " ({inferred} dashed, inferred from callback allocation)"
-                                    )
+                                    format!(" ({inferred} inferred)")
                                 } else {
                                     String::new()
                                 },
@@ -6217,7 +6216,7 @@ impl eframe::App for App {
         } else if graph_actions.rebuild
             && let Some(origin) = self.call_graph.origin.clone()
         {
-            self.build_call_graph(origin, ctx);
+            self.build_call_graph_with_budget(origin, graph_actions.extend_inference, ctx);
         }
         self.persist_preferences(ctx);
         if let Some(target) = export {
